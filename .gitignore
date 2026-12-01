@@ -1,0 +1,12 @@
+/target
+/dist
+*.apk
+*.aab
+*.tar.gz
+*.zip
+.DS_Store
+apps/kthermo-android/gradle/.gradle
+apps/kthermo-android/gradle/build
+apps/kthermo-android/gradle/app/build
+apps/kthermo-android/gradle/app/src/main/jniLibs
+apps/kthermo-android/gradle/local.properties

@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kthermo-core",
+    "crates/kthermo-kreate",
+    "apps/kthermo",
+    "apps/kthermo-android",
+    "apps/kthermo-mcp",
+    "apps/kthermo-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/knoxxr/KThermo"
+publish = false
+
+[workspace.dependencies]
+kthermo-core   = { path = "crates/kthermo-core" }
+kthermo-kreate = { path = "crates/kthermo-kreate" }
+
+# --- graphics cluster (matched with Kreate) ---
+wgpu       = "=29.0.4"
+winit      = "=0.30.13"
+egui       = "=0.35.0"
+egui-wgpu  = "=0.35.0"
+egui-winit = "=0.35.0"
+
+# --- math & GPU buffers ---
+glam     = { version = "0.30", features = ["bytemuck", "serde"] }
+bytemuck = { version = "=1.25.0", features = ["derive"] }
+
+# --- parallelism & sync ---
+rayon = "1.10"
+
+# --- serialization & I/O ---
+serde      = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+image      = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+getrandom  = "0.3"
+rfd        = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+
+# --- diagnostics ---
+thiserror          = "2.0"
+anyhow             = "1.0"
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+pollster           = "0.4"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = 1

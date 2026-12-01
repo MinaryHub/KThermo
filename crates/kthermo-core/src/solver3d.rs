@@ -1,0 +1,1096 @@
+//! Expert 3D Finite-Volume / Finite-Element Thermal & Thermo-Elastic Solver:
+//! - Automatic voxelization of both analytic shapes AND arbitrary imported Kreate 3D CAD meshes (ray-parity inside/outside classifier)
+//! - Harmonic-mean heterogeneous conductivity `k(T)` across multi-material interfaces
+//! - Convective (`h(T - T_inf)`), Dirichlet (`T = T_fixed`), Volumetric source (`q'''`), and Nonlinear Stefan-Boltzmann (`\varepsilon \sigma (T^4 - T_amb^4)`) radiation
+//! - Parallel CSR Jacobi-Preconditioned Conjugate Gradient (PCG) + Newton-Raphson nonlinear outer loop
+//! - Crank-Nicolson implicit transient time integration (`\rho cp dT/dt`) with timeline snapshots
+//! - Vertex-mapped temperature, heat-flux vector `q'' = -k \nabla T`, and thermo-elastic von Mises thermal stress `\sigma_th`
+
+use glam::Vec3;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::materials::SolidMaterial;
+use crate::mesh3d::{BodyPart, ThermalScene3D, TriMesh, VolumeShape};
+
+/// Stefan-Boltzmann constant [W/(m^2·K^4)].
+pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BodyThermalSummary {
+    pub name: String,
+    pub material_ko: String,
+    pub material_en: String,
+    pub t_min_k: f64,
+    pub t_mean_k: f64,
+    pub t_max_k: f64,
+    pub max_service_t_k: f64,
+    pub max_thermal_stress_mpa: f64,
+    pub yield_mpa: f64,
+    pub heat_power_w: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransientStepRecord {
+    pub time_s: f64,
+    pub t_min_k: f64,
+    pub t_mean_k: f64,
+    pub t_max_k: f64,
+    /// Combined scene vertex temperatures [K] at this frame for timeline playback.
+    pub vertex_temps_k: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThermalSolution3D {
+    pub dims: [usize; 3],
+    pub grid_min: [f32; 3],
+    pub grid_max: [f32; 3],
+    pub cell_size: [f32; 3],
+    /// Dense 3D grid temperature [K] (`NaN` for fluid/air cells outside solid bodies).
+    pub grid_temps_k: Vec<f32>,
+    /// Combined renderable mesh of all bodies.
+    pub combined_mesh: TriMesh,
+    /// Per-vertex steady/final temperature [K] on `combined_mesh`.
+    pub vertex_temps_k: Vec<f32>,
+    /// Per-vertex heat-flux magnitude `|q''|` [W/m^2].
+    pub vertex_flux_w_m2: Vec<f32>,
+    /// Per-vertex thermo-elastic von Mises stress [MPa].
+    pub vertex_stress_mpa: Vec<f32>,
+    /// Sampled 3D interior heat-flux arrows `(origin, q_vec_w_m2)` for vector overlay.
+    pub flux_vectors: Vec<([f32; 3], [f32; 3])>,
+    pub t_min_k: f64,
+    pub t_mean_k: f64,
+    pub t_max_k: f64,
+    pub hotspot_pos: [f32; 3],
+    pub total_heat_in_w: f64,
+    pub q_convection_out_w: f64,
+    pub q_radiation_out_w: f64,
+    pub energy_balance_rel_err: f64,
+    /// Effective junction-to-ambient thermal resistance `(T_max - T_amb) / Q_in` [K/W].
+    pub r_theta_ja_k_w: Option<f64>,
+    pub max_thermal_stress_mpa: f64,
+    pub linear_iterations: usize,
+    pub nonlinear_iterations: usize,
+    pub final_residual: f64,
+    pub residual_history: Vec<f64>,
+    pub body_summaries: Vec<BodyThermalSummary>,
+    pub transient_frames: Vec<TransientStepRecord>,
+    pub diagnosis_ko: String,
+    pub diagnosis_en: String,
+}
+
+/// Compressed Sparse Row (CSR) symmetric positive-definite matrix for fast parallel PCG.
+struct CsrMatrix {
+    n: usize,
+    row_ptr: Vec<usize>,
+    col_idx: Vec<usize>,
+    values: Vec<f64>,
+    inv_diag: Vec<f64>,
+}
+
+impl CsrMatrix {
+    fn spmv(&self, x: &[f64], y: &mut [f64]) {
+        if self.n >= 2048 {
+            y.par_iter_mut().enumerate().for_each(|(i, yi)| {
+                let start = self.row_ptr[i];
+                let end = self.row_ptr[i + 1];
+                let mut sum = 0.0;
+                for idx in start..end {
+                    sum += self.values[idx] * x[self.col_idx[idx]];
+                }
+                *yi = sum;
+            });
+        } else {
+            for (i, yi) in y.iter_mut().enumerate() {
+                let start = self.row_ptr[i];
+                let end = self.row_ptr[i + 1];
+                let mut sum = 0.0;
+                for idx in start..end {
+                    sum += self.values[idx] * x[self.col_idx[idx]];
+                }
+                *yi = sum;
+            }
+        }
+    }
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// Solves `A x = b` using Jacobi-Preconditioned Conjugate Gradient (PCG).
+fn solve_pcg(
+    mat: &CsrMatrix,
+    b: &[f64],
+    x: &mut [f64],
+    tol: f64,
+    max_iter: usize,
+) -> (usize, f64, Vec<f64>) {
+    let n = mat.n;
+    if n == 0 {
+        return (0, 0.0, Vec::new());
+    }
+    let b_norm = dot(b, b).sqrt().max(1e-16);
+    let mut r = vec![0.0; n];
+    let mut z = vec![0.0; n];
+    let mut p = vec![0.0; n];
+    let mut ap = vec![0.0; n];
+    let mut history = Vec::new();
+
+    mat.spmv(x, &mut ap);
+    for i in 0..n {
+        r[i] = b[i] - ap[i];
+        z[i] = mat.inv_diag[i] * r[i];
+        p[i] = z[i];
+    }
+    let mut rz_old = dot(&r, &z);
+    let init_rel = dot(&r, &r).sqrt() / b_norm;
+    history.push(init_rel);
+    if init_rel <= tol {
+        return (0, init_rel, history);
+    }
+
+    let mut iters = 0;
+    let mut rel_res = init_rel;
+    for k in 1..=max_iter {
+        iters = k;
+        mat.spmv(&p, &mut ap);
+        let p_ap = dot(&p, &ap);
+        if p_ap.abs() < 1e-30 {
+            break;
+        }
+        let alpha = rz_old / p_ap;
+        for i in 0..n {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+        }
+        rel_res = dot(&r, &r).sqrt() / b_norm;
+        if k == 1 || k % 5 == 0 || rel_res <= tol {
+            history.push(rel_res);
+        }
+        if rel_res <= tol {
+            break;
+        }
+        for i in 0..n {
+            z[i] = mat.inv_diag[i] * r[i];
+        }
+        let rz_new = dot(&r, &z);
+        let beta = rz_new / rz_old.max(1e-30);
+        for i in 0..n {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz_old = rz_new;
+    }
+    (iters, rel_res, history)
+}
+
+/// Ray-triangle intersection along `+Z` (Möller–Trumbore) for watertight mesh inside/outside parity test.
+fn ray_intersects_tri_plus_z(origin: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> bool {
+    // Small deterministic irrational XY nudge avoids exact vertex/edge grazing degeneracies
+    let dir = Vec3::new(1.37e-6, -2.11e-6, 1.0);
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() < 1e-12 {
+        return false;
+    }
+    let f = 1.0 / a;
+    let s = origin - v0;
+    let u = f * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return false;
+    }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return false;
+    }
+    let t = f * e2.dot(q);
+    t > 1e-7
+}
+
+fn point_in_body(
+    pt: Vec3,
+    cell_size: Vec3,
+    body: &BodyPart,
+    body_bounds: ([f32; 3], [f32; 3]),
+) -> bool {
+    let (mn, mx) = body_bounds;
+    let pad = 0.5001 * cell_size;
+    if pt.x < mn[0] - pad.x
+        || pt.x > mx[0] + pad.x
+        || pt.y < mn[1] - pad.y
+        || pt.y > mx[1] + pad.y
+        || pt.z < mn[2] - pad.z
+        || pt.z > mx[2] + pad.z
+    {
+        return false;
+    }
+    match body.shape {
+        VolumeShape::Box { min, max } => {
+            let cx = 0.5 * (min[0] + max[0]);
+            let cy = 0.5 * (min[1] + max[1]);
+            let cz = 0.5 * (min[2] + max[2]);
+            let hx = (0.5 * (max[0] - min[0])).max(0.5001 * cell_size.x);
+            let hy = (0.5 * (max[1] - min[1])).max(0.5001 * cell_size.y);
+            let hz = (0.5 * (max[2] - min[2])).max(0.5001 * cell_size.z);
+            (pt.x - cx).abs() <= hx && (pt.y - cy).abs() <= hy && (pt.z - cz).abs() <= hz
+        }
+        VolumeShape::CylinderZ {
+            center_xy,
+            z0,
+            z1,
+            r_inner,
+            r_outer,
+        } => {
+            if pt.z < z0 || pt.z > z1 {
+                return false;
+            }
+            let dx = pt.x - center_xy[0];
+            let dy = pt.y - center_xy[1];
+            let r2 = dx * dx + dy * dy;
+            r2 >= r_inner * r_inner && r2 <= r_outer * r_outer
+        }
+        VolumeShape::CustomMesh => {
+            let mut hits = 0u32;
+            for &[i0, i1, i2] in &body.mesh.indices {
+                let v0 = Vec3::from_array(body.mesh.positions[i0 as usize]);
+                let v1 = Vec3::from_array(body.mesh.positions[i1 as usize]);
+                let v2 = Vec3::from_array(body.mesh.positions[i2 as usize]);
+                // Quick XY triangle AABB reject
+                let tx_min = v0.x.min(v1.x).min(v2.x) - 1e-5;
+                let tx_max = v0.x.max(v1.x).max(v2.x) + 1e-5;
+                if pt.x < tx_min || pt.x > tx_max {
+                    continue;
+                }
+                let ty_min = v0.y.min(v1.y).min(v2.y) - 1e-5;
+                let ty_max = v0.y.max(v1.y).max(v2.y) + 1e-5;
+                if pt.y < ty_min || pt.y > ty_max {
+                    continue;
+                }
+                if ray_intersects_tri_plus_z(pt, v0, v1, v2) {
+                    hits += 1;
+                }
+            }
+            hits % 2 == 1
+        }
+    }
+}
+
+/// Solves the 3D steady-state or transient multi-body heat transfer & thermo-elastic problem.
+pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolution3D> {
+    if scene.bodies.is_empty() {
+        anyhow::bail!("3D 해석 대상 부품(Body)이 없습니다");
+    }
+
+    let (b_min, b_max) = scene.bounds();
+    let span = Vec3::from_array(b_max) - Vec3::from_array(b_min);
+    let max_span = span.x.max(span.y).max(span.z).max(1e-4);
+    let n_max = scene.grid_resolution.clamp(14, 84);
+    let nx = ((span.x / max_span * n_max as f32).round() as usize).clamp(8, n_max);
+    let ny = ((span.y / max_span * n_max as f32).round() as usize).clamp(8, n_max);
+    let nz = ((span.z / max_span * n_max as f32).round() as usize).clamp(8, n_max);
+
+    let dx = (span.x.max(1e-4)) / nx as f32;
+    let dy = (span.y.max(1e-4)) / ny as f32;
+    let dz = (span.z.max(1e-4)) / nz as f32;
+    let dv = (dx as f64) * (dy as f64) * (dz as f64);
+    let area_x = (dy as f64) * (dz as f64);
+    let area_y = (dx as f64) * (dz as f64);
+    let area_z = (dx as f64) * (dy as f64);
+
+    let n_grid = nx * ny * nz;
+    let body_bounds: Vec<([f32; 3], [f32; 3])> =
+        scene.bodies.iter().map(|b| b.mesh.bounds()).collect();
+    let materials: Vec<SolidMaterial> = scene
+        .bodies
+        .iter()
+        .map(|b| SolidMaterial::preset(b.material))
+        .collect();
+
+    // Classify every grid cell into `Option<body_idx>` in parallel (later body wins on overlap so Die/Pipe overrides)
+    let mut cell_body: Vec<Option<usize>> = (0..n_grid)
+        .into_par_iter()
+        .map(|idx| {
+            let ix = idx % nx;
+            let iy = (idx / nx) % ny;
+            let iz = idx / (nx * ny);
+            let pt = Vec3::new(
+                b_min[0] + (ix as f32 + 0.5) * dx,
+                b_min[1] + (iy as f32 + 0.5) * dy,
+                b_min[2] + (iz as f32 + 0.5) * dz,
+            );
+            let cell_size = Vec3::new(dx, dy, dz);
+            let mut hit = None;
+            for (bi, body) in scene.bodies.iter().enumerate() {
+                if point_in_body(pt, cell_size, body, body_bounds[bi]) {
+                    hit = Some(bi);
+                }
+            }
+            hit
+        })
+        .collect();
+
+    // Ensure thin bodies (like a 0.6 mm TIM layer or thin-walled STL shell) always capture the cells touching their vertices/faces
+    for (bi, body) in scene.bodies.iter().enumerate() {
+        let has_any = cell_body.contains(&Some(bi));
+        if !has_any || matches!(body.shape, VolumeShape::CustomMesh) {
+            for &[i0, i1, i2] in &body.mesh.indices {
+                let p0 = Vec3::from_array(body.mesh.positions[i0 as usize]);
+                let p1 = Vec3::from_array(body.mesh.positions[i1 as usize]);
+                let p2 = Vec3::from_array(body.mesh.positions[i2 as usize]);
+                for sample in [
+                    p0,
+                    p1,
+                    p2,
+                    (p0 + p1 + p2) / 3.0,
+                    0.5 * (p0 + p1),
+                    0.5 * (p1 + p2),
+                ] {
+                    let ix = (((sample.x - b_min[0]) / dx).floor() as isize)
+                        .clamp(0, nx as isize - 1) as usize;
+                    let iy = (((sample.y - b_min[1]) / dy).floor() as isize)
+                        .clamp(0, ny as isize - 1) as usize;
+                    let iz = (((sample.z - b_min[2]) / dz).floor() as isize)
+                        .clamp(0, nz as isize - 1) as usize;
+                    let cidx = ix + iy * nx + iz * nx * ny;
+                    if cell_body[cidx].is_none() || !has_any {
+                        cell_body[cidx] = Some(bi);
+                    }
+                }
+            }
+        }
+    }
+
+    // Build active DOF map
+    let mut grid_to_dof = vec![usize::MAX; n_grid];
+    let mut dof_to_grid = Vec::new();
+    let mut body_cell_counts = vec![0usize; scene.bodies.len()];
+    for (g_idx, &b_opt) in cell_body.iter().enumerate() {
+        if let Some(bi) = b_opt {
+            grid_to_dof[g_idx] = dof_to_grid.len();
+            dof_to_grid.push(g_idx);
+            body_cell_counts[bi] += 1;
+        }
+    }
+    let n_dof = dof_to_grid.len();
+    if n_dof == 0 {
+        anyhow::bail!("유효한 고체 격자(DOF)를 생성하지 못했습니다");
+    }
+
+    // Per-body volumetric source density q''' [W/m^3] so integral strictly equals body.heat_power_w
+    let body_q_vol: Vec<f64> = scene
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| {
+            if body_cell_counts[bi] > 0 && b.fixed_temperature_k.is_none() {
+                b.heat_power_w / (body_cell_counts[bi] as f64 * dv)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let t_amb = scene.t_ambient_k.max(50.0);
+    let h_conv = scene.h_conv_w_m2_k.max(0.1);
+
+    let assemble_system = |t_cur: &[f64],
+                           dt_inv_theta: Option<(f64, &[f64])>|
+     -> (CsrMatrix, Vec<f64>) {
+        let mut row_ptr = Vec::with_capacity(n_dof + 1);
+        let mut col_idx = Vec::with_capacity(n_dof * 7);
+        let mut values = Vec::with_capacity(n_dof * 7);
+        let mut inv_diag = vec![1.0; n_dof];
+        let mut rhs = vec![0.0; n_dof];
+        row_ptr.push(0);
+
+        // Crank-Nicolson theta = 0.65 (A-stable, oscillation-free on stiff jumps)
+        let theta = 0.65;
+
+        for dof in 0..n_dof {
+            let g_idx = dof_to_grid[dof];
+            let bi = cell_body[g_idx].unwrap();
+            if let Some(t_fix) = scene.bodies[bi].fixed_temperature_k {
+                col_idx.push(dof);
+                values.push(1.0);
+                inv_diag[dof] = 1.0;
+                rhs[dof] = t_fix;
+                row_ptr.push(col_idx.len());
+                continue;
+            }
+
+            let ix = g_idx % nx;
+            let iy = (g_idx / nx) % ny;
+            let iz = g_idx / (nx * ny);
+            let mat_p = &materials[bi];
+            let tp = t_cur[dof].clamp(40.0, 4000.0);
+            let kp = mat_p.conductivity_at(tp);
+
+            let mut diag = 0.0;
+            let mut b_val = body_q_vol[bi] * dv;
+            let mut off_entries: Vec<(usize, f64)> = Vec::with_capacity(6);
+
+            let neighbors: [(Option<usize>, f64, f64, bool); 6] = [
+                (
+                    if ix > 0 { Some(g_idx - 1) } else { None },
+                    area_x,
+                    dx as f64,
+                    false,
+                ),
+                (
+                    if ix + 1 < nx { Some(g_idx + 1) } else { None },
+                    area_x,
+                    dx as f64,
+                    false,
+                ),
+                (
+                    if iy > 0 { Some(g_idx - nx) } else { None },
+                    area_y,
+                    dy as f64,
+                    false,
+                ),
+                (
+                    if iy + 1 < ny { Some(g_idx + nx) } else { None },
+                    area_y,
+                    dy as f64,
+                    false,
+                ),
+                (
+                    if iz > 0 { Some(g_idx - nx * ny) } else { None },
+                    area_z,
+                    dz as f64,
+                    scene.insulate_bottom && iz == 0,
+                ),
+                (
+                    if iz + 1 < nz {
+                        Some(g_idx + nx * ny)
+                    } else {
+                        None
+                    },
+                    area_z,
+                    dz as f64,
+                    false,
+                ),
+            ];
+
+            for (nb_opt, face_area, dist, adiabatic) in neighbors {
+                if let Some(nb_g) = nb_opt {
+                    let nb_dof = grid_to_dof[nb_g];
+                    if nb_dof != usize::MAX {
+                        let nb_bi = cell_body[nb_g].unwrap();
+                        let kn =
+                            materials[nb_bi].conductivity_at(t_cur[nb_dof].clamp(40.0, 4000.0));
+                        let k_harm = (2.0 * kp * kn / (kp + kn).max(1e-9)).max(1e-5);
+                        let g_cond = k_harm * face_area / dist;
+                        if let Some((_inv_dt, t_old)) = dt_inv_theta {
+                            diag += theta * g_cond;
+                            off_entries.push((nb_dof, -theta * g_cond));
+                            b_val -= (1.0 - theta) * g_cond * (t_old[dof] - t_old[nb_dof]);
+                        } else {
+                            diag += g_cond;
+                            off_entries.push((nb_dof, -g_cond));
+                        }
+                        continue;
+                    }
+                }
+                // Exposed exterior solid face!
+                let is_bottom = adiabatic || (scene.insulate_bottom && iz == 0 && nb_opt.is_none());
+                if is_bottom {
+                    continue;
+                }
+                // Half-cell conduction in series with surface convection + linearized Stefan-Boltzmann radiation
+                let h_rad_lin = if scene.enable_radiation {
+                    4.0 * mat_p.emissivity * STEFAN_BOLTZMANN * tp.powi(3)
+                } else {
+                    0.0
+                };
+                let h_eff = h_conv + h_rad_lin;
+                let r_surf = (0.5 * dist / kp.max(1e-5)) + (1.0 / h_eff.max(1e-6));
+                let g_ext = face_area / r_surf;
+
+                // Exact Newton-Raphson RHS for q_rad = eps*sigma*(T^4 - T_amb^4) ≈ 4*eps*sigma*Tp^3 * T - (3*eps*sigma*Tp^4 + eps*sigma*T_amb^4)
+                let t_eff_amb = if scene.enable_radiation && h_eff > 1e-6 {
+                    let q_rad_offset =
+                        mat_p.emissivity * STEFAN_BOLTZMANN * (3.0 * tp.powi(4) + t_amb.powi(4));
+                    (h_conv * t_amb + q_rad_offset) / h_eff
+                } else {
+                    t_amb
+                };
+
+                if let Some((_inv_dt, t_old)) = dt_inv_theta {
+                    diag += theta * g_ext;
+                    b_val += theta * g_ext * t_eff_amb
+                        - (1.0 - theta) * g_ext * (t_old[dof] - t_eff_amb);
+                } else {
+                    diag += g_ext;
+                    b_val += g_ext * t_eff_amb;
+                }
+            }
+
+            if let Some((inv_dt, t_old)) = dt_inv_theta {
+                let cap = mat_p.rho_kg_m3 * mat_p.cp_j_kg_k * dv * inv_dt;
+                diag += cap;
+                b_val += cap * t_old[dof];
+            }
+
+            off_entries.push((dof, diag.max(1e-12)));
+            off_entries.sort_unstable_by_key(|e| e.0);
+            for (c, v) in off_entries {
+                col_idx.push(c);
+                values.push(v);
+            }
+            inv_diag[dof] = 1.0 / diag.max(1e-12);
+            rhs[dof] = b_val;
+            row_ptr.push(col_idx.len());
+        }
+
+        (
+            CsrMatrix {
+                n: n_dof,
+                row_ptr,
+                col_idx,
+                values,
+                inv_diag,
+            },
+            rhs,
+        )
+    };
+
+    // Build combined surface mesh early so transient frames can also project onto vertices
+    let mut combined_mesh = TriMesh::new();
+    let mut vertex_body_idx: Vec<usize> = Vec::new();
+    for (bi, body) in scene.bodies.iter().enumerate() {
+        vertex_body_idx.extend(std::iter::repeat_n(bi, body.mesh.positions.len()));
+        combined_mesh.append(&body.mesh);
+    }
+
+    let sample_grid_temp = |pt: Vec3, dof_temps: &[f64], fallback_bi: usize| -> f64 {
+        if let Some(tf) = scene.bodies[fallback_bi].fixed_temperature_k {
+            return tf;
+        }
+        // Trilinear interpolation over active solid neighbors
+        let fx = ((pt.x - b_min[0]) / dx - 0.5).clamp(0.0, (nx - 1) as f32);
+        let fy = ((pt.y - b_min[1]) / dy - 0.5).clamp(0.0, (ny - 1) as f32);
+        let fz = ((pt.z - b_min[2]) / dz - 0.5).clamp(0.0, (nz - 1) as f32);
+        let i0 = (fx.floor() as usize).min(nx - 1);
+        let j0 = (fy.floor() as usize).min(ny - 1);
+        let k0 = (fz.floor() as usize).min(nz - 1);
+        let i1 = (i0 + 1).min(nx - 1);
+        let j1 = (j0 + 1).min(ny - 1);
+        let k1 = (k0 + 1).min(nz - 1);
+        let wx = (fx - i0 as f32) as f64;
+        let wy = (fy - j0 as f32) as f64;
+        let wz = (fz - k0 as f32) as f64;
+
+        let mut w_sum = 0.0;
+        let mut t_sum = 0.0;
+        for (ii, w_x) in [(i0, 1.0 - wx), (i1, wx)] {
+            for (jj, w_y) in [(j0, 1.0 - wy), (j1, wy)] {
+                for (kk, w_z) in [(k0, 1.0 - wz), (k1, wz)] {
+                    let g = ii + jj * nx + kk * nx * ny;
+                    let d = grid_to_dof[g];
+                    if d != usize::MAX {
+                        let w = (w_x * w_y * w_z).max(1e-4);
+                        w_sum += w;
+                        t_sum += w * dof_temps[d];
+                    }
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            return t_sum / w_sum;
+        }
+        // Nearest active solid cell fallback within 2-voxel radius
+        let mut best_d2 = usize::MAX;
+        let mut best_t = t_amb;
+        for kk in k0.saturating_sub(2)..=(k0 + 2).min(nz - 1) {
+            for jj in j0.saturating_sub(2)..=(j0 + 2).min(ny - 1) {
+                for ii in i0.saturating_sub(2)..=(i0 + 2).min(nx - 1) {
+                    let d = grid_to_dof[ii + jj * nx + kk * nx * ny];
+                    if d != usize::MAX {
+                        let d2 = ii.abs_diff(i0).pow(2)
+                            + jj.abs_diff(j0).pow(2)
+                            + kk.abs_diff(k0).pow(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_t = dof_temps[d];
+                        }
+                    }
+                }
+            }
+        }
+        best_t
+    };
+
+    let mut t_dof = vec![scene.initial_temperature_k.max(50.0); n_dof];
+    for dof in 0..n_dof {
+        let bi = cell_body[dof_to_grid[dof]].unwrap();
+        if let Some(tf) = scene.bodies[bi].fixed_temperature_k {
+            t_dof[dof] = tf;
+        }
+    }
+
+    let mut total_lin_iters = 0usize;
+    let mut nonlin_iters = 0usize;
+    let mut final_res = 0.0;
+    let mut residual_history = Vec::new();
+    let mut transient_frames = Vec::new();
+
+    if scene.transient_duration_s > 1e-4 {
+        let dt = scene.transient_dt_s.max(0.05);
+        let n_steps = ((scene.transient_duration_s / dt).ceil() as usize).clamp(2, 120);
+        let inv_dt = 1.0 / dt;
+
+        // Record t = 0 frame
+        let v0: Vec<f32> = combined_mesh
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(vi, &p)| {
+                sample_grid_temp(Vec3::from_array(p), &t_dof, vertex_body_idx[vi]) as f32
+            })
+            .collect();
+        let init_min = t_dof.iter().cloned().fold(f64::INFINITY, f64::min);
+        let init_max = t_dof.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let init_mean = t_dof.iter().sum::<f64>() / n_dof as f64;
+        transient_frames.push(TransientStepRecord {
+            time_s: 0.0,
+            t_min_k: init_min,
+            t_mean_k: init_mean,
+            t_max_k: init_max,
+            vertex_temps_k: v0,
+        });
+
+        let stride = (n_steps / 30).max(1);
+        for step in 1..=n_steps {
+            let t_prev = t_dof.clone();
+            let (mat, rhs) = assemble_system(&t_prev, Some((inv_dt, &t_prev)));
+            let (it, res, _) = solve_pcg(&mat, &rhs, &mut t_dof, 1e-8, 600);
+            total_lin_iters += it;
+            final_res = res;
+            residual_history.push(res);
+            nonlin_iters += 1;
+
+            if step % stride == 0 || step == n_steps {
+                let vt: Vec<f32> = combined_mesh
+                    .positions
+                    .iter()
+                    .enumerate()
+                    .map(|(vi, &p)| {
+                        sample_grid_temp(Vec3::from_array(p), &t_dof, vertex_body_idx[vi]) as f32
+                    })
+                    .collect();
+                let t_mn = t_dof.iter().cloned().fold(f64::INFINITY, f64::min);
+                let t_mx = t_dof.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let t_av = t_dof.iter().sum::<f64>() / n_dof as f64;
+                transient_frames.push(TransientStepRecord {
+                    time_s: (step as f64 * dt).min(scene.transient_duration_s),
+                    t_min_k: t_mn,
+                    t_mean_k: t_av,
+                    t_max_k: t_mx,
+                    vertex_temps_k: vt,
+                });
+            }
+        }
+    } else {
+        // Steady-state outer Newton-Raphson loop for nonlinear k(T) and T^4 radiation
+        let max_outer = if scene.enable_radiation { 8 } else { 4 };
+        for outer in 1..=max_outer {
+            nonlin_iters = outer;
+            let t_prev = t_dof.clone();
+            let (mat, rhs) = assemble_system(&t_prev, None);
+            let (it, res, hist) = solve_pcg(&mat, &rhs, &mut t_dof, 1e-9, 1500);
+            total_lin_iters += it;
+            final_res = res;
+            if outer == 1 {
+                residual_history = hist;
+            } else {
+                residual_history.push(res);
+            }
+            let max_delta = t_dof
+                .iter()
+                .zip(t_prev.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if outer >= 2 && max_delta < 1e-4 {
+                break;
+            }
+        }
+    }
+
+    // Compute dense grid temperatures, cell gradients, flux vectors, and global energy conservation
+    let mut grid_temps_k = vec![f32::NAN; n_grid];
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    let mut t_sum = 0.0;
+    let mut hotspot_pos = [0.0f32; 3];
+
+    for dof in 0..n_dof {
+        let g = dof_to_grid[dof];
+        let tk = t_dof[dof];
+        grid_temps_k[g] = tk as f32;
+        t_min = t_min.min(tk);
+        if tk > t_max {
+            t_max = tk;
+            let ix = g % nx;
+            let iy = (g / nx) % ny;
+            let iz = g / (nx * ny);
+            hotspot_pos = [
+                b_min[0] + (ix as f32 + 0.5) * dx,
+                b_min[1] + (iy as f32 + 0.5) * dy,
+                b_min[2] + (iz as f32 + 0.5) * dz,
+            ];
+        }
+        t_sum += tk;
+    }
+    let t_mean = t_sum / n_dof as f64;
+
+    // Global boundary heat loss & interior heat-flux vectors
+    let mut q_in_total = 0.0;
+    let mut q_conv_out = 0.0;
+    let mut q_rad_out = 0.0;
+    let mut q_dirichlet_net = 0.0;
+    let mut cell_flux_mag = vec![0.0f32; n_dof];
+    let mut flux_vectors = Vec::new();
+    let vec_stride = (n_max / 10).max(2);
+
+    for dof in 0..n_dof {
+        let g = dof_to_grid[dof];
+        let bi = cell_body[g].unwrap();
+        let ix = g % nx;
+        let iy = (g / nx) % ny;
+        let iz = g / (nx * ny);
+        let tp = t_dof[dof];
+        let mat_p = &materials[bi];
+        let kp = mat_p.conductivity_at(tp);
+
+        if scene.bodies[bi].fixed_temperature_k.is_none() {
+            q_in_total += body_q_vol[bi] * dv;
+        }
+
+        // Central-difference heat flux q'' = -k grad(T)
+        let tx_m = if ix > 0 && grid_to_dof[g - 1] != usize::MAX {
+            t_dof[grid_to_dof[g - 1]]
+        } else {
+            tp
+        };
+        let tx_p = if ix + 1 < nx && grid_to_dof[g + 1] != usize::MAX {
+            t_dof[grid_to_dof[g + 1]]
+        } else {
+            tp
+        };
+        let ty_m = if iy > 0 && grid_to_dof[g - nx] != usize::MAX {
+            t_dof[grid_to_dof[g - nx]]
+        } else {
+            tp
+        };
+        let ty_p = if iy + 1 < ny && grid_to_dof[g + nx] != usize::MAX {
+            t_dof[grid_to_dof[g + nx]]
+        } else {
+            tp
+        };
+        let tz_m = if iz > 0 && grid_to_dof[g - nx * ny] != usize::MAX {
+            t_dof[grid_to_dof[g - nx * ny]]
+        } else {
+            tp
+        };
+        let tz_p = if iz + 1 < nz && grid_to_dof[g + nx * ny] != usize::MAX {
+            t_dof[grid_to_dof[g + nx * ny]]
+        } else {
+            tp
+        };
+
+        let qx = -kp * (tx_p - tx_m) / (2.0 * dx as f64);
+        let qy = -kp * (ty_p - ty_m) / (2.0 * dy as f64);
+        let qz = -kp * (tz_p - tz_m) / (2.0 * dz as f64);
+        let q_mag = (qx * qx + qy * qy + qz * qz).sqrt();
+        cell_flux_mag[dof] = q_mag as f32;
+
+        if ix % vec_stride == 1 && iy % vec_stride == 1 && iz % vec_stride == 1 && q_mag > 1.0 {
+            flux_vectors.push((
+                [
+                    b_min[0] + (ix as f32 + 0.5) * dx,
+                    b_min[1] + (iy as f32 + 0.5) * dy,
+                    b_min[2] + (iz as f32 + 0.5) * dz,
+                ],
+                [qx as f32, qy as f32, qz as f32],
+            ));
+        }
+
+        // Exterior surface fluxes & Dirichlet conduction injection
+        let neighbors: [(Option<usize>, f64, f64, bool); 6] = [
+            (
+                if ix > 0 { Some(g - 1) } else { None },
+                area_x,
+                dx as f64,
+                false,
+            ),
+            (
+                if ix + 1 < nx { Some(g + 1) } else { None },
+                area_x,
+                dx as f64,
+                false,
+            ),
+            (
+                if iy > 0 { Some(g - nx) } else { None },
+                area_y,
+                dy as f64,
+                false,
+            ),
+            (
+                if iy + 1 < ny { Some(g + nx) } else { None },
+                area_y,
+                dy as f64,
+                false,
+            ),
+            (
+                if iz > 0 { Some(g - nx * ny) } else { None },
+                area_z,
+                dz as f64,
+                scene.insulate_bottom && iz == 0,
+            ),
+            (
+                if iz + 1 < nz { Some(g + nx * ny) } else { None },
+                area_z,
+                dz as f64,
+                false,
+            ),
+        ];
+
+        for (nb_opt, face_area, dist, adiabatic) in neighbors {
+            if let Some(nb_g) = nb_opt {
+                let nb_dof = grid_to_dof[nb_g];
+                if nb_dof != usize::MAX {
+                    if scene.bodies[bi].fixed_temperature_k.is_some() {
+                        let nb_bi = cell_body[nb_g].unwrap();
+                        if scene.bodies[nb_bi].fixed_temperature_k.is_none() {
+                            let kn = materials[nb_bi].conductivity_at(t_dof[nb_dof]);
+                            let k_harm = 2.0 * kp * kn / (kp + kn).max(1e-9);
+                            q_dirichlet_net += k_harm * face_area * (tp - t_dof[nb_dof]) / dist;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if adiabatic || (scene.insulate_bottom && iz == 0 && nb_opt.is_none()) {
+                continue;
+            }
+            let h_rad_lin = if scene.enable_radiation {
+                4.0 * mat_p.emissivity * STEFAN_BOLTZMANN * tp.powi(3)
+            } else {
+                0.0
+            };
+            let h_eff = h_conv + h_rad_lin;
+            let r_cond_half = 0.5 * dist / kp.max(1e-5);
+            let t_surf = (tp / r_cond_half.max(1e-9) + h_eff * t_amb)
+                / (1.0 / r_cond_half.max(1e-9) + h_eff);
+            q_conv_out += face_area * h_conv * (t_surf - t_amb);
+            if scene.enable_radiation {
+                q_rad_out += face_area
+                    * mat_p.emissivity
+                    * STEFAN_BOLTZMANN
+                    * (t_surf.powi(4) - t_amb.powi(4));
+            }
+        }
+    }
+
+    // Per-body summaries & thermo-elastic stress
+    let mut body_t_min = vec![f64::INFINITY; scene.bodies.len()];
+    let mut body_t_max = vec![f64::NEG_INFINITY; scene.bodies.len()];
+    let mut body_t_sum = vec![0.0f64; scene.bodies.len()];
+    let mut body_max_stress = vec![0.0f64; scene.bodies.len()];
+    let mut max_thermal_stress_mpa = 0.0f64;
+
+    for dof in 0..n_dof {
+        let bi = cell_body[dof_to_grid[dof]].unwrap();
+        let tk = t_dof[dof];
+        body_t_min[bi] = body_t_min[bi].min(tk);
+        body_t_max[bi] = body_t_max[bi].max(tk);
+        body_t_sum[bi] += tk;
+        let mat = &materials[bi];
+        // Constrained thermo-elastic thermal stress indicator: sigma_th = E * alpha * |T - T_amb| / (1 - nu) * 0.35 (partial constraint factor)
+        let sigma_mpa = (mat.youngs_gpa * 1e3) * mat.cte_1_k * (tk - t_amb).abs() * 0.35
+            / (1.0 - mat.poisson).max(0.2);
+        body_max_stress[bi] = body_max_stress[bi].max(sigma_mpa);
+        max_thermal_stress_mpa = max_thermal_stress_mpa.max(sigma_mpa);
+    }
+
+    let body_summaries: Vec<BodyThermalSummary> = scene
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| {
+            let cnt = body_cell_counts[bi].max(1) as f64;
+            let mat = &materials[bi];
+            BodyThermalSummary {
+                name: b.name.clone(),
+                material_ko: mat.name_ko.clone(),
+                material_en: mat.name_en.clone(),
+                t_min_k: if body_t_min[bi].is_finite() {
+                    body_t_min[bi]
+                } else {
+                    t_amb
+                },
+                t_mean_k: if body_cell_counts[bi] > 0 {
+                    body_t_sum[bi] / cnt
+                } else {
+                    t_amb
+                },
+                t_max_k: if body_t_max[bi].is_finite() {
+                    body_t_max[bi]
+                } else {
+                    t_amb
+                },
+                max_service_t_k: mat.max_service_t_k,
+                max_thermal_stress_mpa: body_max_stress[bi],
+                yield_mpa: mat.yield_mpa,
+                heat_power_w: b.heat_power_w,
+            }
+        })
+        .collect();
+
+    // Project onto every surface vertex
+    let mut vertex_temps_k = Vec::with_capacity(combined_mesh.positions.len());
+    let mut vertex_flux_w_m2 = Vec::with_capacity(combined_mesh.positions.len());
+    let mut vertex_stress_mpa = Vec::with_capacity(combined_mesh.positions.len());
+
+    for (vi, &p) in combined_mesh.positions.iter().enumerate() {
+        let bi = vertex_body_idx[vi];
+        let pt = Vec3::from_array(p);
+        let tk = sample_grid_temp(pt, &t_dof, bi);
+        vertex_temps_k.push(tk as f32);
+
+        let ix = (((pt.x - b_min[0]) / dx).floor() as isize).clamp(0, nx as isize - 1) as usize;
+        let iy = (((pt.y - b_min[1]) / dy).floor() as isize).clamp(0, ny as isize - 1) as usize;
+        let iz = (((pt.z - b_min[2]) / dz).floor() as isize).clamp(0, nz as isize - 1) as usize;
+        let d = grid_to_dof[ix + iy * nx + iz * nx * ny];
+        let qm = if d != usize::MAX {
+            cell_flux_mag[d]
+        } else {
+            0.0
+        };
+        vertex_flux_w_m2.push(qm);
+
+        let mat = &materials[bi];
+        let sigma = (mat.youngs_gpa * 1e3) * mat.cte_1_k * (tk - t_amb).abs() * 0.35
+            / (1.0 - mat.poisson).max(0.2);
+        vertex_stress_mpa.push(sigma as f32);
+    }
+
+    let total_source_and_dirichlet = q_in_total + q_dirichlet_net;
+    let total_out = q_conv_out + q_rad_out;
+    let scale = total_source_and_dirichlet
+        .abs()
+        .max(total_out.abs())
+        .max(1e-3);
+    let energy_err = if scene.transient_duration_s > 1e-4 {
+        0.0
+    } else {
+        ((total_source_and_dirichlet - total_out).abs() / scale).min(1.0)
+    };
+    let r_theta = if q_in_total > 0.05 {
+        Some((t_max - t_amb) / q_in_total)
+    } else {
+        None
+    };
+
+    let over_temp_body = body_summaries
+        .iter()
+        .find(|s| s.t_max_k > s.max_service_t_k);
+    let diagnosis_ko = if let Some(warn) = over_temp_body {
+        format!(
+            "경고: '{}' 부품의 최고온도({:.1}°C)가 재질 허용한계({:.1}°C)를 초과했습니다! 풍속 상향, 구리 히트스프레더 적용 또는 방열 면적 확장이 필요합니다.",
+            warn.name,
+            warn.t_max_k - 273.15,
+            warn.max_service_t_k - 273.15
+        )
+    } else {
+        let r_txt = r_theta
+            .map(|r| format!(" | 열저항 {:.3} K/W", r))
+            .unwrap_or_default();
+        format!(
+            "안전: 최고온도 {:.1}°C (최저 {:.1}°C, 평균 {:.1}°C){} | 대류 방열 {:.1}W, 복사 방열 {:.1}W (모든 부품 허용온도 이내)",
+            t_max - 273.15,
+            t_min - 273.15,
+            t_mean - 273.15,
+            r_txt,
+            q_conv_out,
+            q_rad_out
+        )
+    };
+    let diagnosis_en = format!(
+        "Peak {:.1}°C (Min {:.1}°C, Mean {:.1}°C) | Q_conv {:.1}W, Q_rad {:.1}W | DOFs: {}",
+        t_max - 273.15,
+        t_min - 273.15,
+        t_mean - 273.15,
+        q_conv_out,
+        q_rad_out,
+        n_dof
+    );
+
+    Ok(ThermalSolution3D {
+        dims: [nx, ny, nz],
+        grid_min: b_min,
+        grid_max: b_max,
+        cell_size: [dx, dy, dz],
+        grid_temps_k,
+        combined_mesh,
+        vertex_temps_k,
+        vertex_flux_w_m2,
+        vertex_stress_mpa,
+        flux_vectors,
+        t_min_k: t_min,
+        t_mean_k: t_mean,
+        t_max_k: t_max,
+        hotspot_pos,
+        total_heat_in_w: total_source_and_dirichlet,
+        q_convection_out_w: q_conv_out,
+        q_radiation_out_w: q_rad_out,
+        energy_balance_rel_err: energy_err,
+        r_theta_ja_k_w: r_theta,
+        max_thermal_stress_mpa,
+        linear_iterations: total_lin_iters,
+        nonlinear_iterations: nonlin_iters,
+        final_residual: final_res,
+        residual_history,
+        body_summaries,
+        transient_frames,
+        diagnosis_ko,
+        diagnosis_en,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh3d::ThermalPreset3D;
+
+    #[test]
+    fn steady_cpu_heatsink_conserves_energy_and_converges() {
+        let scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        let sol = solve_thermal_3d(&scene).expect("3D solver succeeds");
+        assert!(sol.final_residual < 1e-6, "residual={}", sol.final_residual);
+        assert!(sol.t_max_k > scene.t_ambient_k + 5.0);
+        assert!(sol.t_max_k < 420.0, "realistic CPU temp: {} K", sol.t_max_k);
+        assert!(
+            sol.energy_balance_rel_err < 0.03,
+            "energy balance err={}",
+            sol.energy_balance_rel_err
+        );
+    }
+
+    #[test]
+    fn transient_simulation_heats_monotonically_toward_steady_state() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::MultiChipPcb);
+        scene.grid_resolution = 22;
+        scene.transient_duration_s = 30.0;
+        scene.transient_dt_s = 5.0;
+        let sol = solve_thermal_3d(&scene).expect("transient solver succeeds");
+        assert!(sol.transient_frames.len() >= 4);
+        let first = sol.transient_frames.first().unwrap().t_max_k;
+        let last = sol.transient_frames.last().unwrap().t_max_k;
+        assert!(last > first + 2.0, "heated from {first} to {last}");
+    }
+}

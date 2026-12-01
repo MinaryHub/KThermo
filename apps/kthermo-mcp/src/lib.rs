@@ -1,0 +1,1118 @@
+//! `kthermo-mcp`: Model Context Protocol (MCP) server for KThermo + Kreate bidirectional thermal engineering.
+//!
+//! Works in **two seamless modes**:
+//! 1. **Live GUI Sync Mode**: If the `KThermo` desktop app is running (`bridge.json`), updates the live 3D viewport
+//!    & cycle charts on the user's screen and supports `capture_thermal_viewport` PNG image return!
+//! 2. **Headless Solver Mode**: Even when `KThermo` GUI is closed, executes every thermodynamic EOS, cycle,
+//!    heat-exchanger, 3D FEA/FVM solver, `.glb` thermal mesh export, and live `Kreate` bridge tool directly in-process!
+
+use std::path::Path;
+
+use serde_json::{json, Value};
+
+use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind};
+use kthermo_core::fluids::{
+    estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind,
+};
+use kthermo_core::hx::{
+    evaluate_heatsink, optimize_heatsink, solve_heat_exchanger, HeatExchangerSpec, HeatsinkParams,
+    HxFlowArrangement,
+};
+use kthermo_core::materials::{SolidMaterial, SolidMaterialId};
+use kthermo_core::mesh3d::{
+    export_thermal_glb, export_thermal_obj, import_cad_mesh, BodyPart, ThermalPreset3D,
+    ThermalScene3D, VolumeShape,
+};
+use kthermo_core::solver3d::solve_thermal_3d;
+use kthermo_core::ColormapKind;
+use kthermo_kreate::bridge_client::{
+    discover_kreate, pull_bodies_from_kreate, push_heatsink_to_kreate,
+    push_thermal_colors_to_kreate,
+};
+use kthermo_kreate::local_bridge::try_call_live_kthermo_gui;
+
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+const KNOWN_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const INSTRUCTIONS: &str = "KThermo is an expert thermodynamics & 3D heat-transfer FEA/FVM simulator integrated with Kreate 3D CAD. \
+All inputs and outputs use SI units (Pa, K, m, W, J/kg, J/(kg·K)) alongside Celsius convenience fields. \
+Use `fluid_state` for real-fluid properties (Water/Steam, Air, R134a, R410A, R1234yf, CO2, Ammonia, N2, H2, CH4), \
+`solve_cycle` for power & heat-pump cycles with 2nd-law exergy destruction, `design_heat_exchanger` for epsilon-NTU/LMTD, \
+`optimize_heatsink` and `push_heatsink_to_kreate` to design and build 3D heatsinks directly inside Kreate, \
+and `pull_kreate_and_solve` or `solve_3d_thermal` for 3D conduction + convection + T^4 radiation + thermal stress analysis.";
+
+pub fn tools() -> Value {
+    json!([
+        {
+            "name": "fluid_state",
+            "description": "Evaluates real-fluid thermodynamic and transport properties (Peng-Robinson + IAPWS/Wagner saturation dome) for Water, Air, R134a, R410A, R1234yf, CO2, Ammonia, Nitrogen, Hydrogen, or Methane. Supported flash pairs: PT (p_pa + t_k), PH (p_pa + h_j_kg), PS (p_pa + s_j_kg_k), PX (p_pa + quality), TX (t_k + quality).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fluid": { "type": "string", "description": "Water, Air, R134a, R410A, R1234yf, CO2, Ammonia, Nitrogen, Hydrogen, Methane" },
+                    "pair": { "type": "string", "enum": ["PT", "PH", "PS", "PX", "TX"], "default": "PT" },
+                    "p_pa": { "type": "number", "description": "Pressure in Pascals [Pa]" },
+                    "t_k": { "type": "number", "description": "Temperature in Kelvin [K]" },
+                    "h_j_kg": { "type": "number", "description": "Specific enthalpy [J/kg]" },
+                    "s_j_kg_k": { "type": "number", "description": "Specific entropy [J/(kg·K)]" },
+                    "quality": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Vapor quality x (0..1)" }
+                },
+                "required": ["fluid"]
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "estimate_convection",
+            "description": "Computes convective heat transfer coefficient h [W/(m^2·K)], Reynolds, Prandtl, and Nusselt numbers using Churchill-Chu (natural), Pohlhausen/Colburn (external forced), or Gnielinski (internal pipe) correlations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fluid": { "type": "string", "default": "Air" },
+                    "p_pa": { "type": "number", "default": 101325.0 },
+                    "t_bulk_k": { "type": "number", "default": 298.15 },
+                    "t_surface_k": { "type": "number", "default": 343.15 },
+                    "velocity_m_s": { "type": "number", "default": 2.5, "description": "0 for natural convection" },
+                    "char_length_m": { "type": "number", "default": 0.08 },
+                    "internal_pipe": { "type": "boolean", "default": false }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "solve_cycle",
+            "description": "Solves a complete thermodynamic power or refrigeration/heat-pump cycle (Rankine, Brayton, VaporCompression, Otto, Diesel, Stirling) with real-fluid properties, 1st-law efficiency/COP, and 2nd-law component exergy destruction. Updates KThermo GUI live if running.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["Rankine", "Brayton", "VaporCompression", "Otto", "Diesel", "Stirling"] },
+                    "fluid": { "type": "string", "description": "Optional override fluid (e.g. Water, Air, R134a, R410A, CO2, Hydrogen)" },
+                    "mass_flow_kg_s": { "type": "number" },
+                    "p_high_pa": { "type": "number" },
+                    "p_low_pa": { "type": "number" },
+                    "t_high_k": { "type": "number" },
+                    "t_low_k": { "type": "number" },
+                    "eta_turbine": { "type": "number" },
+                    "eta_compressor": { "type": "number" },
+                    "regenerator_effectiveness": { "type": "number" },
+                    "enable_reheat": { "type": "boolean" },
+                    "superheat_k": { "type": "number" },
+                    "subcooling_k": { "type": "number" },
+                    "compression_ratio": { "type": "number" },
+                    "cutoff_ratio": { "type": "number" }
+                },
+                "required": ["kind"]
+            }
+        },
+        {
+            "name": "design_heat_exchanger",
+            "description": "Solves a CounterFlow, ParallelFlow, ShellAndTube1_2, or CrossFlowUnmixed heat exchanger using exact epsilon-NTU and LMTD methods.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "arrangement": { "type": "string", "enum": ["CounterFlow", "ParallelFlow", "ShellAndTube1_2", "CrossFlowUnmixed"], "default": "CounterFlow" },
+                    "t_hot_in_k": { "type": "number", "default": 363.15 },
+                    "m_dot_hot_kg_s": { "type": "number", "default": 1.2 },
+                    "cp_hot_j_kg_k": { "type": "number", "default": 4184.0 },
+                    "t_cold_in_k": { "type": "number", "default": 293.15 },
+                    "m_dot_cold_kg_s": { "type": "number", "default": 1.5 },
+                    "cp_cold_j_kg_k": { "type": "number", "default": 4184.0 },
+                    "u_overall_w_m2_k": { "type": "number", "default": 850.0 },
+                    "area_m2": { "type": "number", "default": 8.5 }
+                }
+            }
+        },
+        {
+            "name": "optimize_heatsink",
+            "description": "Evaluates and optimizes a finned plate heatsink (Aluminum6063 or CopperC10200) to minimize thermal resistance R_theta [K/W] and peak base temperature for a given footprint, heat load [W], and air velocity [m/s].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_width_m": { "type": "number", "default": 0.08 },
+                    "base_length_m": { "type": "number", "default": 0.08 },
+                    "base_thickness_m": { "type": "number", "default": 0.005 },
+                    "fin_height_m": { "type": "number", "default": 0.032 },
+                    "material": { "type": "string", "default": "Aluminum6063" },
+                    "heat_load_w": { "type": "number", "default": 65.0 },
+                    "t_ambient_k": { "type": "number", "default": 298.15 },
+                    "air_velocity_m_s": { "type": "number", "default": 2.5 }
+                }
+            }
+        },
+        {
+            "name": "solve_3d_thermal",
+            "description": "Runs the 3D FVM/FEA steady-state or transient heat transfer solver (conduction k(T) + convection + Stefan-Boltzmann T^4 radiation + thermo-elastic stress) on a preset (`CpuFinnedHeatsink`, `BatteryPackCooling`, `InsulatedSteamPipe`, `MultiChipPcb`) or an external `.stl`/`.obj` mesh file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"], "default": "CpuFinnedHeatsink" },
+                    "mesh_path": { "type": "string", "description": "Optional path to .obj or .stl CAD file to solve instead of preset" },
+                    "material": { "type": "string", "description": "Material name when solving mesh_path (e.g. Aluminum6063, CopperC10200, Stainless304)" },
+                    "heat_power_w": { "type": "number", "description": "Optional override total heat power [W]" },
+                    "t_ambient_k": { "type": "number", "description": "Ambient coolant temperature [K]" },
+                    "h_conv_w_m2_k": { "type": "number", "description": "Convective heat transfer coefficient [W/(m^2·K)]" },
+                    "enable_radiation": { "type": "boolean", "default": true },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 36 },
+                    "transient_duration_s": { "type": "number", "default": 0.0, "description": "0 for steady-state, >0 for transient Crank-Nicolson" },
+                    "transient_dt_s": { "type": "number", "default": 2.0 }
+                }
+            }
+        },
+        {
+            "name": "pull_kreate_and_solve",
+            "description": "Connects directly to a running Kreate 3D CAD instance via Kreate's local bridge.json socket, pulls selected/visible 3D mesh objects in world metres, runs 3D thermal FEA/FVM, and optionally colors the objects inside Kreate by simulated temperature!",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "only_selected": { "type": "boolean", "default": true },
+                    "default_material": { "type": "string", "default": "Aluminum6063" },
+                    "heat_power_w": { "type": "number", "default": 50.0 },
+                    "t_ambient_k": { "type": "number", "default": 298.15 },
+                    "h_conv_w_m2_k": { "type": "number", "default": 20.0 },
+                    "grid_resolution": { "type": "integer", "default": 36 },
+                    "apply_colors_in_kreate": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "push_heatsink_to_kreate",
+            "description": "Generates or optimizes a 3D parametric finned heatsink + CPU die assembly and pushes `kreate.ops.*` commands live into a running Kreate 3D CAD viewport (each part undoable in Kreate).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "optimize_fins": { "type": "boolean", "default": true },
+                    "base_width_m": { "type": "number", "default": 0.08 },
+                    "base_length_m": { "type": "number", "default": 0.08 },
+                    "base_thickness_m": { "type": "number", "default": 0.005 },
+                    "fin_height_m": { "type": "number", "default": 0.032 },
+                    "fin_thickness_m": { "type": "number", "default": 0.0018 },
+                    "fin_count": { "type": "integer", "default": 11 },
+                    "material": { "type": "string", "default": "Aluminum6063" },
+                    "heat_load_w": { "type": "number", "default": 65.0 },
+                    "air_velocity_m_s": { "type": "number", "default": 2.5 }
+                }
+            }
+        },
+        {
+            "name": "export_thermal_mesh",
+            "description": "Solves 3D thermal distribution and writes a Kreate-compatible Binary glTF 2.0 (`.glb`) or Wavefront `.obj` file with per-vertex thermal colormap (`COLOR_0`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output_path": { "type": "string", "description": "Absolute output path ending in .glb or .obj" },
+                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"], "default": "CpuFinnedHeatsink" },
+                    "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" }
+                },
+                "required": ["output_path"]
+            }
+        },
+        {
+            "name": "capture_thermal_viewport",
+            "description": "Captures a PNG image of the live KThermo 3D thermal viewport if the KThermo desktop app is open on screen (returns MCP image content + thermal summary).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional absolute path to also save the PNG" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        }
+    ])
+}
+
+fn prompts() -> Value {
+    json!([
+        {
+            "name": "kreate_thermal_loop",
+            "description": "Closed-loop thermal co-design between Kreate 3D CAD and KThermo FEA solver",
+            "arguments": [
+                { "name": "max_temp_c", "description": "Target maximum allowable temperature in °C (e.g. 75)", "required": true }
+            ]
+        },
+        {
+            "name": "power_cycle_audit",
+            "description": "1st-law and 2nd-law exergy destruction audit of a thermodynamic cycle",
+            "arguments": [
+                { "name": "cycle", "description": "Cycle type (Rankine, Brayton, VaporCompression, Otto, Diesel, Stirling)", "required": true }
+            ]
+        }
+    ])
+}
+
+fn resources() -> Value {
+    json!([
+        {
+            "uri": "kthermo://catalog/fluids",
+            "name": "KThermo Real-Fluid EOS Catalog",
+            "mimeType": "application/json",
+            "description": "Critical constants and operating temperature ranges for all 10 working fluids"
+        },
+        {
+            "uri": "kthermo://catalog/materials",
+            "name": "KThermo Engineering Solid Materials",
+            "mimeType": "application/json",
+            "description": "Thermal conductivity k(T), specific heat, density, emissivity, CTE, and max service temperature"
+        }
+    ])
+}
+
+/// Handles a single JSON-RPC 2.0 MCP message; returns `None` for notifications.
+pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str)?;
+    let id = msg.get("id").cloned();
+    // Notifications have no `id`
+    id.as_ref()?;
+    let id = id.unwrap();
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "initialize" => {
+            let asked = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION);
+            let version = if KNOWN_VERSIONS.contains(&asked) {
+                asked
+            } else {
+                PROTOCOL_VERSION
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": {},
+                        "prompts": {},
+                        "resources": {}
+                    },
+                    "serverInfo": {
+                        "name": "kthermo",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": INSTRUCTIONS
+                }
+            }))
+        }
+        "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "tools": tools() }
+        })),
+        "prompts/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "prompts": prompts() }
+        })),
+        "prompts/get" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let prompt_text = match name {
+                "kreate_thermal_loop" => {
+                    let limit = args
+                        .get("max_temp_c")
+                        .and_then(Value::as_str)
+                        .unwrap_or("75");
+                    format!(
+                        "Run `pull_kreate_and_solve` to fetch the active 3D model from Kreate and solve its 3D temperature field. \
+                         If peak temperature exceeds {limit} °C, run `optimize_heatsink` and `push_heatsink_to_kreate` (or adjust Kreate geometry via kreate-mcp), \
+                         then verify again until T_max <= {limit} °C."
+                    )
+                }
+                "power_cycle_audit" => {
+                    let cyc = args
+                        .get("cycle")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Rankine");
+                    format!(
+                        "Call `solve_cycle` for `{cyc}` and report: (1) 1st-Law efficiency or COP, (2) 2nd-Law efficiency vs Carnot, \
+                         (3) the component with the largest exergy destruction [W], and (4) actionable parameter improvements."
+                    )
+                }
+                _ => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("unknown prompt: {name}") }
+                    }));
+                }
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "messages": [{
+                        "role": "user",
+                        "content": { "type": "text", "text": prompt_text }
+                    }]
+                }
+            }))
+        }
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "resources": resources() }
+        })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            let payload = match uri {
+                "kthermo://catalog/fluids" => {
+                    let list: Vec<Value> = FluidKind::ALL
+                        .iter()
+                        .map(|&f| {
+                            let s = f.spec();
+                            json!({
+                                "code": f.code(),
+                                "name_ko": f.label_ko(),
+                                "name_en": f.label_en(),
+                                "t_crit_k": s.t_crit_k,
+                                "p_crit_pa": s.p_crit_pa,
+                                "t_min_k": s.t_min_k,
+                                "t_max_k": s.t_max_k
+                            })
+                        })
+                        .collect();
+                    json!(list)
+                }
+                "kthermo://catalog/materials" => {
+                    let list: Vec<Value> = SolidMaterialId::PRESETS
+                        .iter()
+                        .map(|&m| serde_json::to_value(SolidMaterial::preset(m)).unwrap())
+                        .collect();
+                    json!(list)
+                }
+                _ => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("unknown resource: {uri}") }
+                    }));
+                }
+            };
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    }]
+                }
+            }))
+        }
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "missing tool name" }
+                }));
+            };
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match dispatch_tool(name, &args) {
+                Ok(content) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": content,
+                        "isError": false
+                    }
+                })),
+                Err(ProtocolOrToolErr::UnknownTool(t)) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": format!("unknown tool: {t}") }
+                })),
+                Err(ProtocolOrToolErr::ToolFailed(why)) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": why }],
+                        "isError": true
+                    }
+                })),
+            }
+        }
+        other => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("method not found: {other}") }
+        })),
+    }
+}
+
+enum ProtocolOrToolErr {
+    UnknownTool(String),
+    ToolFailed(String),
+}
+
+fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolErr> {
+    let text_ok = |val: Value| -> Result<Vec<Value>, ProtocolOrToolErr> {
+        Ok(vec![json!({
+            "type": "text",
+            "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())
+        })])
+    };
+    let fail = |e: String| Err(ProtocolOrToolErr::ToolFailed(e));
+
+    match name {
+        "fluid_state" => {
+            let f_str = args.get("fluid").and_then(Value::as_str).unwrap_or("Water");
+            let Some(fluid) = FluidKind::from_name(f_str) else {
+                return fail(format!("지원하지 않는 유체입니다: {f_str}"));
+            };
+            let pair = args
+                .get("pair")
+                .and_then(Value::as_str)
+                .unwrap_or("PT")
+                .to_ascii_uppercase();
+            let p = args
+                .get("p_pa")
+                .and_then(Value::as_f64)
+                .unwrap_or(101_325.0);
+            let t = args.get("t_k").and_then(Value::as_f64).unwrap_or(298.15);
+            let st = match pair.as_str() {
+                "PT" => state_pt(fluid, p, t),
+                "PH" => {
+                    let h = args
+                        .get("h_j_kg")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| ProtocolOrToolErr::ToolFailed("h_j_kg 필수".into()))?;
+                    state_ph(fluid, p, h)
+                }
+                "PS" => {
+                    let s = args
+                        .get("s_j_kg_k")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| ProtocolOrToolErr::ToolFailed("s_j_kg_k 필수".into()))?;
+                    state_ps(fluid, p, s)
+                }
+                "PX" => {
+                    let x = args
+                        .get("quality")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| ProtocolOrToolErr::ToolFailed("quality 필수".into()))?;
+                    state_px(fluid, p, x)
+                }
+                "TX" => {
+                    let x = args
+                        .get("quality")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| ProtocolOrToolErr::ToolFailed("quality 필수".into()))?;
+                    state_tx(fluid, t, x)
+                }
+                other => return fail(format!("알 수 없는 상태량 조합: {other}")),
+            }
+            .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+
+            text_ok(json!({
+                "fluid": fluid.code(),
+                "phase": st.phase.label_en(),
+                "phase_ko": st.phase.label_ko(),
+                "t_k": st.t_k,
+                "t_celsius": st.t_celsius(),
+                "p_pa": st.p_pa,
+                "p_bar": st.p_bar(),
+                "rho_kg_m3": st.rho_kg_m3,
+                "v_m3_kg": st.v_m3_kg,
+                "h_kj_kg": st.h_j_kg * 1e-3,
+                "s_kj_kg_k": st.s_j_kg_k * 1e-3,
+                "u_kj_kg": st.u_j_kg * 1e-3,
+                "exergy_kj_kg": st.exergy_j_kg * 1e-3,
+                "cp_j_kg_k": st.cp_j_kg_k,
+                "cv_j_kg_k": st.cv_j_kg_k,
+                "quality": st.quality,
+                "z_factor": st.z_factor,
+                "sound_speed_m_s": st.sound_speed_m_s,
+                "mu_pa_s": st.mu_pa_s,
+                "k_w_m_k": st.k_w_m_k,
+                "prandtl": st.prandtl
+            }))
+        }
+        "estimate_convection" => {
+            let fluid = args
+                .get("fluid")
+                .and_then(Value::as_str)
+                .and_then(FluidKind::from_name)
+                .unwrap_or(FluidKind::Air);
+            let p = args
+                .get("p_pa")
+                .and_then(Value::as_f64)
+                .unwrap_or(101_325.0);
+            let tb = args
+                .get("t_bulk_k")
+                .and_then(Value::as_f64)
+                .unwrap_or(298.15);
+            let ts = args
+                .get("t_surface_k")
+                .and_then(Value::as_f64)
+                .unwrap_or(343.15);
+            let vel = args
+                .get("velocity_m_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(2.5);
+            let len = args
+                .get("char_length_m")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.08);
+            let pipe = args
+                .get("internal_pipe")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let est = estimate_convection_h(fluid, p, tb, ts, vel, len, pipe);
+            text_ok(serde_json::to_value(est).unwrap())
+        }
+        "solve_cycle" => {
+            let kind_str = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("Rankine");
+            let kind = match kind_str.to_ascii_lowercase().as_str() {
+                "rankine" => CycleKind::Rankine,
+                "brayton" => CycleKind::Brayton,
+                "vaporcompression" | "vcc" | "heatpump" => CycleKind::VaporCompression,
+                "otto" => CycleKind::Otto,
+                "diesel" => CycleKind::Diesel,
+                "stirling" => CycleKind::Stirling,
+                _ => return fail(format!("지원하지 않는 사이클 종류: {kind_str}")),
+            };
+            let mut cfg = CycleConfig::preset(kind);
+            if let Some(fl) = args
+                .get("fluid")
+                .and_then(Value::as_str)
+                .and_then(FluidKind::from_name)
+            {
+                cfg.fluid = fl;
+            }
+            if let Some(v) = args.get("mass_flow_kg_s").and_then(Value::as_f64) {
+                cfg.mass_flow_kg_s = v;
+            }
+            if let Some(v) = args.get("p_high_pa").and_then(Value::as_f64) {
+                cfg.p_high_pa = v;
+            }
+            if let Some(v) = args.get("p_low_pa").and_then(Value::as_f64) {
+                cfg.p_low_pa = v;
+            }
+            if let Some(v) = args.get("t_high_k").and_then(Value::as_f64) {
+                cfg.t_high_k = v;
+            }
+            if let Some(v) = args.get("t_low_k").and_then(Value::as_f64) {
+                cfg.t_low_k = v;
+            }
+            if let Some(v) = args.get("eta_turbine").and_then(Value::as_f64) {
+                cfg.eta_turbine = v;
+            }
+            if let Some(v) = args.get("eta_compressor").and_then(Value::as_f64) {
+                cfg.eta_compressor = v;
+            }
+            if let Some(v) = args
+                .get("regenerator_effectiveness")
+                .and_then(Value::as_f64)
+            {
+                cfg.regenerator_effectiveness = v;
+            }
+            if let Some(v) = args.get("enable_reheat").and_then(Value::as_bool) {
+                cfg.enable_reheat = v;
+            }
+            if let Some(v) = args.get("superheat_k").and_then(Value::as_f64) {
+                cfg.superheat_k = v;
+            }
+            if let Some(v) = args.get("subcooling_k").and_then(Value::as_f64) {
+                cfg.subcooling_k = v;
+            }
+            if let Some(v) = args.get("compression_ratio").and_then(Value::as_f64) {
+                cfg.compression_ratio = v;
+            }
+            if let Some(v) = args.get("cutoff_ratio").and_then(Value::as_f64) {
+                cfg.cutoff_ratio = v;
+            }
+
+            let res =
+                solve_cycle(&cfg).map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let _ = try_call_live_kthermo_gui(
+                "set_cycle",
+                &serde_json::to_value(&cfg).unwrap_or(Value::Null),
+            );
+
+            let states_out: Vec<Value> = res
+                .states
+                .iter()
+                .map(|s| {
+                    json!({
+                        "index": s.index,
+                        "name_ko": s.name_ko,
+                        "name_en": s.name_en,
+                        "t_celsius": s.state.t_celsius(),
+                        "t_k": s.state.t_k,
+                        "p_kpa": s.state.p_kpa(),
+                        "h_kj_kg": s.state.h_j_kg * 1e-3,
+                        "s_kj_kg_k": s.state.s_j_kg_k * 1e-3,
+                        "quality": s.state.quality,
+                        "phase": s.state.phase.label_en()
+                    })
+                })
+                .collect();
+
+            text_ok(json!({
+                "cycle": format!("{:?}", res.config.kind),
+                "fluid": res.config.fluid.code(),
+                "net_power_kw": res.net_power_w * 1e-3,
+                "q_in_kw": res.q_in_w * 1e-3,
+                "q_out_kw": res.q_out_w * 1e-3,
+                "thermal_efficiency": res.thermal_efficiency,
+                "carnot_efficiency": res.carnot_efficiency,
+                "second_law_efficiency": res.second_law_efficiency,
+                "cop_cooling": res.cop_cooling,
+                "cop_heating": res.cop_heating,
+                "back_work_ratio": res.back_work_ratio,
+                "total_exergy_destruction_kw": res.total_exergy_destruction_w * 1e-3,
+                "components": res.components,
+                "states": states_out,
+                "summary_ko": res.summary_ko,
+                "summary_en": res.summary_en
+            }))
+        }
+        "design_heat_exchanger" => {
+            let mut spec = HeatExchangerSpec::default();
+            if let Some(arr) = args.get("arrangement").and_then(Value::as_str) {
+                spec.arrangement = match arr {
+                    "ParallelFlow" => HxFlowArrangement::ParallelFlow,
+                    "ShellAndTube1_2" => HxFlowArrangement::ShellAndTube1_2,
+                    "CrossFlowUnmixed" => HxFlowArrangement::CrossFlowUnmixed,
+                    _ => HxFlowArrangement::CounterFlow,
+                };
+            }
+            if let Some(v) = args.get("t_hot_in_k").and_then(Value::as_f64) {
+                spec.t_hot_in_k = v;
+            }
+            if let Some(v) = args.get("m_dot_hot_kg_s").and_then(Value::as_f64) {
+                spec.m_dot_hot_kg_s = v;
+            }
+            if let Some(v) = args.get("cp_hot_j_kg_k").and_then(Value::as_f64) {
+                spec.cp_hot_j_kg_k = v;
+            }
+            if let Some(v) = args.get("t_cold_in_k").and_then(Value::as_f64) {
+                spec.t_cold_in_k = v;
+            }
+            if let Some(v) = args.get("m_dot_cold_kg_s").and_then(Value::as_f64) {
+                spec.m_dot_cold_kg_s = v;
+            }
+            if let Some(v) = args.get("cp_cold_j_kg_k").and_then(Value::as_f64) {
+                spec.cp_cold_j_kg_k = v;
+            }
+            if let Some(v) = args.get("u_overall_w_m2_k").and_then(Value::as_f64) {
+                spec.u_overall_w_m2_k = v;
+            }
+            if let Some(v) = args.get("area_m2").and_then(Value::as_f64) {
+                spec.area_m2 = v;
+            }
+            let res = solve_heat_exchanger(&spec);
+            text_ok(serde_json::to_value(res).unwrap())
+        }
+        "optimize_heatsink" => {
+            let mut hp = HeatsinkParams::default();
+            if let Some(v) = args.get("base_width_m").and_then(Value::as_f64) {
+                hp.base_width_m = v;
+            }
+            if let Some(v) = args.get("base_length_m").and_then(Value::as_f64) {
+                hp.base_length_m = v;
+            }
+            if let Some(v) = args.get("base_thickness_m").and_then(Value::as_f64) {
+                hp.base_thickness_m = v;
+            }
+            if let Some(v) = args.get("fin_height_m").and_then(Value::as_f64) {
+                hp.fin_height_m = v;
+            }
+            if let Some(m) = args
+                .get("material")
+                .and_then(Value::as_str)
+                .and_then(SolidMaterialId::from_name)
+            {
+                hp.material = m;
+            }
+            if let Some(v) = args.get("heat_load_w").and_then(Value::as_f64) {
+                hp.heat_load_w = v;
+            }
+            if let Some(v) = args.get("t_ambient_k").and_then(Value::as_f64) {
+                hp.t_ambient_k = v;
+            }
+            if let Some(v) = args.get("air_velocity_m_s").and_then(Value::as_f64) {
+                hp.air_velocity_m_s = v;
+            }
+
+            let initial = evaluate_heatsink(&hp);
+            let (opt_params, opt_rating) = optimize_heatsink(&hp);
+            text_ok(json!({
+                "initial_rating": initial,
+                "optimized_params": opt_params,
+                "optimized_rating": opt_rating
+            }))
+        }
+        "solve_3d_thermal" => {
+            let mut scene = if let Some(path_str) = args.get("mesh_path").and_then(Value::as_str) {
+                let mesh = import_cad_mesh(Path::new(path_str))
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+                let mat = args
+                    .get("material")
+                    .and_then(Value::as_str)
+                    .and_then(SolidMaterialId::from_name)
+                    .unwrap_or(SolidMaterialId::Aluminum6063);
+                let q = args
+                    .get("heat_power_w")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(45.0);
+                ThermalScene3D {
+                    title: path_str.to_string(),
+                    bodies: vec![BodyPart {
+                        name: "Imported_CAD_Part".into(),
+                        material: mat,
+                        mesh,
+                        shape: VolumeShape::CustomMesh,
+                        heat_power_w: q,
+                        fixed_temperature_k: None,
+                    }],
+                    ..ThermalScene3D::default()
+                }
+            } else {
+                let preset = match args
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .unwrap_or("CpuFinnedHeatsink")
+                {
+                    "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                    "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                    "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                    _ => ThermalPreset3D::CpuFinnedHeatsink,
+                };
+                ThermalScene3D::from_preset(preset)
+            };
+
+            if let Some(q) = args.get("heat_power_w").and_then(Value::as_f64) {
+                if let Some(first_src) = scene.bodies.iter_mut().find(|b| b.heat_power_w > 0.0) {
+                    first_src.heat_power_w = q;
+                } else if let Some(first) = scene.bodies.first_mut() {
+                    first.heat_power_w = q;
+                }
+            }
+            if let Some(v) = args.get("t_ambient_k").and_then(Value::as_f64) {
+                scene.t_ambient_k = v;
+            }
+            if let Some(v) = args.get("h_conv_w_m2_k").and_then(Value::as_f64) {
+                scene.h_conv_w_m2_k = v;
+            }
+            if let Some(v) = args.get("enable_radiation").and_then(Value::as_bool) {
+                scene.enable_radiation = v;
+            }
+            if let Some(v) = args.get("grid_resolution").and_then(Value::as_u64) {
+                scene.grid_resolution = v as usize;
+            }
+            if let Some(v) = args.get("transient_duration_s").and_then(Value::as_f64) {
+                scene.transient_duration_s = v;
+            }
+            if let Some(v) = args.get("transient_dt_s").and_then(Value::as_f64) {
+                scene.transient_dt_s = v;
+            }
+
+            let _ = try_call_live_kthermo_gui(
+                "set_scene_3d",
+                &serde_json::to_value(&scene).unwrap_or(Value::Null),
+            );
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+
+            text_ok(json!({
+                "title": scene.title,
+                "grid_dims": sol.dims,
+                "t_min_celsius": sol.t_min_k - 273.15,
+                "t_mean_celsius": sol.t_mean_k - 273.15,
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "t_max_k": sol.t_max_k,
+                "hotspot_pos_m": sol.hotspot_pos,
+                "r_theta_ja_k_w": sol.r_theta_ja_k_w,
+                "total_heat_in_w": sol.total_heat_in_w,
+                "q_convection_out_w": sol.q_convection_out_w,
+                "q_radiation_out_w": sol.q_radiation_out_w,
+                "energy_balance_rel_err": sol.energy_balance_rel_err,
+                "max_thermal_stress_mpa": sol.max_thermal_stress_mpa,
+                "linear_iterations": sol.linear_iterations,
+                "nonlinear_iterations": sol.nonlinear_iterations,
+                "final_residual": sol.final_residual,
+                "bodies": sol.body_summaries,
+                "transient_frame_count": sol.transient_frames.len(),
+                "diagnosis_ko": sol.diagnosis_ko,
+                "diagnosis_en": sol.diagnosis_en
+            }))
+        }
+        "pull_kreate_and_solve" => {
+            let Some(ep) = discover_kreate() else {
+                return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다. Kreate를 먼저 실행해주세요.".into());
+            };
+            let only_sel = args
+                .get("only_selected")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mat = args
+                .get("default_material")
+                .and_then(Value::as_str)
+                .and_then(SolidMaterialId::from_name)
+                .unwrap_or(SolidMaterialId::Aluminum6063);
+            let mut bodies = pull_bodies_from_kreate(&ep, only_sel, mat)
+                .map_err(ProtocolOrToolErr::ToolFailed)?;
+            let q = args
+                .get("heat_power_w")
+                .and_then(Value::as_f64)
+                .unwrap_or(50.0);
+            if bodies.iter().all(|b| b.heat_power_w == 0.0) {
+                if let Some(first) = bodies.first_mut() {
+                    first.heat_power_w = q;
+                }
+            }
+            let scene = ThermalScene3D {
+                title: "Kreate Live Scene".into(),
+                bodies,
+                t_ambient_k: args
+                    .get("t_ambient_k")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(298.15),
+                h_conv_w_m2_k: args
+                    .get("h_conv_w_m2_k")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(20.0),
+                enable_radiation: true,
+                insulate_bottom: false,
+                grid_resolution: args
+                    .get("grid_resolution")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(36) as usize,
+                transient_duration_s: 0.0,
+                transient_dt_s: 2.0,
+                initial_temperature_k: 298.15,
+            };
+            let _ = try_call_live_kthermo_gui(
+                "set_scene_3d",
+                &serde_json::to_value(&scene).unwrap_or(Value::Null),
+            );
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+
+            let mut colored = false;
+            if args
+                .get("apply_colors_in_kreate")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                let pairs: Vec<(String, f64)> = sol
+                    .body_summaries
+                    .iter()
+                    .map(|b| (b.name.clone(), b.t_max_k))
+                    .collect();
+                colored = push_thermal_colors_to_kreate(
+                    &ep,
+                    &pairs,
+                    sol.t_min_k,
+                    sol.t_max_k,
+                    ColormapKind::Ironbow,
+                )
+                .is_ok();
+            }
+
+            text_ok(json!({
+                "kreate_port": ep.port,
+                "pulled_bodies": sol.body_summaries.len(),
+                "colored_in_kreate": colored,
+                "t_min_celsius": sol.t_min_k - 273.15,
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "r_theta_ja_k_w": sol.r_theta_ja_k_w,
+                "bodies": sol.body_summaries,
+                "diagnosis_ko": sol.diagnosis_ko
+            }))
+        }
+        "push_heatsink_to_kreate" => {
+            let Some(ep) = discover_kreate() else {
+                return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다. Kreate를 먼저 실행해주세요.".into());
+            };
+            let mut hp = HeatsinkParams::default();
+            if let Some(v) = args.get("base_width_m").and_then(Value::as_f64) {
+                hp.base_width_m = v;
+            }
+            if let Some(v) = args.get("base_length_m").and_then(Value::as_f64) {
+                hp.base_length_m = v;
+            }
+            if let Some(v) = args.get("base_thickness_m").and_then(Value::as_f64) {
+                hp.base_thickness_m = v;
+            }
+            if let Some(v) = args.get("fin_height_m").and_then(Value::as_f64) {
+                hp.fin_height_m = v;
+            }
+            if let Some(v) = args.get("fin_thickness_m").and_then(Value::as_f64) {
+                hp.fin_thickness_m = v;
+            }
+            if let Some(v) = args.get("fin_count").and_then(Value::as_u64) {
+                hp.fin_count = v as usize;
+            }
+            if let Some(m) = args
+                .get("material")
+                .and_then(Value::as_str)
+                .and_then(SolidMaterialId::from_name)
+            {
+                hp.material = m;
+            }
+            if let Some(v) = args.get("heat_load_w").and_then(Value::as_f64) {
+                hp.heat_load_w = v;
+            }
+            if let Some(v) = args.get("air_velocity_m_s").and_then(Value::as_f64) {
+                hp.air_velocity_m_s = v;
+            }
+
+            let (final_hp, rating) = if args
+                .get("optimize_fins")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                optimize_heatsink(&hp)
+            } else {
+                let r = evaluate_heatsink(&hp);
+                (hp, r)
+            };
+            let reply =
+                push_heatsink_to_kreate(&ep, &final_hp).map_err(ProtocolOrToolErr::ToolFailed)?;
+            text_ok(json!({
+                "kreate_port": ep.port,
+                "heatsink": final_hp,
+                "rating": rating,
+                "kreate_reply": reply
+            }))
+        }
+        "export_thermal_mesh" => {
+            let Some(out_path) = args.get("output_path").and_then(Value::as_str) else {
+                return fail("output_path 필수 (.glb 또는 .obj)".into());
+            };
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let cmap = match args
+                .get("colormap")
+                .and_then(Value::as_str)
+                .unwrap_or("Ironbow")
+            {
+                "Turbo" => ColormapKind::Turbo,
+                "Inferno" => ColormapKind::Inferno,
+                "Viridis" => ColormapKind::Viridis,
+                "Coolwarm" => ColormapKind::Coolwarm,
+                _ => ColormapKind::Ironbow,
+            };
+            let scene = ThermalScene3D::from_preset(preset);
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let span = (sol.t_max_k - sol.t_min_k).max(0.5) as f32;
+            let colors: Vec<[f32; 3]> = sol
+                .vertex_temps_k
+                .iter()
+                .map(|&tk| cmap.sample((tk - sol.t_min_k as f32) / span))
+                .collect();
+            let path = Path::new(out_path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if out_path.to_ascii_lowercase().ends_with(".obj") {
+                export_thermal_obj(path, &sol.combined_mesh, &colors, &sol.vertex_temps_k)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            } else {
+                export_thermal_glb(path, &sol.combined_mesh, &colors)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            }
+            text_ok(json!({
+                "exported_path": out_path,
+                "vertices": sol.combined_mesh.positions.len(),
+                "triangles": sol.combined_mesh.indices.len(),
+                "t_min_celsius": sol.t_min_k - 273.15,
+                "t_max_celsius": sol.t_max_k - 273.15
+            }))
+        }
+        "capture_thermal_viewport" => {
+            if let Some(res) = try_call_live_kthermo_gui("capture_viewport", args) {
+                match res {
+                    Ok(val) => {
+                        if let Some(b64) = val.get("png_base64").and_then(Value::as_str) {
+                            return Ok(vec![
+                                json!({
+                                    "type": "image",
+                                    "mimeType": "image/png",
+                                    "data": b64
+                                }),
+                                json!({
+                                    "type": "text",
+                                    "text": serde_json::to_string_pretty(&json!({
+                                        "width": val.get("width"),
+                                        "height": val.get("height"),
+                                        "t_min_celsius": val.get("t_min_celsius"),
+                                        "t_max_celsius": val.get("t_max_celsius"),
+                                        "saved_path": val.get("saved_path")
+                                    })).unwrap_or_default()
+                                }),
+                            ]);
+                        }
+                        text_ok(val)
+                    }
+                    Err(e) => fail(e),
+                }
+            } else {
+                fail("KThermo 데스크톱 창이 열려 있지 않아 실시간 뷰포트 캡처를 건너뛰었습니다. (솔버 계산 도구는 창 없이도 모두 작동합니다)".into())
+            }
+        }
+        unknown => Err(ProtocolOrToolErr::UnknownTool(unknown.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_initialize_and_headless_solver_tools_work() {
+        let init = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18" }
+        }))
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "kthermo");
+
+        let list = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }))
+        .unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+
+        let solve = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "solve_3d_thermal",
+                "arguments": { "preset": "CpuFinnedHeatsink", "grid_resolution": 20 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(solve["result"]["isError"], false);
+        let txt = solve["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains("t_max_celsius"));
+    }
+}

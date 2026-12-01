@@ -1,0 +1,908 @@
+//! 3D triangle meshes, multi-body thermal assemblies, parametric engineering presets,
+//! and CAD file I/O (STL ASCII/Binary, Wavefront OBJ, Binary glTF 2.0 `.glb` with vertex thermal colors).
+
+use std::path::Path;
+
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+use crate::hx::HeatsinkParams;
+use crate::materials::SolidMaterialId;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TriMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<[u32; 3]>,
+}
+
+impl Default for TriMesh {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TriMesh {
+    pub fn new() -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    pub fn recompute_normals(&mut self) {
+        let mut accum = vec![Vec3::ZERO; self.positions.len()];
+        for &[i0, i1, i2] in &self.indices {
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                self.positions.get(i0 as usize),
+                self.positions.get(i1 as usize),
+                self.positions.get(i2 as usize),
+            ) else {
+                continue;
+            };
+            let v0 = Vec3::from_array(p0);
+            let v1 = Vec3::from_array(p1);
+            let v2 = Vec3::from_array(p2);
+            let fnrm = (v1 - v0).cross(v2 - v0);
+            accum[i0 as usize] += fnrm;
+            accum[i1 as usize] += fnrm;
+            accum[i2 as usize] += fnrm;
+        }
+        self.normals = accum
+            .into_iter()
+            .map(|n| n.try_normalize().unwrap_or(Vec3::Z).to_array())
+            .collect();
+    }
+
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        if self.positions.is_empty() {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        let mut mn = Vec3::splat(f32::INFINITY);
+        let mut mx = Vec3::splat(f32::NEG_INFINITY);
+        for &p in &self.positions {
+            let v = Vec3::from_array(p);
+            mn = mn.min(v);
+            mx = mx.max(v);
+        }
+        (mn.to_array(), mx.to_array())
+    }
+
+    pub fn append(&mut self, other: &TriMesh) {
+        let base = self.positions.len() as u32;
+        self.positions.extend_from_slice(&other.positions);
+        if other.normals.len() == other.positions.len() {
+            self.normals.extend_from_slice(&other.normals);
+        } else {
+            self.normals
+                .extend(std::iter::repeat_n([0.0, 0.0, 1.0], other.positions.len()));
+        }
+        for &[a, b, c] in &other.indices {
+            self.indices.push([base + a, base + b, base + c]);
+        }
+    }
+
+    /// Creates an axis-aligned box with crisp per-face normals (`min` .. `max`).
+    pub fn box_solid(min: [f32; 3], max: [f32; 3]) -> Self {
+        let [x0, y0, z0] = min;
+        let [x1, y1, z1] = max;
+        let faces: [([[f32; 3]; 4], [f32; 3]); 6] = [
+            // +Z top
+            (
+                [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+                [0.0, 0.0, 1.0],
+            ),
+            // -Z bottom
+            (
+                [[x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0]],
+                [0.0, 0.0, -1.0],
+            ),
+            // +X right
+            (
+                [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
+                [1.0, 0.0, 0.0],
+            ),
+            // -X left
+            (
+                [[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]],
+                [-1.0, 0.0, 0.0],
+            ),
+            // +Y back
+            (
+                [[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]],
+                [0.0, 1.0, 0.0],
+            ),
+            // -Y front
+            (
+                [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+                [0.0, -1.0, 0.0],
+            ),
+        ];
+        let mut mesh = Self::new();
+        for (quad, nrm) in faces {
+            let b = mesh.positions.len() as u32;
+            mesh.positions.extend_from_slice(&quad);
+            mesh.normals.extend_from_slice(&[nrm; 4]);
+            mesh.indices.push([b, b + 1, b + 2]);
+            mesh.indices.push([b, b + 2, b + 3]);
+        }
+        mesh
+    }
+
+    /// Creates a solid or hollow tube/cylinder along the Z axis (`r_inner = 0.0` for solid cylinder).
+    pub fn cylinder_z(
+        center_xy: [f32; 2],
+        z0: f32,
+        z1: f32,
+        r_inner: f32,
+        r_outer: f32,
+        segments: usize,
+    ) -> Self {
+        let segs = segments.max(12);
+        let [cx, cy] = center_xy;
+        let mut mesh = Self::new();
+        let two_pi = std::f32::consts::TAU;
+
+        for i in 0..segs {
+            let a0 = two_pi * (i as f32) / (segs as f32);
+            let a1 = two_pi * ((i + 1) as f32) / (segs as f32);
+            let (c0, s0) = (a0.cos(), a0.sin());
+            let (c1, s1) = (a1.cos(), a1.sin());
+
+            // Outer wall
+            let b = mesh.positions.len() as u32;
+            mesh.positions.extend_from_slice(&[
+                [cx + r_outer * c0, cy + r_outer * s0, z0],
+                [cx + r_outer * c1, cy + r_outer * s1, z0],
+                [cx + r_outer * c1, cy + r_outer * s1, z1],
+                [cx + r_outer * c0, cy + r_outer * s0, z1],
+            ]);
+            mesh.normals.extend_from_slice(&[
+                [c0, s0, 0.0],
+                [c1, s1, 0.0],
+                [c1, s1, 0.0],
+                [c0, s0, 0.0],
+            ]);
+            mesh.indices.push([b, b + 1, b + 2]);
+            mesh.indices.push([b, b + 2, b + 3]);
+
+            if r_inner > 1e-5 {
+                // Inner wall
+                let bi = mesh.positions.len() as u32;
+                mesh.positions.extend_from_slice(&[
+                    [cx + r_inner * c1, cy + r_inner * s1, z0],
+                    [cx + r_inner * c0, cy + r_inner * s0, z0],
+                    [cx + r_inner * c0, cy + r_inner * s0, z1],
+                    [cx + r_inner * c1, cy + r_inner * s1, z1],
+                ]);
+                mesh.normals.extend_from_slice(&[
+                    [-c1, -s1, 0.0],
+                    [-c0, -s0, 0.0],
+                    [-c0, -s0, 0.0],
+                    [-c1, -s1, 0.0],
+                ]);
+                mesh.indices.push([bi, bi + 1, bi + 2]);
+                mesh.indices.push([bi, bi + 2, bi + 3]);
+
+                // Top & bottom annulus caps
+                let bt = mesh.positions.len() as u32;
+                mesh.positions.extend_from_slice(&[
+                    [cx + r_inner * c0, cy + r_inner * s0, z1],
+                    [cx + r_outer * c0, cy + r_outer * s0, z1],
+                    [cx + r_outer * c1, cy + r_outer * s1, z1],
+                    [cx + r_inner * c1, cy + r_inner * s1, z1],
+                ]);
+                mesh.normals.extend_from_slice(&[[0.0, 0.0, 1.0]; 4]);
+                mesh.indices.push([bt, bt + 1, bt + 2]);
+                mesh.indices.push([bt, bt + 2, bt + 3]);
+
+                let bb = mesh.positions.len() as u32;
+                mesh.positions.extend_from_slice(&[
+                    [cx + r_outer * c0, cy + r_outer * s0, z0],
+                    [cx + r_inner * c0, cy + r_inner * s0, z0],
+                    [cx + r_inner * c1, cy + r_inner * s1, z0],
+                    [cx + r_outer * c1, cy + r_outer * s1, z0],
+                ]);
+                mesh.normals.extend_from_slice(&[[0.0, 0.0, -1.0]; 4]);
+                mesh.indices.push([bb, bb + 1, bb + 2]);
+                mesh.indices.push([bb, bb + 2, bb + 3]);
+            } else {
+                // Solid disc caps
+                let bt = mesh.positions.len() as u32;
+                mesh.positions.extend_from_slice(&[
+                    [cx, cy, z1],
+                    [cx + r_outer * c0, cy + r_outer * s0, z1],
+                    [cx + r_outer * c1, cy + r_outer * s1, z1],
+                ]);
+                mesh.normals.extend_from_slice(&[[0.0, 0.0, 1.0]; 3]);
+                mesh.indices.push([bt, bt + 1, bt + 2]);
+
+                let bb = mesh.positions.len() as u32;
+                mesh.positions.extend_from_slice(&[
+                    [cx, cy, z0],
+                    [cx + r_outer * c1, cy + r_outer * s1, z0],
+                    [cx + r_outer * c0, cy + r_outer * s0, z0],
+                ]);
+                mesh.normals.extend_from_slice(&[[0.0, 0.0, -1.0]; 3]);
+                mesh.indices.push([bb, bb + 1, bb + 2]);
+            }
+        }
+        mesh
+    }
+}
+
+/// Analytic volumetric shape hint for exact voxelization (falls back to ray-cast parity on `CustomMesh`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum VolumeShape {
+    Box {
+        min: [f32; 3],
+        max: [f32; 3],
+    },
+    CylinderZ {
+        center_xy: [f32; 2],
+        z0: f32,
+        z1: f32,
+        r_inner: f32,
+        r_outer: f32,
+    },
+    CustomMesh,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BodyPart {
+    pub name: String,
+    pub material: SolidMaterialId,
+    pub mesh: TriMesh,
+    pub shape: VolumeShape,
+    /// Total internal heat source in this body [W].
+    pub heat_power_w: f64,
+    /// Optional fixed Dirichlet temperature [K] on this body (e.g. constant-T steam core or cold plate).
+    pub fixed_temperature_k: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThermalPreset3D {
+    CpuFinnedHeatsink,
+    BatteryPackCooling,
+    InsulatedSteamPipe,
+    MultiChipPcb,
+}
+
+impl ThermalPreset3D {
+    pub const ALL: [ThermalPreset3D; 4] = [
+        Self::CpuFinnedHeatsink,
+        Self::BatteryPackCooling,
+        Self::InsulatedSteamPipe,
+        Self::MultiChipPcb,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::CpuFinnedHeatsink => "CPU + 알루미늄 핀 방열판 (65W 공랭)",
+            Self::BatteryPackCooling => "전기차 21700 배터리 팩 & 수냉 플레이트",
+            Self::InsulatedSteamPipe => "고온 증기 배관 & 미네랄울 단열재",
+            Self::MultiChipPcb => "멀티칩 인쇄회로기판 (SoC + VRM 발열)",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::CpuFinnedHeatsink => "CPU + Finned Aluminum Heatsink (65W)",
+            Self::BatteryPackCooling => "EV 21700 Battery Module & Cold Plate",
+            Self::InsulatedSteamPipe => "Insulated High-Temp Steam Pipe",
+            Self::MultiChipPcb => "Multi-Chip FR-4 PCB (SoC + VRM)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThermalScene3D {
+    pub title: String,
+    pub bodies: Vec<BodyPart>,
+    /// Ambient fluid temperature [K].
+    pub t_ambient_k: f64,
+    /// Convective heat transfer coefficient `h` [W/(m^2·K)] on exposed surfaces.
+    pub h_conv_w_m2_k: f64,
+    /// Enable nonlinear Stefan-Boltzmann `T^4` surface thermal radiation.
+    pub enable_radiation: bool,
+    /// Insulate the minimum-Z bottom boundary (`z = z_min`).
+    pub insulate_bottom: bool,
+    /// Grid resolution along longest axis (`16..=80`).
+    pub grid_resolution: usize,
+    /// Transient simulation duration [s] (`0.0` = steady-state).
+    pub transient_duration_s: f64,
+    /// Transient time step [s].
+    pub transient_dt_s: f64,
+    /// Initial solid temperature [K] for transient analysis.
+    pub initial_temperature_k: f64,
+}
+
+impl Default for ThermalScene3D {
+    fn default() -> Self {
+        Self::from_heatsink(&HeatsinkParams::default())
+    }
+}
+
+impl ThermalScene3D {
+    pub fn from_preset(preset: ThermalPreset3D) -> Self {
+        match preset {
+            ThermalPreset3D::CpuFinnedHeatsink => Self::from_heatsink(&HeatsinkParams::default()),
+            ThermalPreset3D::BatteryPackCooling => Self::battery_pack_scene(),
+            ThermalPreset3D::InsulatedSteamPipe => Self::insulated_pipe_scene(),
+            ThermalPreset3D::MultiChipPcb => Self::multichip_pcb_scene(),
+        }
+    }
+
+    pub fn from_heatsink(hp: &HeatsinkParams) -> Self {
+        let hw = (hp.base_width_m * 0.5) as f32;
+        let hl = (hp.base_length_m * 0.5) as f32;
+        let bt = hp.base_thickness_m as f32;
+        let fh = hp.fin_height_m as f32;
+        let ft = hp.fin_thickness_m as f32;
+
+        let mut bodies = Vec::new();
+
+        // 1. Silicon CPU Die underneath center (32 mm x 32 mm x 1.5 mm)
+        let die_half = (0.016_f32).min(hw * 0.6);
+        let die_min = [-die_half, -die_half, -0.0022];
+        let die_max = [die_half, die_half, -0.0006];
+        bodies.push(BodyPart {
+            name: "CPU_Die".into(),
+            material: SolidMaterialId::SiliconDie,
+            mesh: TriMesh::box_solid(die_min, die_max),
+            shape: VolumeShape::Box {
+                min: die_min,
+                max: die_max,
+            },
+            heat_power_w: hp.heat_load_w,
+            fixed_temperature_k: None,
+        });
+
+        // 2. Thermal Interface Paste (TIM) layer
+        let tim_min = [-die_half, -die_half, -0.0006];
+        let tim_max = [die_half, die_half, 0.0];
+        bodies.push(BodyPart {
+            name: "TIM_Layer".into(),
+            material: SolidMaterialId::ThermalPasteTim,
+            mesh: TriMesh::box_solid(tim_min, tim_max),
+            shape: VolumeShape::Box {
+                min: tim_min,
+                max: tim_max,
+            },
+            heat_power_w: 0.0,
+            fixed_temperature_k: None,
+        });
+
+        // 3. Heatsink Base + Extruded Fins merged or separate
+        let base_min = [-hw, -hl, 0.0];
+        let base_max = [hw, hl, bt];
+        bodies.push(BodyPart {
+            name: "Heatsink_Base".into(),
+            material: hp.material,
+            mesh: TriMesh::box_solid(base_min, base_max),
+            shape: VolumeShape::Box {
+                min: base_min,
+                max: base_max,
+            },
+            heat_power_w: 0.0,
+            fixed_temperature_k: None,
+        });
+
+        let n = hp.fin_count.max(2);
+        let pitch = if n > 1 {
+            (hp.base_width_m as f32 - ft) / (n - 1) as f32
+        } else {
+            0.0
+        };
+        for i in 0..n {
+            let x0 = -hw + i as f32 * pitch;
+            let x1 = (x0 + ft).min(hw);
+            let f_min = [x0, -hl, bt];
+            let f_max = [x1, hl, bt + fh];
+            bodies.push(BodyPart {
+                name: format!("Fin_{:02}", i + 1),
+                material: hp.material,
+                mesh: TriMesh::box_solid(f_min, f_max),
+                shape: VolumeShape::Box {
+                    min: f_min,
+                    max: f_max,
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+            });
+        }
+
+        let rating = crate::hx::evaluate_heatsink(hp);
+        Self {
+            title: "CPU + Finned Heatsink".into(),
+            bodies,
+            t_ambient_k: hp.t_ambient_k,
+            h_conv_w_m2_k: rating.h_conv_w_m2_k.max(8.0),
+            enable_radiation: true,
+            insulate_bottom: true,
+            grid_resolution: 38,
+            transient_duration_s: 0.0,
+            transient_dt_s: 2.0,
+            initial_temperature_k: hp.t_ambient_k,
+        }
+    }
+
+    pub fn battery_pack_scene() -> Self {
+        let mut bodies = Vec::new();
+        // Liquid-cooled aluminum baseplate at 22 °C (295.15 K)
+        let cp_min = [-0.030, -0.030, -0.005];
+        let cp_max = [0.030, 0.030, 0.0];
+        bodies.push(BodyPart {
+            name: "Liquid_Cold_Plate".into(),
+            material: SolidMaterialId::Aluminum6061,
+            mesh: TriMesh::box_solid(cp_min, cp_max),
+            shape: VolumeShape::Box {
+                min: cp_min,
+                max: cp_max,
+            },
+            heat_power_w: 0.0,
+            fixed_temperature_k: Some(295.15),
+        });
+
+        // 4 x 21700 Cylindrical cells (Cell #1 experiencing high fast-charge load 28W, others 9W)
+        let offsets = [
+            ([-0.013, -0.013], 28.0, "Cell_1_HotSpot"),
+            ([0.013, -0.013], 9.0, "Cell_2"),
+            ([-0.013, 0.013], 9.0, "Cell_3"),
+            ([0.013, 0.013], 9.0, "Cell_4"),
+        ];
+        for (xy, q, name) in offsets {
+            bodies.push(BodyPart {
+                name: name.into(),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::cylinder_z(xy, 0.0, 0.070, 0.0, 0.0105, 24),
+                shape: VolumeShape::CylinderZ {
+                    center_xy: xy,
+                    z0: 0.0,
+                    z1: 0.070,
+                    r_inner: 0.0,
+                    r_outer: 0.0105,
+                },
+                heat_power_w: q,
+                fixed_temperature_k: None,
+            });
+        }
+
+        Self {
+            title: "EV 21700 Battery Pack".into(),
+            bodies,
+            t_ambient_k: 303.15,
+            h_conv_w_m2_k: 12.0,
+            enable_radiation: true,
+            insulate_bottom: false,
+            grid_resolution: 36,
+            transient_duration_s: 0.0,
+            transient_dt_s: 5.0,
+            initial_temperature_k: 298.15,
+        }
+    }
+
+    pub fn insulated_pipe_scene() -> Self {
+        let bodies = vec![
+            // Inner Stainless 304 Steam Pipe carrying 185 °C steam
+            BodyPart {
+                name: "Steam_Pipe_SS304".into(),
+                material: SolidMaterialId::Stainless304,
+                mesh: TriMesh::cylinder_z([0.0, 0.0], -0.060, 0.060, 0.022, 0.028, 32),
+                shape: VolumeShape::CylinderZ {
+                    center_xy: [0.0, 0.0],
+                    z0: -0.060,
+                    z1: 0.060,
+                    r_inner: 0.022,
+                    r_outer: 0.028,
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: Some(458.15), // 185 °C steam wall
+            },
+            // Outer Mineral Wool Insulation Jacket
+            BodyPart {
+                name: "Mineral_Insulation_Jacket".into(),
+                material: SolidMaterialId::MineralInsulation,
+                mesh: TriMesh::cylinder_z([0.0, 0.0], -0.060, 0.060, 0.028, 0.052, 32),
+                shape: VolumeShape::CylinderZ {
+                    center_xy: [0.0, 0.0],
+                    z0: -0.060,
+                    z1: 0.060,
+                    r_inner: 0.028,
+                    r_outer: 0.052,
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+            },
+        ];
+
+        Self {
+            title: "Insulated Steam Pipe".into(),
+            bodies,
+            t_ambient_k: 293.15,
+            h_conv_w_m2_k: 14.0,
+            enable_radiation: true,
+            insulate_bottom: false,
+            grid_resolution: 38,
+            transient_duration_s: 0.0,
+            transient_dt_s: 10.0,
+            initial_temperature_k: 293.15,
+        }
+    }
+
+    pub fn multichip_pcb_scene() -> Self {
+        let bodies = vec![
+            BodyPart {
+                name: "FR4_Motherboard".into(),
+                material: SolidMaterialId::Fr4Pcb,
+                mesh: TriMesh::box_solid([-0.055, -0.045, 0.0], [0.055, 0.045, 0.0024]),
+                shape: VolumeShape::Box {
+                    min: [-0.055, -0.045, 0.0],
+                    max: [0.055, 0.045, 0.0024],
+                },
+                heat_power_w: 1.5,
+                fixed_temperature_k: None,
+            },
+            BodyPart {
+                name: "Main_SoC_Die".into(),
+                material: SolidMaterialId::SiliconDie,
+                mesh: TriMesh::box_solid([-0.012, -0.012, 0.0024], [0.012, 0.012, 0.0052]),
+                shape: VolumeShape::Box {
+                    min: [-0.012, -0.012, 0.0024],
+                    max: [0.012, 0.012, 0.0052],
+                },
+                heat_power_w: 18.0,
+                fixed_temperature_k: None,
+            },
+            BodyPart {
+                name: "Copper_Heat_Spreader".into(),
+                material: SolidMaterialId::CopperC10200,
+                mesh: TriMesh::box_solid([-0.022, -0.022, 0.0052], [0.022, 0.022, 0.0080]),
+                shape: VolumeShape::Box {
+                    min: [-0.022, -0.022, 0.0052],
+                    max: [0.022, 0.022, 0.0080],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+            },
+            BodyPart {
+                name: "VRM_MOSFET_Bank".into(),
+                material: SolidMaterialId::SiliconDie,
+                mesh: TriMesh::box_solid([-0.045, -0.028, 0.0024], [-0.032, 0.028, 0.0055]),
+                shape: VolumeShape::Box {
+                    min: [-0.045, -0.028, 0.0024],
+                    max: [-0.032, 0.028, 0.0055],
+                },
+                heat_power_w: 8.5,
+                fixed_temperature_k: None,
+            },
+            BodyPart {
+                name: "DRAM_Package".into(),
+                material: SolidMaterialId::AluminaCeramic,
+                mesh: TriMesh::box_solid([0.028, -0.018, 0.0024], [0.044, 0.018, 0.0048]),
+                shape: VolumeShape::Box {
+                    min: [0.028, -0.018, 0.0024],
+                    max: [0.044, 0.018, 0.0048],
+                },
+                heat_power_w: 3.2,
+                fixed_temperature_k: None,
+            },
+        ];
+
+        Self {
+            title: "Multi-Chip FR-4 PCB".into(),
+            bodies,
+            t_ambient_k: 298.15,
+            h_conv_w_m2_k: 22.0,
+            enable_radiation: true,
+            insulate_bottom: false,
+            grid_resolution: 40,
+            transient_duration_s: 0.0,
+            transient_dt_s: 2.0,
+            initial_temperature_k: 298.15,
+        }
+    }
+
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        if self.bodies.is_empty() {
+            return ([-0.05; 3], [0.05; 3]);
+        }
+        let mut mn = Vec3::splat(f32::INFINITY);
+        let mut mx = Vec3::splat(f32::NEG_INFINITY);
+        for b in &self.bodies {
+            let (b0, b1) = b.mesh.bounds();
+            mn = mn.min(Vec3::from_array(b0));
+            mx = mx.max(Vec3::from_array(b1));
+        }
+        (mn.to_array(), mx.to_array())
+    }
+}
+
+/// Parses Wavefront `.obj` or ASCII/Binary `.stl` from bytes based on filename extension.
+pub fn import_cad_mesh(path: &Path) -> anyhow::Result<TriMesh> {
+    let bytes = std::fs::read(path)?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "obj" => parse_obj(&String::from_utf8_lossy(&bytes)),
+        "stl" => parse_stl(&bytes),
+        _ => anyhow::bail!(
+            "지원하지 않는 메쉬 포맷입니다 (.obj 또는 .stl 지원): {}",
+            path.display()
+        ),
+    }
+}
+
+pub fn parse_obj(text: &str) -> anyhow::Result<TriMesh> {
+    let mut raw_pos: Vec<[f32; 3]> = Vec::new();
+    let mut mesh = TriMesh::new();
+
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("v ") {
+            let mut it = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f32>().ok());
+            if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
+                raw_pos.push([x, y, z]);
+            }
+        } else if let Some(rest) = line.strip_prefix("f ") {
+            let verts: Vec<u32> = rest
+                .split_whitespace()
+                .filter_map(|tok| {
+                    let v_str = tok.split('/').next()?;
+                    let idx: isize = v_str.parse().ok()?;
+                    let resolved = if idx > 0 {
+                        (idx - 1) as usize
+                    } else {
+                        raw_pos.len().checked_sub((-idx) as usize)?
+                    };
+                    if resolved < raw_pos.len() {
+                        Some(resolved as u32)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if verts.len() >= 3 {
+                for k in 1..(verts.len() - 1) {
+                    mesh.indices.push([verts[0], verts[k], verts[k + 1]]);
+                }
+            }
+        }
+    }
+    mesh.positions = raw_pos;
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        anyhow::bail!("OBJ 파일에 유효한 삼각형 메쉬가 없습니다");
+    }
+    mesh.recompute_normals();
+    Ok(mesh)
+}
+
+pub fn parse_stl(bytes: &[u8]) -> anyhow::Result<TriMesh> {
+    // Check binary STL: 80-byte header + u32 tri_count + 50 * tri_count bytes
+    if bytes.len() >= 84 {
+        let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+        let expected = 84usize.saturating_add(count.saturating_mul(50));
+        if count > 0 && expected == bytes.len() {
+            let mut mesh = TriMesh::new();
+            mesh.positions.reserve(count * 3);
+            mesh.normals.reserve(count * 3);
+            mesh.indices.reserve(count);
+            for i in 0..count {
+                let off = 84 + i * 50;
+                let f = |k: usize| -> f32 {
+                    f32::from_le_bytes(bytes[off + k * 4..off + k * 4 + 4].try_into().unwrap())
+                };
+                let nrm = [f(0), f(1), f(2)];
+                let v0 = [f(3), f(4), f(5)];
+                let v1 = [f(6), f(7), f(8)];
+                let v2 = [f(9), f(10), f(11)];
+                let b = mesh.positions.len() as u32;
+                mesh.positions.extend_from_slice(&[v0, v1, v2]);
+                mesh.normals.extend_from_slice(&[nrm, nrm, nrm]);
+                mesh.indices.push([b, b + 1, b + 2]);
+            }
+            if mesh
+                .normals
+                .iter()
+                .any(|n| n[0] == 0.0 && n[1] == 0.0 && n[2] == 0.0)
+            {
+                mesh.recompute_normals();
+            }
+            return Ok(mesh);
+        }
+    }
+
+    // ASCII STL fallback
+    let text = String::from_utf8_lossy(bytes);
+    let mut mesh = TriMesh::new();
+    let mut tri_verts: Vec<[f32; 3]> = Vec::with_capacity(3);
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("vertex ") {
+            let mut it = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f32>().ok());
+            if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
+                tri_verts.push([x, y, z]);
+                if tri_verts.len() == 3 {
+                    let b = mesh.positions.len() as u32;
+                    mesh.positions.extend_from_slice(&tri_verts);
+                    mesh.indices.push([b, b + 1, b + 2]);
+                    tri_verts.clear();
+                }
+            }
+        }
+    }
+    if mesh.indices.is_empty() {
+        anyhow::bail!("STL 파일에서 삼각형을 읽을 수 없습니다");
+    }
+    mesh.recompute_normals();
+    Ok(mesh)
+}
+
+/// Exports a solved thermal mesh as Wavefront `.obj` with per-vertex RGB colors (`v x y z r g b`) + temperature comments.
+pub fn export_thermal_obj(
+    path: &Path,
+    mesh: &TriMesh,
+    colors_rgb: &[[f32; 3]],
+    temps_k: &[f32],
+) -> anyhow::Result<()> {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(mesh.positions.len() * 64 + mesh.indices.len() * 32);
+    writeln!(
+        out,
+        "# KThermo Thermal Export (Kreate compatible OBJ with vertex RGB)"
+    )?;
+    for (i, pos) in mesh.positions.iter().enumerate() {
+        let c = colors_rgb.get(i).copied().unwrap_or([0.8, 0.8, 0.8]);
+        let tk = temps_k.get(i).copied().unwrap_or(298.15);
+        writeln!(
+            out,
+            "v {:.6} {:.6} {:.6} {:.4} {:.4} {:.4} # {:.2}C",
+            pos[0],
+            pos[1],
+            pos[2],
+            c[0],
+            c[1],
+            c[2],
+            tk - 273.15
+        )?;
+    }
+    for n in &mesh.normals {
+        writeln!(out, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2])?;
+    }
+    for &[a, b, c] in &mesh.indices {
+        let (i0, i1, i2) = (a + 1, b + 1, c + 1);
+        writeln!(out, "f {i0}//{i0} {i1}//{i1} {i2}//{i2}")?;
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// Exports a self-contained Binary glTF 2.0 (`.glb`) with `POSITION`, `NORMAL`, `COLOR_0` (thermal colormap) and `INDICES`,
+/// directly openable in **Kreate**, Blender, Three.js, and Windows/macOS viewers!
+pub fn export_thermal_glb(
+    path: &Path,
+    mesh: &TriMesh,
+    colors_rgb: &[[f32; 3]],
+) -> anyhow::Result<()> {
+    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+        anyhow::bail!("내보낼 메쉬가 비어 있습니다");
+    }
+    let v_count = mesh.positions.len();
+    let i_count = mesh.indices.len() * 3;
+    let (min_p, max_p) = mesh.bounds();
+
+    let mut bin: Vec<u8> = Vec::new();
+    // 0: POSITION (VEC3 f32)
+    let pos_offset = bin.len();
+    for p in &mesh.positions {
+        for &c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let pos_len = bin.len() - pos_offset;
+
+    // 1: NORMAL (VEC3 f32)
+    let nrm_offset = bin.len();
+    for i in 0..v_count {
+        let n = mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+        for &c in &n {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let nrm_len = bin.len() - nrm_offset;
+
+    // 2: COLOR_0 (VEC4 f32 linear RGBA)
+    let col_offset = bin.len();
+    for i in 0..v_count {
+        let srgb = colors_rgb.get(i).copied().unwrap_or([0.8, 0.8, 0.8]);
+        let lin = [
+            srgb[0].clamp(0.0, 1.0).powf(2.2),
+            srgb[1].clamp(0.0, 1.0).powf(2.2),
+            srgb[2].clamp(0.0, 1.0).powf(2.2),
+            1.0_f32,
+        ];
+        for &c in &lin {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let col_len = bin.len() - col_offset;
+
+    // 3: INDICES (SCALAR u32)
+    let idx_offset = bin.len();
+    for tri in &mesh.indices {
+        for &ix in tri {
+            bin.extend_from_slice(&ix.to_le_bytes());
+        }
+    }
+    let idx_len = bin.len() - idx_offset;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let gltf_json = serde_json::json!({
+        "asset": { "version": "2.0", "generator": "KThermo 0.1.0 (Kreate Thermal Companion)" },
+        "scene": 0,
+        "scenes": [{ "name": "KThermo_Result", "nodes": [0] }],
+        "nodes": [{ "name": "ThermalFieldMesh", "mesh": 0 }],
+        "materials": [{
+            "name": "ThermalColormap",
+            "doubleSided": true,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.08,
+                "roughnessFactor": 0.42
+            }
+        }],
+        "meshes": [{
+            "name": "ThermalFieldMesh",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "COLOR_0": 2 },
+                "indices": 3,
+                "material": 0
+            }]
+        }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_offset, "byteLength": pos_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": nrm_offset, "byteLength": nrm_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": col_offset, "byteLength": col_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len, "target": 34963 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": v_count, "type": "VEC3", "min": min_p, "max": max_p },
+            { "bufferView": 1, "componentType": 5126, "count": v_count, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": v_count, "type": "VEC4" },
+            { "bufferView": 3, "componentType": 5125, "count": i_count, "type": "SCALAR" }
+        ]
+    });
+
+    let mut json_bytes = serde_json::to_vec(&gltf_json)?;
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    // JSON chunk
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+    glb.extend_from_slice(&json_bytes);
+    // BIN chunk
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+    glb.extend_from_slice(&bin);
+
+    std::fs::write(path, glb)?;
+    Ok(())
+}

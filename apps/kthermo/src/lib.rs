@@ -1,0 +1,570 @@
+//! Shared cross-platform `wgpu` + `egui` + `winit` shell for KThermo (Windows, macOS, Linux, Android)
+//! plus headless full-UI offscreen showcase renderer for automated visual verification & CI!
+
+pub mod i18n;
+pub mod plots;
+pub mod renderer3d;
+pub mod ui;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::window::{Window, WindowId};
+
+use kthermo_core::cycles::CycleConfig;
+use kthermo_core::mesh3d::ThermalScene3D;
+use kthermo_kreate::encode_base64;
+use kthermo_kreate::local_bridge::{
+    kthermo_bridge_info_path, start_local_bridge, KThermoBridgeServer,
+};
+
+use crate::i18n::WorkspaceTab;
+use crate::renderer3d::{OffscreenViewport, ThermalRenderer3D};
+use crate::ui::{draw_app_ui, install_korean_fonts_and_theme, AppState};
+
+struct GpuSurfaceState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    thermal_renderer: ThermalRenderer3D,
+    offscreen_vp: OffscreenViewport,
+}
+
+pub struct KThermoApp {
+    egui_ctx: egui::Context,
+    state: AppState,
+    gpu: Option<GpuSurfaceState>,
+    bridge: Option<KThermoBridgeServer>,
+    fonts_installed: bool,
+}
+
+impl Default for KThermoApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KThermoApp {
+    pub fn new() -> Self {
+        Self {
+            egui_ctx: egui::Context::default(),
+            state: AppState::default(),
+            gpu: None,
+            bridge: None,
+            fonts_installed: false,
+        }
+    }
+
+    fn serve_mcp_bridge(&mut self) {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return;
+        };
+        let pending = bridge.pending();
+        if pending.is_empty() {
+            return;
+        }
+        for req in pending {
+            let reply = match req.method.as_str() {
+                "set_scene_3d" => {
+                    match serde_json::from_value::<ThermalScene3D>(req.params.clone()) {
+                        Ok(sc) => {
+                            self.state.scene_3d = sc;
+                            let (mn, mx) = self.state.scene_3d.bounds();
+                            self.state.camera.fit_bounds(mn, mx);
+                            self.state.run_3d_solver();
+                            self.state.tab = WorkspaceTab::Thermal3D;
+                            Ok(json!({ "updated": true }))
+                        }
+                        Err(e) => Err(format!("invalid scene json: {e}")),
+                    }
+                }
+                "set_cycle" => match serde_json::from_value::<CycleConfig>(req.params.clone()) {
+                    Ok(cfg) => {
+                        self.state.cycle_cfg = cfg;
+                        self.state.run_cycle_solver();
+                        self.state.tab = WorkspaceTab::Cycles;
+                        Ok(json!({ "updated": true }))
+                    }
+                    Err(e) => Err(format!("invalid cycle json: {e}")),
+                },
+                "capture_viewport" => self.capture_live_viewport(&req.params),
+                other => Err(format!("unknown GUI bridge method: {other}")),
+            };
+            req.answer(reply);
+        }
+        if let Some(ref g) = self.gpu {
+            g.window.request_redraw();
+        }
+    }
+
+    fn capture_live_viewport(&mut self, params: &Value) -> Result<Value, String> {
+        let Some(ref mut g) = self.gpu else {
+            return Err("GPU surface is not active".into());
+        };
+        if self.state.mesh_dirty_gpu {
+            if let Some(ref sol) = self.state.solution_3d {
+                g.thermal_renderer.upload_solution(
+                    &g.device,
+                    sol,
+                    self.state.colormap,
+                    self.state.field_mode,
+                    self.state.transient_frame_idx,
+                );
+                self.state.mesh_dirty_gpu = false;
+            }
+        }
+        let mut enc = g
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mcp capture enc"),
+            });
+        g.thermal_renderer.render(
+            &g.queue,
+            &mut enc,
+            &g.offscreen_vp,
+            &self.state.camera,
+            self.state.slice_axis,
+            self.state.slice_frac,
+            self.state.show_isotherms,
+            self.state.show_flux_arrows,
+        );
+        g.queue.submit(Some(enc.finish()));
+
+        let png = g
+            .offscreen_vp
+            .capture_png_bytes(&g.device, &g.queue)
+            .map_err(|e| e.to_string())?;
+        let mut saved_path = None;
+        if let Some(path_str) = params.get("path").and_then(Value::as_str) {
+            std::fs::write(path_str, &png).map_err(|e| e.to_string())?;
+            saved_path = Some(path_str.to_string());
+        }
+        let (tmin, tmax) = self
+            .state
+            .solution_3d
+            .as_ref()
+            .map(|s| (s.t_min_k - 273.15, s.t_max_k - 273.15))
+            .unwrap_or((25.0, 75.0));
+
+        Ok(json!({
+            "png_base64": encode_base64(&png),
+            "width": g.offscreen_vp.width,
+            "height": g.offscreen_vp.height,
+            "t_min_celsius": tmin,
+            "t_max_celsius": tmax,
+            "saved_path": saved_path
+        }))
+    }
+
+    fn redraw(&mut self) {
+        self.serve_mcp_bridge();
+        let Some(ref mut g) = self.gpu else {
+            return;
+        };
+        if g.config.width == 0 || g.config.height == 0 {
+            return;
+        }
+
+        if self.state.mesh_dirty_gpu {
+            if let Some(ref sol) = self.state.solution_3d {
+                g.thermal_renderer.upload_solution(
+                    &g.device,
+                    sol,
+                    self.state.colormap,
+                    self.state.field_mode,
+                    self.state.transient_frame_idx,
+                );
+            }
+            self.state.mesh_dirty_gpu = false;
+        }
+
+        let frame = match g.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                g.surface.configure(&g.device, &g.config);
+                return;
+            }
+            _ => return,
+        };
+        let surface_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let raw_input = g.egui_state.take_egui_input(&g.window);
+        let scalar_range = g.thermal_renderer.scalar_range;
+        let vp_tex_id = g.offscreen_vp.egui_tex_id;
+        let mut wanted_vp_px = None;
+
+        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            wanted_vp_px = draw_app_ui(ui, &mut self.state, vp_tex_id, scalar_range);
+        });
+
+        g.egui_state
+            .handle_platform_output(&g.window, full_output.platform_output);
+
+        if let Some((vw, vh)) = wanted_vp_px {
+            g.offscreen_vp
+                .ensure_size(&g.device, &mut g.egui_renderer, vw, vh);
+        }
+        if self.state.mesh_dirty_gpu {
+            if let Some(ref sol) = self.state.solution_3d {
+                g.thermal_renderer.upload_solution(
+                    &g.device,
+                    sol,
+                    self.state.colormap,
+                    self.state.field_mode,
+                    self.state.transient_frame_idx,
+                );
+            }
+            self.state.mesh_dirty_gpu = false;
+        }
+
+        let mut encoder = g
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kthermo frame encoder"),
+            });
+
+        if self.state.tab == WorkspaceTab::Thermal3D {
+            g.thermal_renderer.render(
+                &g.queue,
+                &mut encoder,
+                &g.offscreen_vp,
+                &self.state.camera,
+                self.state.slice_axis,
+                self.state.slice_frac,
+                self.state.show_isotherms,
+                self.state.show_flux_arrows,
+            );
+        }
+
+        let paint_jobs = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, delta) in &full_output.textures_delta.set {
+            g.egui_renderer
+                .update_texture(&g.device, &g.queue, *id, delta);
+        }
+
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [g.config.width, g.config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+        let extra =
+            g.egui_renderer
+                .update_buffers(&g.device, &g.queue, &mut encoder, &paint_jobs, &screen);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kthermo egui pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &surface_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            g.egui_renderer
+                .render(&mut pass.forget_lifetime(), &paint_jobs, &screen);
+        }
+
+        for id in &full_output.textures_delta.free {
+            g.egui_renderer.free_texture(id);
+        }
+
+        g.queue
+            .submit(extra.into_iter().chain(Some(encoder.finish())));
+        frame.present();
+    }
+}
+
+impl ApplicationHandler for KThermoApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("KThermo — 열역학 & 3D 열전달 시뮬레이터 (Kreate + MCP)")
+            .with_inner_size(winit::dpi::LogicalSize::new(1380.0, 860.0));
+        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+
+        let desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
+        let instance = wgpu::Instance::new(desc);
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("create wgpu surface");
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("no compatible GPU adapter found");
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("kthermo device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("request wgpu device");
+
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: Vec::new(),
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        if !self.fonts_installed {
+            install_korean_fonts_and_theme(&self.egui_ctx);
+            self.fonts_installed = true;
+        }
+
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let mut thermal_renderer = ThermalRenderer3D::new(&device);
+        if let Some(ref sol) = self.state.solution_3d {
+            thermal_renderer.upload_solution(
+                &device,
+                sol,
+                self.state.colormap,
+                self.state.field_mode,
+                self.state.transient_frame_idx,
+            );
+            self.state.mesh_dirty_gpu = false;
+        }
+        let offscreen_vp = OffscreenViewport::new(&device, Some(&mut egui_renderer), 900, 720);
+
+        if self.bridge.is_none() {
+            if let Some(info_path) = kthermo_bridge_info_path() {
+                let win_wake = window.clone();
+                if let Ok(b) = start_local_bridge(&info_path, move || {
+                    win_wake.request_redraw();
+                }) {
+                    self.state.local_bridge_port = Some(b.port);
+                    self.bridge = Some(b);
+                }
+            }
+        }
+
+        self.gpu = Some(GpuSurfaceState {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            egui_state,
+            egui_renderer,
+            thermal_renderer,
+            offscreen_vp,
+        });
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // Android drops its NativeWindow on suspend; release GPU surface cleanly.
+        self.gpu = None;
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if let Some(ref mut g) = self.gpu {
+            let resp = g.egui_state.on_window_event(&g.window, &event);
+            if resp.repaint {
+                g.window.request_redraw();
+            }
+        }
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(PhysicalSize { width, height }) => {
+                if let Some(ref mut g) = self.gpu {
+                    if width > 0 && height > 0 {
+                        g.config.width = width;
+                        g.config.height = height;
+                        g.surface.configure(&g.device, &g.config);
+                        g.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run_event_loop(event_loop: EventLoop<()>) -> anyhow::Result<()> {
+    let mut app = KThermoApp::new();
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+/// Renders headless full-UI & 3D thermal showcase PNG images using `wgpu` (works on Vulkan/Lavapipe, Metal, DX12)
+/// so CI and headless environments can verify the exact visual output without a window server!
+pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    let desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
+    let instance = wgpu::Instance::new(desc);
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("kthermo headless device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: adapter.limits(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))?;
+
+    let width = 1440u32;
+    let height = 900u32;
+    let ctx = egui::Context::default();
+    install_korean_fonts_and_theme(&ctx);
+    let mut state = AppState::default();
+
+    let mut egui_renderer = egui_wgpu::Renderer::new(
+        &device,
+        OffscreenViewport::RENDER_FORMAT,
+        egui_wgpu::RendererOptions::default(),
+    );
+    let mut thermal_renderer = ThermalRenderer3D::new(&device);
+    if let Some(ref sol) = state.solution_3d {
+        thermal_renderer.upload_solution(
+            &device,
+            sol,
+            state.colormap,
+            state.field_mode,
+            state.transient_frame_idx,
+        );
+        state.mesh_dirty_gpu = false;
+    }
+    let mut vp_3d = OffscreenViewport::new(&device, Some(&mut egui_renderer), 980, 780);
+    let ui_canvas = OffscreenViewport::new(&device, None, width, height);
+
+    for (tab, filename) in [
+        (WorkspaceTab::Thermal3D, "kthermo_ui_3d.png"),
+        (WorkspaceTab::Cycles, "kthermo_ui_cycles.png"),
+        (WorkspaceTab::KreateMcp, "kthermo_ui_kreate_mcp.png"),
+    ] {
+        state.tab = tab;
+        // Run two passes so egui layout settles exact sizes and textures
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width as f32, height as f32),
+                )),
+                ..Default::default()
+            };
+            let sr = thermal_renderer.scalar_range;
+            let tex_id = vp_3d.egui_tex_id;
+            let mut wanted = None;
+            let out = ctx.run_ui(raw, |ui| {
+                wanted = draw_app_ui(ui, &mut state, tex_id, sr);
+            });
+            if let Some((vw, vh)) = wanted {
+                vp_3d.ensure_size(&device, &mut egui_renderer, vw, vh);
+            }
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("headless showcase enc"),
+            });
+            if tab == WorkspaceTab::Thermal3D {
+                thermal_renderer.render(
+                    &queue,
+                    &mut encoder,
+                    &vp_3d,
+                    &state.camera,
+                    state.slice_axis,
+                    state.slice_frac,
+                    state.show_isotherms,
+                    state.show_flux_arrows,
+                );
+            }
+            for (id, delta) in &out.textures_delta.set {
+                egui_renderer.update_texture(&device, &queue, *id, delta);
+            }
+            let jobs = ctx.tessellate(out.shapes, 1.0);
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [width, height],
+                pixels_per_point: 1.0,
+            };
+            let extra = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("headless egui pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &ui_canvas.render_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                egui_renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+            }
+            for id in &out.textures_delta.free {
+                egui_renderer.free_texture(id);
+            }
+            queue.submit(extra.into_iter().chain(Some(encoder.finish())));
+        }
+        let png = ui_canvas.capture_png_bytes(&device, &queue)?;
+        std::fs::write(out_dir.join(filename), png)?;
+    }
+
+    Ok(())
+}

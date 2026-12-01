@@ -1,0 +1,18 @@
+[package]
+name = "kthermo-android"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "kthermo_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[target.'cfg(target_os = "android")'.dependencies]
+kthermo = { path = "../kthermo" }
+winit = { workspace = true, features = ["android-native-activity"] }
+anyhow.workspace = true
