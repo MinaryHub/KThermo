@@ -9,20 +9,22 @@ use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind};
 use kthermo_core::fluids::{state_pt, FluidKind};
 use kthermo_core::hx::{optimize_heatsink, HeatsinkParams};
 use kthermo_core::mesh3d::{export_thermal_glb, ThermalPreset3D, ThermalScene3D};
+use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
 use kthermo_core::solver3d::solve_thermal_3d;
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::{discover_kreate, push_heatsink_to_kreate};
 
 fn print_help() {
     println!(
-        "KThermo CLI {} — 열역학 & 3D 열전달 시뮬레이터 커맨드라인 도구
+        "KThermo CLI {} — 열역학 & 3D 열전달·유동 시뮬레이터 커맨드라인 도구
 
 사용법:
   kthermo-cli state <Fluid> <P_Pa> <T_K>          실제유체 상태량 계산 (예: Water 8000000 773.15)
   kthermo-cli cycle <Rankine|Brayton|VCC|Otto|Diesel|Stirling>
                                                   열역학 사이클 해석 및 엑서지 분석 JSON 출력
-  kthermo-cli thermal3d [Cpu|Battery|Pipe|Pcb] [out.glb]
-                                                  3D 유한체적 열전달 해석 및 열화상 GLB 내보내기
+  kthermo-cli thermal3d [Cpu|Battery|Pipe|Pcb] [out.glb] [--cfd] [--velocity 3.5] [--transient 60]
+                        [--contact-r 2.5e-5] [--html report.html] [--csv report.csv]
+                                                  3D 유한체적 열전달·CFD 해석 및 GLB/HTML/CSV 내보내기
   kthermo-cli kreate-heatsink [W_watts]           실행 중인 Kreate에 최적 방열판 3D 모델 즉시 생성
 ",
         env!("CARGO_PKG_VERSION")
@@ -82,6 +84,7 @@ fn main() -> anyhow::Result<()> {
         "thermal3d" => {
             let preset = match args
                 .get(1)
+                .filter(|s| !s.starts_with("--"))
                 .map(|s| s.to_ascii_lowercase())
                 .as_deref()
                 .unwrap_or("cpu")
@@ -91,9 +94,70 @@ fn main() -> anyhow::Result<()> {
                 "pcb" => ThermalPreset3D::MultiChipPcb,
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
-            let scene = ThermalScene3D::from_preset(preset);
+            let mut scene = ThermalScene3D::from_preset(preset);
+            let mut glb_out: Option<String> = None;
+            let mut html_out: Option<String> = None;
+            let mut csv_out: Option<String> = None;
+
+            let mut i = 1;
+            if args.get(1).is_some_and(|s| !s.starts_with("--")) {
+                i = 2;
+            }
+            if args.get(i).is_some_and(|s| !s.starts_with("--")) {
+                glb_out = Some(args[i].clone());
+                i += 1;
+            }
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--cfd" => {
+                        scene.cfd.enabled = true;
+                        scene.cfd.t_inlet_k = scene.t_ambient_k;
+                    }
+                    "--velocity" => {
+                        if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                            scene.cfd.inlet_velocity_m_s = v;
+                            scene.cfd.enabled = true;
+                            i += 1;
+                        }
+                    }
+                    "--transient" => {
+                        if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                            scene.transient_duration_s = v;
+                            scene.transient_dt_s = (v / 20.0).max(0.5);
+                            i += 1;
+                        }
+                    }
+                    "--contact-r" => {
+                        if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<f64>().ok()) {
+                            scene.default_contact_resistance_m2_k_w = v;
+                            i += 1;
+                        }
+                    }
+                    "--glb" => {
+                        if let Some(p) = args.get(i + 1) {
+                            glb_out = Some(p.clone());
+                            i += 1;
+                        }
+                    }
+                    "--html" => {
+                        if let Some(p) = args.get(i + 1) {
+                            html_out = Some(p.clone());
+                            i += 1;
+                        }
+                    }
+                    "--csv" => {
+                        if let Some(p) = args.get(i + 1) {
+                            csv_out = Some(p.clone());
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+
             let sol = solve_thermal_3d(&scene)?;
-            if let Some(glb_path) = args.get(2) {
+            if let Some(ref glb_path) = glb_out {
                 let span = (sol.t_max_k - sol.t_min_k).max(0.5) as f32;
                 let cols: Vec<[f32; 3]> = sol
                     .vertex_temps_k
@@ -101,6 +165,12 @@ fn main() -> anyhow::Result<()> {
                     .map(|&tk| ColormapKind::Ironbow.sample((tk - sol.t_min_k as f32) / span))
                     .collect();
                 export_thermal_glb(Path::new(glb_path), &sol.combined_mesh, &cols)?;
+            }
+            if let Some(ref html_path) = html_out {
+                export_thermal_html_report(Path::new(html_path), &scene, &sol, None)?;
+            }
+            if let Some(ref csv_path) = csv_out {
+                export_thermal_csv(Path::new(csv_path), &scene, &sol)?;
             }
             println!(
                 "{}",
@@ -111,6 +181,15 @@ fn main() -> anyhow::Result<()> {
                     "t_max_c": sol.t_max_k - 273.15,
                     "r_theta_ja_k_w": sol.r_theta_ja_k_w,
                     "energy_balance_rel_err": sol.energy_balance_rel_err,
+                    "transient_frames": sol.transient_frames.len(),
+                    "cfd": sol.cfd_result.as_ref().map(|c| json!({
+                        "pressure_drop_pa": c.pressure_drop_pa,
+                        "pumping_power_w": c.pumping_power_w,
+                        "t_outlet_c": c.t_outlet_k - 273.15,
+                        "mean_h_w_m2_k": c.mean_h_w_m2_k,
+                        "mean_reynolds": c.mean_reynolds,
+                        "regime": c.regime_ko,
+                    })),
                     "bodies": sol.body_summaries,
                 }))?
             );

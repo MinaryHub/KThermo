@@ -7,12 +7,14 @@
 
 ## 주요 기능 / Key Features
 
-### 1. 3D 열전달 FVM/FEA 솔버 (`kthermo-core::solver3d`)
-- **정상 상태(Steady-state) & 과도 상태(Transient, Crank-Nicolson $\theta = 0.65$)** 3D 복셀 유한체적(FVM) 솔버
-- **다중 물리(Multiphysics)**: 온도 의존 열전도도 $k(T)$ (12종 고체 프리셋 + 사용자 정의), 자연/강제 대류($h$, Churchill-Chu / Colburn / Gnielinski), 비선형 복사($\varepsilon \sigma (T^4 - T_\infty^4)$ 뉴턴 반복), 열응력(von Mises 추정), 3D 열유속 벡터($\vec{q} = -k \nabla T$), 에너지 보존 오차 검증
+### 1. 3D 열전달·유동 FVM/FEA 솔버 (`kthermo-core::solver3d`, `cfd_channel`, `report`)
+- **정상 상태(Steady-state) & 과도 상태(Transient, Crank-Nicolson $\theta = 0.65$)** 3D 복셀 유한체적(FVM) 솔버 + **과도 승온 실시간 애니메이션 재생(▶/⏸, 배속, $T(t)$ 곡선)**
+- **접촉열저항(TIM, $R''_c$) & 면별 경계조건**: 부품 접합면 열접촉저항, 방향별 면 경계조건(열유속 $q''$, 고정온도 $T$, 대류 $h$, 단열)
+- **간이 CFD 채널 유동·압력강하 연동**: 실제유체 물성 기반 유로 단면적·수력직경 $D_h$, 층류(Shah-London)/난류(Gnielinski) 마찰계수·압력강하 $\Delta P$·팬/펌프 동력, 발달 대류계수 $h(x)$, 유동 방향 유체 온도 상승 $T_{\text{fluid}}(x)$ 연성 해석 및 **3D CFD 속도 벡터 오버레이**
+- **다중 물리(Multiphysics)**: 온도 의존 열전도도 $k(T)$ (12종 고체 프리셋), 비선형 복사($\varepsilon \sigma (T^4 - T_\infty^4)$ 뉴턴 반복), 열응력(von Mises), 3D 열유속 벡터($\vec{q} = -k \nabla T$), 에너지 보존 오차 검증
+- **엔지니어링 보고서 내보내기**: 3D 스냅샷 + SVG 과도/CFD 그래프 + 부품 안전성 표가 포함된 **HTML 보고서** 및 Excel 호환 UTF-8 **CSV**
 - **고속 병렬 선형 솔버**: CSR 희소 행렬 + Rayon 병렬 Jacobi-PCG
-- **프리셋 4종**: CPU 핀 방열판, EV 배터리 팩 냉각, 단열 증기 배관, 멀티칩 PCB
-- **실시간 3D GPU 열화상 뷰포트**: `wgpu` + `egui` 기반 5종 컬러맵(Ironbow, Turbo, Inferno, Viridis, Coolwarm), 단면 슬라이스(Cut-Plane), 열유속 화살표 오버레이
+- **실시간 3D GPU 열화상 뷰포트**: `wgpu` + `egui` 기반 5종 컬러맵(Ironbow, Turbo, Inferno, Viridis, Coolwarm), 단면 슬라이스(Cut-Plane), 열유속·CFD 유동 화살표 오버레이
 
 ### 2. 실제 유체 열역학 사이클 & 물성 솔버 (`kthermo-core::fluids`, `cycles`, `hx`)
 - **실제 유체 10종**: Water/Steam (IAPWS Wagner $P_{\text{sat}}$), Air, R134a, R410A, R1234yf, CO₂, Ammonia, Nitrogen, Hydrogen, Methane — Peng-Robinson 상태방정식 이탈 함수 + Lee-Kesler 포화곡선
@@ -31,7 +33,7 @@
 
 ### 5. 초보자 & 전문가 듀얼 모드 + 크로스 플랫폼
 - **초보자 모드(Beginner)**: 직관적인 한국어/영어 가이드, 프리셋 원클릭 해석, 핵심 요약 지표
-- **전문가 모드(Expert)**: 격자 해상도, Newton/PCG 수렴 허용오차, 복사 방사율, 온도 의존 물성, 엑서지 파괴 상세표, 단면/열유속 제어
+- **전문가 모드(Expert)**: 격자 해상도, Newton/PCG 수렴 허용오차, 접촉열저항, 면별 경계조건, CFD 유동 연성, 엑서지 파괴 상세표, 단면/열유속 제어
 - **지원 플랫폼**: Windows, macOS (Apple Silicon / Intel), Linux, Android (Vulkan NativeActivity APK)
 
 ---
@@ -50,16 +52,17 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 }
 ```
 
-### 제공 MCP 도구 (10개)
+### 제공 MCP 도구 (11개)
 - `fluid_state` — 실제 유체 상태량(PT/PH/PS/PX/TX) 계산
 - `estimate_convection` — 대류 열전달 계수 $h$, Re, Pr, Nu 계산
 - `solve_cycle` — 6종 열역학 사이클 및 엑서지 해석
 - `design_heat_exchanger` — $\varepsilon$-NTU / LMTD 열교환기 설계
 - `optimize_heatsink` — 목표 접합 온도 기반 방열판 핀 형상 최적화
-- `solve_3d_thermal` — 3D 열전달 FVM 해석 및 선택적 `.glb` 열화상 내보내기
+- `solve_3d_thermal` — 3D 열전달 FVM + 접촉열저항 + 면별 BC + 간이 CFD 연성 해석
 - `pull_kreate_and_solve` — 실행 중인 Kreate 씬에서 메쉬를 불러와 3D 열해석 수행
 - `push_heatsink_to_kreate` — 최적화된 방열판 3D 모델을 Kreate에 생성
-- `push_thermal_colors_to_kreate` — 해석된 온도 컬러를 Kreate 오브젝트 재질에 반영
+- `export_thermal_mesh` — 열화상 컬러맵이 입혀진 `.glb`/`.obj` 내보내기
+- `export_thermal_report` — SVG 차트 포함 HTML 엔지니어링 보고서 및 CSV 내보내기
 - `capture_thermal_viewport` — 실행 중인 KThermo 3D 뷰포트 PNG 캡처
 
 ---

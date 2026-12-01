@@ -136,6 +136,7 @@ impl KThermoApp {
             self.state.slice_frac,
             self.state.show_isotherms,
             self.state.show_flux_arrows,
+            self.state.show_cfd_arrows,
         );
         g.queue.submit(Some(enc.finish()));
 
@@ -167,6 +168,8 @@ impl KThermoApp {
 
     fn redraw(&mut self) {
         self.serve_mcp_bridge();
+        let animating = self.state.tick_transient_animation();
+
         let Some(ref mut g) = self.gpu else {
             return;
         };
@@ -245,6 +248,7 @@ impl KThermoApp {
                 self.state.slice_frac,
                 self.state.show_isotherms,
                 self.state.show_flux_arrows,
+                self.state.show_cfd_arrows,
             );
         }
 
@@ -291,6 +295,36 @@ impl KThermoApp {
         g.queue
             .submit(extra.into_iter().chain(Some(encoder.finish())));
         frame.present();
+
+        if let Some(report_path) = self.state.pending_html_report_path.take() {
+            if let Some(ref sol) = self.state.solution_3d {
+                let png_b64 = g
+                    .offscreen_vp
+                    .capture_png_bytes(&g.device, &g.queue)
+                    .ok()
+                    .map(|bytes| encode_base64(&bytes));
+                match kthermo_core::report::export_thermal_html_report(
+                    &report_path,
+                    &self.state.scene_3d,
+                    sol,
+                    png_b64.as_deref(),
+                ) {
+                    Ok(()) => {
+                        self.state.status_toast = format!(
+                            "HTML 엔지니어링 보고서 저장 완료: {}",
+                            report_path.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.state.status_toast = format!("HTML 보고서 저장 오류: {e}");
+                    }
+                }
+            }
+        }
+
+        if animating || self.state.transient_playing {
+            g.window.request_redraw();
+        }
     }
 }
 
@@ -489,12 +523,35 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     let mut vp_3d = OffscreenViewport::new(&device, Some(&mut egui_renderer), 980, 780);
     let ui_canvas = OffscreenViewport::new(&device, None, width, height);
 
-    for (tab, filename) in [
+    for (idx, (tab, filename)) in [
         (WorkspaceTab::Thermal3D, "kthermo_ui_3d.png"),
+        (WorkspaceTab::Thermal3D, "kthermo_ui_cfd_transient.png"),
         (WorkspaceTab::Cycles, "kthermo_ui_cycles.png"),
         (WorkspaceTab::KreateMcp, "kthermo_ui_kreate_mcp.png"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         state.tab = tab;
+        if idx == 1 {
+            // Showcase v0.2.0: Conjugate CFD streamlines + Transient 0->60s heating + Contact R
+            state.scene_3d.cfd.enabled = true;
+            state.scene_3d.cfd.inlet_velocity_m_s = 3.5;
+            state.scene_3d.transient_duration_s = 60.0;
+            state.scene_3d.transient_dt_s = 3.0;
+            state.scene_3d.default_contact_resistance_m2_k_w = 25e-6;
+            state.show_cfd_arrows = true;
+            state.run_3d_solver();
+            if let Some(ref sol) = state.solution_3d {
+                thermal_renderer.upload_solution(
+                    &device,
+                    sol,
+                    state.colormap,
+                    state.field_mode,
+                    state.transient_frame_idx,
+                );
+            }
+        }
         // Run two passes so egui layout settles exact sizes and textures
         for _ in 0..2 {
             let raw = egui::RawInput {
@@ -527,6 +584,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                     state.slice_frac,
                     state.show_isotherms,
                     state.show_flux_arrows,
+                    state.show_cfd_arrows,
                 );
             }
             for (id, delta) in &out.textures_delta.set {

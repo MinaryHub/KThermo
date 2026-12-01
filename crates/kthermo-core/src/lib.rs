@@ -1,10 +1,12 @@
 //! `kthermo-core`: Expert-grade pure-Rust thermodynamics, heat-exchanger, and 3D thermal FEA/FVM solver.
 
+pub mod cfd_channel;
 pub mod cycles;
 pub mod fluids;
 pub mod hx;
 pub mod materials;
 pub mod mesh3d;
+pub mod report;
 pub mod solver3d;
 
 use serde::{Deserialize, Serialize};

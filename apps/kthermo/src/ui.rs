@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use egui::{Color32, RichText, ScrollArea, Sense, Slider, Stroke, Ui, Vec2};
 use glam::Vec3;
 
+use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind, CycleResult};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind, FluidState,
@@ -18,7 +20,11 @@ use kthermo_core::hx::{
 use kthermo_core::materials::SolidMaterialId;
 #[cfg(not(target_os = "android"))]
 use kthermo_core::mesh3d::{export_thermal_glb, import_cad_mesh, BodyPart, VolumeShape};
-use kthermo_core::mesh3d::{ThermalPreset3D, ThermalScene3D};
+use kthermo_core::mesh3d::{
+    FaceBoundaryKind, FaceBoundaryPatch, FaceSide, ThermalPreset3D, ThermalScene3D,
+};
+#[cfg(not(target_os = "android"))]
+use kthermo_core::report::export_thermal_csv;
 use kthermo_core::solver3d::{solve_thermal_3d, ThermalSolution3D};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::ai_connect::{locate_sibling_mcp_binary, AiClientApp, ConnectStatus};
@@ -63,7 +69,19 @@ pub struct AppState {
     pub slice_frac: f32,
     pub show_isotherms: bool,
     pub show_flux_arrows: bool,
+    pub show_cfd_arrows: bool,
     pub transient_frame_idx: Option<usize>,
+    pub transient_playing: bool,
+    pub transient_play_speed: f32,
+    pub transient_accum_s: f64,
+    pub last_anim_instant: Option<Instant>,
+    pub pending_html_report_path: Option<PathBuf>,
+
+    // Face BC builder UI state
+    pub new_bc_side: FaceSide,
+    pub new_bc_kind_idx: usize,
+    pub new_bc_value: f64,
+    pub new_bc_body_idx: usize,
 
     // Multi-touch tracking for Android / touchscreens
     pub active_touches: HashMap<u64, egui::Pos2>,
@@ -137,7 +155,17 @@ impl Default for AppState {
             slice_frac: 0.55,
             show_isotherms: true,
             show_flux_arrows: false,
+            show_cfd_arrows: true,
             transient_frame_idx: None,
+            transient_playing: false,
+            transient_play_speed: 1.0,
+            transient_accum_s: 0.0,
+            last_anim_instant: None,
+            pending_html_report_path: None,
+            new_bc_side: FaceSide::PosZ,
+            new_bc_kind_idx: 0,
+            new_bc_value: 5_000.0,
+            new_bc_body_idx: 0,
             active_touches: HashMap::new(),
             prev_pinch_dist: None,
             prev_pinch_center: None,
@@ -166,14 +194,50 @@ impl Default for AppState {
 }
 
 impl AppState {
+    pub fn tick_transient_animation(&mut self) -> bool {
+        if !self.transient_playing {
+            self.last_anim_instant = None;
+            return false;
+        }
+        let n_frames = self
+            .solution_3d
+            .as_ref()
+            .map(|s| s.transient_frames.len())
+            .unwrap_or(0);
+        if n_frames < 2 {
+            self.transient_playing = false;
+            self.last_anim_instant = None;
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_anim_instant
+            .map(|prev| now.duration_since(prev).as_secs_f64().min(0.25))
+            .unwrap_or(0.0);
+        self.last_anim_instant = Some(now);
+        self.transient_accum_s += dt * self.transient_play_speed as f64;
+        // Advance ~5 frames per second at 1x speed
+        let step_interval = 0.20;
+        if self.transient_accum_s >= step_interval {
+            let steps = (self.transient_accum_s / step_interval).floor() as usize;
+            self.transient_accum_s -= steps as f64 * step_interval;
+            let cur = self.transient_frame_idx.unwrap_or(0);
+            let next = (cur + steps) % n_frames;
+            self.transient_frame_idx = Some(next);
+            self.mesh_dirty_gpu = true;
+        }
+        true
+    }
+
     pub fn run_3d_solver(&mut self) {
         match solve_thermal_3d(&self.scene_3d) {
             Ok(sol) => {
-                self.transient_frame_idx = if sol.transient_frames.is_empty() {
-                    None
+                if sol.transient_frames.len() >= 2 {
+                    self.transient_frame_idx = Some(sol.transient_frames.len() - 1);
                 } else {
-                    Some(sol.transient_frames.len() - 1)
-                };
+                    self.transient_frame_idx = None;
+                    self.transient_playing = false;
+                }
                 self.status_toast = if self.lang == Lang::Ko {
                     sol.diagnosis_ko.clone()
                 } else {
@@ -638,6 +702,51 @@ fn draw_thermal_3d_tab(
                                 }
                             }
                         }
+
+                        #[cfg(not(target_os = "android"))]
+                        if ui
+                            .button(lang.pick("📄 HTML 보고서", "📄 HTML Report"))
+                            .on_hover_text(lang.pick(
+                                "3D 열화상 스냅샷, SVG 과도/CFD 그래프, 부품 안전성 표가 포함된 엔지니어링 HTML 보고서를 저장합니다",
+                                "Exports self-contained HTML engineering report with 3D snapshot & SVG charts",
+                            ))
+                            .clicked()
+                            && state.solution_3d.is_some()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("kthermo_report.html")
+                                .add_filter("HTML Report", &["html"])
+                                .save_file()
+                            {
+                                state.pending_html_report_path = Some(path);
+                            }
+                        }
+
+                        #[cfg(not(target_os = "android"))]
+                        if ui
+                            .button(lang.pick("📊 CSV 내보내기", "📊 Export CSV"))
+                            .on_hover_text(lang.pick(
+                                "부품별 온도·열응력, 과도 T(t) 이력, CFD 유로 프로파일을 Excel 호환 UTF-8 CSV로 저장합니다",
+                                "Exports thermal summary, transient T(t), and CFD slice profiles to CSV",
+                            ))
+                            .clicked()
+                        {
+                            if let Some(ref sol) = state.solution_3d {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("kthermo_results.csv")
+                                    .add_filter("CSV", &["csv"])
+                                    .save_file()
+                                {
+                                    match export_thermal_csv(&path, &state.scene_3d, sol) {
+                                        Ok(()) => {
+                                            state.status_toast =
+                                                format!("CSV 보고서 저장 완료: {}", path.display());
+                                        }
+                                        Err(e) => state.status_toast = format!("{e}"),
+                                    }
+                                }
+                            }
+                        }
                     });
 
                     ui.add_space(6.0);
@@ -926,6 +1035,260 @@ fn draw_thermal_3d_tab(
                         }
                     }
 
+                    // --- v0.2.0: Quick Transient Animation Toggle ---
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(lang.pick("⏱ 해석 모드:", "⏱ Mode:"));
+                            let is_trans = state.scene_3d.transient_duration_s > 1e-4;
+                            if ui
+                                .selectable_label(!is_trans, lang.pick("정상 상태", "Steady"))
+                                .clicked()
+                                && is_trans
+                            {
+                                state.scene_3d.transient_duration_s = 0.0;
+                                state.transient_playing = false;
+                                need_solve = true;
+                            }
+                            if ui
+                                .selectable_label(is_trans, lang.pick("과도 승온 (0→60s)", "Transient (0→60s)"))
+                                .clicked()
+                                && !is_trans
+                            {
+                                state.scene_3d.transient_duration_s = 60.0;
+                                state.scene_3d.transient_dt_s = 2.0;
+                                state.scene_3d.initial_temperature_k = state.scene_3d.t_ambient_k;
+                                need_solve = true;
+                            }
+                        });
+                    });
+
+                    // --- v0.2.0: Conjugate 1D/3D Channel CFD & Pressure-Drop Panel ---
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        let mut cfd_on = state.scene_3d.cfd.enabled;
+                        if ui
+                            .checkbox(
+                                &mut cfd_on,
+                                RichText::new(lang.pick(
+                                    "🌊 간이 CFD 채널 유동·압력강하 연동",
+                                    "🌊 Conjugate Channel CFD & ΔP",
+                                ))
+                                .strong(),
+                            )
+                            .changed()
+                        {
+                            state.scene_3d.cfd.enabled = cfd_on;
+                            state.scene_3d.cfd.t_inlet_k = state.scene_3d.t_ambient_k;
+                            if cfd_on {
+                                state.show_cfd_arrows = true;
+                            }
+                            need_solve = true;
+                        }
+                        if state.scene_3d.cfd.enabled {
+                            ui.horizontal(|ui| {
+                                ui.label(lang.pick("냉각 유체:", "Fluid:"));
+                                for (fl, lbl) in [
+                                    (FluidKind::Air, lang.pick("공기 (Air)", "Air")),
+                                    (FluidKind::Water, lang.pick("물 (Water)", "Water")),
+                                ] {
+                                    if ui
+                                        .selectable_value(&mut state.scene_3d.cfd.fluid, fl, lbl)
+                                        .changed()
+                                    {
+                                        need_solve = true;
+                                    }
+                                }
+                            });
+                            egui::ComboBox::from_id_salt("cfd_axis_combo")
+                                .width(ui.available_width() - 8.0)
+                                .selected_text(lang.pick(
+                                    state.scene_3d.cfd.axis.label_ko(),
+                                    state.scene_3d.cfd.axis.label_en(),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for ax in CfdFlowAxis::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut state.scene_3d.cfd.axis,
+                                                ax,
+                                                lang.pick(ax.label_ko(), ax.label_en()),
+                                            )
+                                            .changed()
+                                        {
+                                            need_solve = true;
+                                        }
+                                    }
+                                });
+                            if ui
+                                .add(
+                                    Slider::new(&mut state.scene_3d.cfd.inlet_velocity_m_s, 0.2..=15.0)
+                                        .text(lang.pick("입구 유속 [m/s]", "Inlet u [m/s]")),
+                                )
+                                .changed()
+                            {
+                                need_solve = true;
+                            }
+                            let mut clr_mm = state.scene_3d.cfd.duct_clearance_m * 1e3;
+                            if ui
+                                .add(
+                                    Slider::new(&mut clr_mm, 1.0..=20.0)
+                                        .text(lang.pick("덕트 간극 [mm]", "Shroud Gap [mm]")),
+                                )
+                                .changed()
+                            {
+                                state.scene_3d.cfd.duct_clearance_m = clr_mm * 1e-3;
+                                need_solve = true;
+                            }
+                        }
+                    });
+
+                    // --- v0.2.0: Contact Thermal Resistance (TIM) & Per-Face BCs ---
+                    egui::CollapsingHeader::new(
+                        RichText::new(lang.pick(
+                            "🧩 접촉열저항(TIM) & 면별 경계조건",
+                            "🧩 Contact Resistance & Face BCs",
+                        ))
+                        .strong(),
+                    )
+                    .default_open(state.ux_level == UxLevel::Expert)
+                    .show(ui, |ui| {
+                        let mut rc_mm2 = state.scene_3d.default_contact_resistance_m2_k_w * 1e6;
+                        if ui
+                            .add(
+                                Slider::new(&mut rc_mm2, 0.0..=500.0)
+                                    .text(lang.pick("계면 R''_c [mm²·K/W]", "Contact R''_c")),
+                            )
+                            .changed()
+                        {
+                            state.scene_3d.default_contact_resistance_m2_k_w = rc_mm2 * 1e-6;
+                            need_solve = true;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for (lbl, val) in [
+                                (lang.pick("이상접촉(0)", "Ideal(0)"), 0.0),
+                                (lang.pick("TIM(25)", "TIM(25)"), 25e-6),
+                                (lang.pick("건조금속(200)", "Dry(200)"), 200e-6),
+                            ] {
+                                if ui.small_button(lbl).clicked() {
+                                    state.scene_3d.default_contact_resistance_m2_k_w = val;
+                                    need_solve = true;
+                                }
+                            }
+                        });
+
+                        ui.separator();
+                        ui.label(
+                            RichText::new(lang.pick(
+                                "면별 경계조건 추가 (열유속 / 고정온도 / 대류 / 단열)",
+                                "Add Per-Face BC (Flux / Fixed T / Conv / Adiabatic)",
+                            ))
+                            .size(11.5)
+                            .color(Color32::from_rgb(165, 185, 215)),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_id_salt("bc_side_combo")
+                                .width(108.0)
+                                .selected_text(lang.pick(
+                                    state.new_bc_side.label_ko(),
+                                    state.new_bc_side.label_en(),
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for side in FaceSide::ALL {
+                                        ui.selectable_value(
+                                            &mut state.new_bc_side,
+                                            side,
+                                            lang.pick(side.label_ko(), side.label_en()),
+                                        );
+                                    }
+                                });
+                            let kind_labels = [
+                                lang.pick("열유속 [W/m²]", "Heat Flux [W/m²]"),
+                                lang.pick("고정온도 [°C]", "Fixed T [°C]"),
+                                lang.pick("대류 h [W/m²K]", "Conv h [W/m²K]"),
+                                lang.pick("단열 (q''=0)", "Adiabatic"),
+                            ];
+                            egui::ComboBox::from_id_salt("bc_kind_combo")
+                                .width(118.0)
+                                .selected_text(kind_labels[state.new_bc_kind_idx.min(3)])
+                                .show_ui(ui, |ui| {
+                                    for (idx, lbl) in kind_labels.iter().enumerate() {
+                                        if ui
+                                            .selectable_value(&mut state.new_bc_kind_idx, idx, *lbl)
+                                            .changed()
+                                        {
+                                            state.new_bc_value = match idx {
+                                                0 => 5_000.0,
+                                                1 => 22.0,
+                                                2 => 65.0,
+                                                _ => 0.0,
+                                            };
+                                        }
+                                    }
+                                });
+                        });
+                        if state.new_bc_kind_idx != 3 {
+                            let range = match state.new_bc_kind_idx {
+                                0 => -20_000.0..=50_000.0,
+                                1 => -20.0..=300.0,
+                                _ => 1.0..=1_000.0,
+                            };
+                            ui.add(Slider::new(&mut state.new_bc_value, range).text(lang.pick("값", "Val")));
+                        }
+                        if ui
+                            .button(lang.pick("+ 면 경계조건 적용", "+ Apply Face BC"))
+                            .clicked()
+                        {
+                            let kind = match state.new_bc_kind_idx {
+                                0 => FaceBoundaryKind::HeatFlux {
+                                    q_w_m2: state.new_bc_value,
+                                },
+                                1 => FaceBoundaryKind::FixedTemp {
+                                    t_k: state.new_bc_value + 273.15,
+                                },
+                                2 => FaceBoundaryKind::Convection {
+                                    h_w_m2_k: state.new_bc_value.max(0.5),
+                                    t_amb_k: state.scene_3d.t_ambient_k,
+                                },
+                                _ => FaceBoundaryKind::Adiabatic,
+                            };
+                            state.scene_3d.face_bcs.push(FaceBoundaryPatch {
+                                body_name: None,
+                                side: state.new_bc_side,
+                                kind,
+                            });
+                            need_solve = true;
+                        }
+                        let mut remove_idx = None;
+                        for (idx, bc) in state.scene_3d.face_bcs.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let desc = match bc.kind {
+                                    FaceBoundaryKind::HeatFlux { q_w_m2 } => {
+                                        format!("q''={q_w_m2:.0} W/m²")
+                                    }
+                                    FaceBoundaryKind::FixedTemp { t_k } => {
+                                        format!("T={:.1}°C", t_k - 273.15)
+                                    }
+                                    FaceBoundaryKind::Convection { h_w_m2_k, .. } => {
+                                        format!("h={h_w_m2_k:.0}")
+                                    }
+                                    FaceBoundaryKind::Adiabatic => "단열".into(),
+                                };
+                                ui.monospace(format!(
+                                    "{} · {}",
+                                    lang.pick(bc.side.label_ko(), bc.side.label_en()),
+                                    desc
+                                ));
+                                if ui.small_button("✕").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        }
+                        if let Some(ri) = remove_idx {
+                            state.scene_3d.face_bcs.remove(ri);
+                            need_solve = true;
+                        }
+                    });
+
                     if need_solve
                         || ui
                             .add_sized(
@@ -973,17 +1336,74 @@ fn draw_thermal_3d_tab(
                             );
                         });
 
+                        if let Some(ref cfd) = sol.cfd_result {
+                            ui.add_space(4.0);
+                            ui.columns(3, |cols| {
+                                metric_box(
+                                    &mut cols[0],
+                                    lang.pick("압력강하 ΔP", "CFD ΔP"),
+                                    &format!("{:.1} Pa", cfd.pressure_drop_pa),
+                                    Color32::from_rgb(56, 189, 248),
+                                );
+                                metric_box(
+                                    &mut cols[1],
+                                    lang.pick("출구 유체온도", "T_fluid,out"),
+                                    &format!("{:.1} °C", cfd.t_outlet_k - 273.15),
+                                    Color32::from_rgb(251, 146, 60),
+                                );
+                                metric_box(
+                                    &mut cols[2],
+                                    lang.pick("평균 h / 팬동력", "h_avg / W"),
+                                    &format!("{:.0} / {:.3}W", cfd.mean_h_w_m2_k, cfd.pumping_power_w),
+                                    Color32::from_rgb(167, 139, 250),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(lang.pick(&cfd.regime_ko, &cfd.regime_en))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                            );
+                        }
+
                         if !sol.transient_frames.is_empty() {
+                            ui.add_space(4.0);
                             let max_fi = sol.transient_frames.len() - 1;
                             let mut idx = state.transient_frame_idx.unwrap_or(max_fi).min(max_fi);
-                            let t_cur = sol.transient_frames[idx].time_s;
+                            let fr = &sol.transient_frames[idx];
+                            ui.horizontal_wrapped(|ui| {
+                                let play_lbl = if state.transient_playing {
+                                    lang.pick("⏸ 일시정지", "⏸ Pause")
+                                } else {
+                                    lang.pick("▶ 애니메이션 재생", "▶ Play")
+                                };
+                                if ui.button(play_lbl).clicked() {
+                                    state.transient_playing = !state.transient_playing;
+                                    if state.transient_playing && idx == max_fi {
+                                        state.transient_frame_idx = Some(0);
+                                        state.mesh_dirty_gpu = true;
+                                    }
+                                }
+                                if ui.small_button("⏮").clicked() {
+                                    state.transient_frame_idx = Some(0);
+                                    state.mesh_dirty_gpu = true;
+                                }
+                                for spd in [0.5_f32, 1.0, 2.0, 4.0] {
+                                    ui.selectable_value(
+                                        &mut state.transient_play_speed,
+                                        spd,
+                                        format!("{spd}×"),
+                                    );
+                                }
+                            });
                             if ui
-                                .add(
-                                    Slider::new(&mut idx, 0..=max_fi)
-                                        .text(format!("t = {t_cur:.1} s")),
-                                )
+                                .add(Slider::new(&mut idx, 0..=max_fi).text(format!(
+                                    "t = {:.1}s ({:.1}°C)",
+                                    fr.time_s,
+                                    fr.t_max_k - 273.15
+                                )))
                                 .changed()
                             {
+                                state.transient_playing = false;
                                 state.transient_frame_idx = Some(idx);
                                 state.mesh_dirty_gpu = true;
                             }
@@ -1066,6 +1486,12 @@ fn draw_thermal_3d_tab(
                             &mut state.show_flux_arrows,
                             lang.pick("열유속 벡터", "Flux Vectors"),
                         );
+                        if state.scene_3d.cfd.enabled {
+                            ui.checkbox(
+                                &mut state.show_cfd_arrows,
+                                lang.pick("🌊 CFD 유동", "🌊 CFD Flow"),
+                            );
+                        }
                         ui.separator();
                         ui.label(lang.pick("단면:", "Slice:"));
                         for (ax, lbl) in [
@@ -1089,6 +1515,80 @@ fn draw_thermal_3d_tab(
                         }
                     });
                 });
+
+            // Compact Viewport Transient Timeline & CFD Telemetry Strip
+            if let Some(ref sol) = state.solution_3d.clone() {
+                let has_trans = sol.transient_frames.len() >= 2;
+                let has_cfd = sol.cfd_result.is_some();
+                if has_trans || has_cfd {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(15, 20, 30))
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if has_trans {
+                                    let max_fi = sol.transient_frames.len() - 1;
+                                    let mut idx =
+                                        state.transient_frame_idx.unwrap_or(max_fi).min(max_fi);
+                                    let fr = &sol.transient_frames[idx];
+                                    let play_btn = if state.transient_playing {
+                                        lang.pick("⏸ 일시정지", "⏸ Pause")
+                                    } else {
+                                        lang.pick("▶ 재생", "▶ Play")
+                                    };
+                                    if ui.button(play_btn).clicked() {
+                                        state.transient_playing = !state.transient_playing;
+                                        if state.transient_playing && idx == max_fi {
+                                            state.transient_frame_idx = Some(0);
+                                            state.mesh_dirty_gpu = true;
+                                        }
+                                    }
+                                    if ui.small_button("⏮").clicked() {
+                                        state.transient_frame_idx = Some(0);
+                                        state.mesh_dirty_gpu = true;
+                                    }
+                                    if ui
+                                        .add(Slider::new(&mut idx, 0..=max_fi).text(format!(
+                                            "t = {:.1}s / {:.0}s  (Tmax {:.1}°C)",
+                                            fr.time_s,
+                                            state.scene_3d.transient_duration_s,
+                                            fr.t_max_k - 273.15
+                                        )))
+                                        .changed()
+                                    {
+                                        state.transient_playing = false;
+                                        state.transient_frame_idx = Some(idx);
+                                        state.mesh_dirty_gpu = true;
+                                    }
+                                    for spd in [0.5_f32, 1.0, 2.0, 4.0] {
+                                        ui.selectable_value(
+                                            &mut state.transient_play_speed,
+                                            spd,
+                                            format!("{spd}×"),
+                                        );
+                                    }
+                                }
+                                if has_trans && has_cfd {
+                                    ui.separator();
+                                }
+                                if let Some(ref cfd) = sol.cfd_result {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "CFD ΔP={:.1} Pa | W_fan={:.3} W | T_out={:.1}°C | h_avg={:.1} W/m²K | Re={:.0}",
+                                            cfd.pressure_drop_pa,
+                                            cfd.pumping_power_w,
+                                            cfd.t_outlet_k - 273.15,
+                                            cfd.mean_h_w_m2_k,
+                                            cfd.mean_reynolds
+                                        ))
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(125, 211, 252)),
+                                    );
+                                }
+                            });
+                        });
+                }
+            }
 
             let avail = ui.available_size();
             let ppp = ctx.pixels_per_point();

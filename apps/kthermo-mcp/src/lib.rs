@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind,
@@ -20,9 +21,10 @@ use kthermo_core::hx::{
 };
 use kthermo_core::materials::{SolidMaterial, SolidMaterialId};
 use kthermo_core::mesh3d::{
-    export_thermal_glb, export_thermal_obj, import_cad_mesh, BodyPart, ThermalPreset3D,
-    ThermalScene3D, VolumeShape,
+    export_thermal_glb, export_thermal_obj, import_cad_mesh, BodyPart, FaceBoundaryKind,
+    FaceBoundaryPatch, FaceSide, ThermalPreset3D, ThermalScene3D, VolumeShape,
 };
+use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
 use kthermo_core::solver3d::solve_thermal_3d;
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::{
@@ -140,7 +142,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "solve_3d_thermal",
-            "description": "Runs the 3D FVM/FEA steady-state or transient heat transfer solver (conduction k(T) + convection + Stefan-Boltzmann T^4 radiation + thermo-elastic stress) on a preset (`CpuFinnedHeatsink`, `BatteryPackCooling`, `InsulatedSteamPipe`, `MultiChipPcb`) or an external `.stl`/`.obj` mesh file.",
+            "description": "Runs the 3D FVM/FEA steady-state or transient heat transfer solver (conduction k(T) + interfacial TIM contact resistance + per-face BCs + conjugate channel CFD pressure drop & fluid heating + Stefan-Boltzmann T^4 radiation + thermo-elastic stress) on a preset or external .stl/.obj CAD mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -153,7 +155,17 @@ pub fn tools() -> Value {
                     "enable_radiation": { "type": "boolean", "default": true },
                     "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 36 },
                     "transient_duration_s": { "type": "number", "default": 0.0, "description": "0 for steady-state, >0 for transient Crank-Nicolson" },
-                    "transient_dt_s": { "type": "number", "default": 2.0 }
+                    "transient_dt_s": { "type": "number", "default": 2.0 },
+                    "contact_resistance_m2_k_w": { "type": "number", "default": 0.0, "description": "Default inter-body contact thermal resistance R''_c [m^2·K/W] (e.g. 2.5e-5 for TIM)" },
+                    "enable_cfd": { "type": "boolean", "default": false, "description": "Enable conjugate channel CFD velocity, developing h(x), fluid heating, and pressure drop" },
+                    "cfd_fluid": { "type": "string", "default": "Air", "description": "Air or Water" },
+                    "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
+                    "cfd_axis": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY"], "default": "PosY" },
+                    "face_bcs": {
+                        "type": "array",
+                        "description": "Optional per-face boundary conditions: [{side:'PosZ', kind:'HeatFlux'|'FixedTemp'|'Convection'|'Adiabatic', value:5000, body_name:'*'}]",
+                        "items": { "type": "object" }
+                    }
                 }
             }
         },
@@ -203,6 +215,22 @@ pub fn tools() -> Value {
                     "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" }
                 },
                 "required": ["output_path"]
+            }
+        },
+        {
+            "name": "export_thermal_report",
+            "description": "Solves a 3D thermal + optional conjugate CFD / transient simulation and writes a self-contained HTML engineering report (with inline SVG transient/CFD charts, KPIs, and safety tables) and/or Excel-compatible UTF-8 CSV.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "html_path": { "type": "string", "description": "Optional output path for HTML report (.html)" },
+                    "csv_path": { "type": "string", "description": "Optional output path for CSV table (.csv)" },
+                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"], "default": "CpuFinnedHeatsink" },
+                    "enable_cfd": { "type": "boolean", "default": true },
+                    "cfd_velocity_m_s": { "type": "number", "default": 3.0 },
+                    "transient_duration_s": { "type": "number", "default": 0.0 },
+                    "contact_resistance_m2_k_w": { "type": "number", "default": 0.0 }
+                }
             }
         },
         {
@@ -819,6 +847,72 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             if let Some(v) = args.get("transient_dt_s").and_then(Value::as_f64) {
                 scene.transient_dt_s = v;
             }
+            if let Some(v) = args
+                .get("contact_resistance_m2_k_w")
+                .and_then(Value::as_f64)
+            {
+                scene.default_contact_resistance_m2_k_w = v.max(0.0);
+            }
+            if let Some(v) = args.get("enable_cfd").and_then(Value::as_bool) {
+                scene.cfd.enabled = v;
+                scene.cfd.t_inlet_k = scene.t_ambient_k;
+            }
+            if let Some(f) = args
+                .get("cfd_fluid")
+                .and_then(Value::as_str)
+                .and_then(FluidKind::from_name)
+            {
+                scene.cfd.fluid = f;
+            }
+            if let Some(v) = args.get("cfd_velocity_m_s").and_then(Value::as_f64) {
+                scene.cfd.inlet_velocity_m_s = v;
+            }
+            if let Some(ax) = args.get("cfd_axis").and_then(Value::as_str) {
+                scene.cfd.axis = match ax {
+                    "PosX" => CfdFlowAxis::PosX,
+                    "NegX" => CfdFlowAxis::NegX,
+                    "NegY" => CfdFlowAxis::NegY,
+                    _ => CfdFlowAxis::PosY,
+                };
+            }
+            if let Some(arr) = args.get("face_bcs").and_then(Value::as_array) {
+                for item in arr {
+                    let side = match item.get("side").and_then(Value::as_str).unwrap_or("PosZ") {
+                        "NegX" => FaceSide::NegX,
+                        "PosX" => FaceSide::PosX,
+                        "NegY" => FaceSide::NegY,
+                        "PosY" => FaceSide::PosY,
+                        "NegZ" => FaceSide::NegZ,
+                        _ => FaceSide::PosZ,
+                    };
+                    let val = item.get("value").and_then(Value::as_f64).unwrap_or(0.0);
+                    let kind = match item
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("HeatFlux")
+                    {
+                        "FixedTemp" => FaceBoundaryKind::FixedTemp { t_k: val.max(50.0) },
+                        "Convection" => FaceBoundaryKind::Convection {
+                            h_w_m2_k: val.max(0.1),
+                            t_amb_k: item
+                                .get("t_amb_k")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(scene.t_ambient_k),
+                        },
+                        "Adiabatic" => FaceBoundaryKind::Adiabatic,
+                        _ => FaceBoundaryKind::HeatFlux { q_w_m2: val },
+                    };
+                    let body_name = item
+                        .get("body_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    scene.face_bcs.push(FaceBoundaryPatch {
+                        body_name,
+                        side,
+                        kind,
+                    });
+                }
+            }
 
             let _ = try_call_live_kthermo_gui(
                 "set_scene_3d",
@@ -846,6 +940,17 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "final_residual": sol.final_residual,
                 "bodies": sol.body_summaries,
                 "transient_frame_count": sol.transient_frames.len(),
+                "cfd_result": sol.cfd_result.as_ref().map(|c| json!({
+                    "fluid": c.fluid.label_en(),
+                    "t_inlet_celsius": c.t_inlet_k - 273.15,
+                    "t_outlet_celsius": c.t_outlet_k - 273.15,
+                    "delta_t_fluid_k": c.delta_t_fluid_k,
+                    "pressure_drop_pa": c.pressure_drop_pa,
+                    "pumping_power_w": c.pumping_power_w,
+                    "mean_h_w_m2_k": c.mean_h_w_m2_k,
+                    "mean_reynolds": c.mean_reynolds,
+                    "regime": c.regime_en
+                })),
                 "diagnosis_ko": sol.diagnosis_ko,
                 "diagnosis_en": sol.diagnosis_en
             }))
@@ -894,6 +999,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 transient_duration_s: 0.0,
                 transient_dt_s: 2.0,
                 initial_temperature_k: 298.15,
+                ..ThermalScene3D::default()
             };
             let _ = try_call_live_kthermo_gui(
                 "set_scene_3d",
@@ -1043,6 +1149,76 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "t_max_celsius": sol.t_max_k - 273.15
             }))
         }
+        "export_thermal_report" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let mut scene = ThermalScene3D::from_preset(preset);
+            if let Some(v) = args.get("enable_cfd").and_then(Value::as_bool) {
+                scene.cfd.enabled = v;
+                scene.cfd.t_inlet_k = scene.t_ambient_k;
+            }
+            if let Some(v) = args.get("cfd_velocity_m_s").and_then(Value::as_f64) {
+                scene.cfd.inlet_velocity_m_s = v;
+            }
+            if let Some(v) = args.get("transient_duration_s").and_then(Value::as_f64) {
+                scene.transient_duration_s = v;
+            }
+            if let Some(v) = args
+                .get("contact_resistance_m2_k_w")
+                .and_then(Value::as_f64)
+            {
+                scene.default_contact_resistance_m2_k_w = v.max(0.0);
+            }
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+
+            let mut written_html = None;
+            let mut written_csv = None;
+            if let Some(hp) = args.get("html_path").and_then(Value::as_str) {
+                let p = Path::new(hp);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let png_b64 = try_call_live_kthermo_gui("capture_viewport", &json!({}))
+                    .and_then(Result::ok)
+                    .and_then(|v| {
+                        v.get("png_base64")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    });
+                export_thermal_html_report(p, &scene, &sol, png_b64.as_deref())
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+                written_html = Some(hp.to_string());
+            }
+            if let Some(cp) = args.get("csv_path").and_then(Value::as_str) {
+                let p = Path::new(cp);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                export_thermal_csv(p, &scene, &sol)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+                written_csv = Some(cp.to_string());
+            }
+            if written_html.is_none() && written_csv.is_none() {
+                return fail("html_path 또는 csv_path 중 하나 이상을 지정해야 합니다.".into());
+            }
+            text_ok(json!({
+                "html_path": written_html,
+                "csv_path": written_csv,
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "r_theta_ja_k_w": sol.r_theta_ja_k_w,
+                "cfd_pressure_drop_pa": sol.cfd_result.as_ref().map(|c| c.pressure_drop_pa),
+                "diagnosis_ko": sol.diagnosis_ko
+            }))
+        }
         "capture_thermal_viewport" => {
             if let Some(res) = try_call_live_kthermo_gui("capture_viewport", args) {
                 match res {
@@ -1099,7 +1275,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -1107,12 +1283,19 @@ mod tests {
             "method": "tools/call",
             "params": {
                 "name": "solve_3d_thermal",
-                "arguments": { "preset": "CpuFinnedHeatsink", "grid_resolution": 20 }
+                "arguments": {
+                    "preset": "CpuFinnedHeatsink",
+                    "grid_resolution": 20,
+                    "enable_cfd": true,
+                    "cfd_velocity_m_s": 3.5,
+                    "contact_resistance_m2_k_w": 2.5e-5
+                }
             }
         }))
         .unwrap();
         assert_eq!(solve["result"]["isError"], false);
         let txt = solve["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("t_max_celsius"));
+        assert!(txt.contains("pressure_drop_pa"));
     }
 }

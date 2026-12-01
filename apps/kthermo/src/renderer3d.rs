@@ -223,6 +223,8 @@ pub struct ThermalRenderer3D {
     grid_line_count: u32,
     flux_line_buf: Option<wgpu::Buffer>,
     flux_line_count: u32,
+    cfd_line_buf: Option<wgpu::Buffer>,
+    cfd_line_count: u32,
     pub scene_bounds: ([f32; 3], [f32; 3]),
     pub scalar_range: (f32, f32),
 }
@@ -542,6 +544,8 @@ impl ThermalRenderer3D {
             grid_line_count: 0,
             flux_line_buf: None,
             flux_line_count: 0,
+            cfd_line_buf: None,
+            cfd_line_count: 0,
             scene_bounds: ([-0.05; 3], [0.05; 3]),
             scalar_range: (25.0, 75.0),
         }
@@ -571,8 +575,24 @@ impl ThermalRenderer3D {
             FieldMode3D::ThermalStress => sol.vertex_stress_mpa.clone(),
         };
 
-        let s_min = scalars.iter().copied().fold(f32::INFINITY, f32::min);
-        let s_max = scalars.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        // Keep color legend fixed across the full transient range during animation playback
+        let (s_min, s_max) = if field_mode == FieldMode3D::Temperature
+            && transient_frame.is_some()
+            && sol.transient_frames.len() >= 2
+        {
+            let mut g_min = f32::INFINITY;
+            let mut g_max = f32::NEG_INFINITY;
+            for f in &sol.transient_frames {
+                g_min = g_min.min((f.t_min_k - 273.15) as f32);
+                g_max = g_max.max((f.t_max_k - 273.15) as f32);
+            }
+            (g_min, g_max)
+        } else {
+            (
+                scalars.iter().copied().fold(f32::INFINITY, f32::min),
+                scalars.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            )
+        };
         let (lo, hi) = if s_min.is_finite() && s_max.is_finite() {
             if (s_max - s_min).abs() < 1e-3 {
                 (s_min - 0.5, s_max + 0.5)
@@ -710,6 +730,62 @@ impl ThermalRenderer3D {
         } else {
             None
         };
+
+        // 3D CFD channel velocity streamline arrows (cool cyan inlet -> warm amber/orange outlet)
+        let mut cfd_lines = Vec::new();
+        if let Some(ref cfd) = sol.cfd_result {
+            let max_u = cfd.max_velocity_m_s.max(0.1) as f32;
+            let t_in = cfd.t_inlet_k as f32;
+            let dt_span = (cfd.t_outlet_k - cfd.t_inlet_k).abs().max(0.5) as f32;
+            let cfd_scale = ext * 0.20;
+            for arrow in &cfd.flow_arrows {
+                let vel = Vec3::from_array(arrow.velocity_m_s);
+                let speed = vel.length();
+                if let Some(dir) = vel.try_normalize() {
+                    let len = (0.35 + 0.65 * (speed / max_u).clamp(0.0, 1.0)) * cfd_scale;
+                    let p0 = Vec3::from_array(arrow.origin) - dir * (0.4 * len);
+                    let p1 = p0 + dir * len;
+                    let tf = ((arrow.t_fluid_k - t_in) / dt_span).clamp(0.0, 1.0);
+                    // Cool cyan [0.15, 0.85, 1.0] -> warm orange [1.0, 0.55, 0.12]
+                    let c_tail = [0.12 + 0.82 * tf, 0.78 - 0.28 * tf, 0.98 - 0.82 * tf, 0.72];
+                    let c_head = [0.22 + 0.78 * tf, 0.92 - 0.32 * tf, 1.00 - 0.86 * tf, 0.96];
+                    cfd_lines.push(LineVertex {
+                        pos: p0.to_array(),
+                        color: c_tail,
+                    });
+                    cfd_lines.push(LineVertex {
+                        pos: p1.to_array(),
+                        color: c_head,
+                    });
+                    // Crisp V-arrowhead barbs
+                    let side = dir.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+                    let back = p1 - dir * (len * 0.28);
+                    for sgn in [-1.0_f32, 1.0_f32] {
+                        let barb = back + side * (sgn * len * 0.16);
+                        cfd_lines.push(LineVertex {
+                            pos: p1.to_array(),
+                            color: c_head,
+                        });
+                        cfd_lines.push(LineVertex {
+                            pos: barb.to_array(),
+                            color: c_head,
+                        });
+                    }
+                }
+            }
+        }
+        self.cfd_line_count = cfd_lines.len() as u32;
+        self.cfd_line_buf = if !cfd_lines.is_empty() {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo cfd velocity arrows"),
+                    contents: bytemuck::cast_slice(&cfd_lines),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            )
+        } else {
+            None
+        };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -723,6 +799,7 @@ impl ThermalRenderer3D {
         slice_frac: f32,
         show_isotherms: bool,
         show_flux_arrows: bool,
+        show_cfd_arrows: bool,
     ) {
         let aspect = target.width as f32 / target.height.max(1) as f32;
         let vp = camera.view_proj(aspect);
@@ -811,6 +888,16 @@ impl ThermalRenderer3D {
                     pass.set_pipeline(&self.line_pipeline);
                     pass.set_vertex_buffer(0, fbuf.slice(..));
                     pass.draw(0..self.flux_line_count, 0..1);
+                }
+            }
+        }
+
+        if show_cfd_arrows {
+            if let Some(cbuf) = &self.cfd_line_buf {
+                if self.cfd_line_count > 0 {
+                    pass.set_pipeline(&self.line_pipeline);
+                    pass.set_vertex_buffer(0, cbuf.slice(..));
+                    pass.draw(0..self.cfd_line_count, 0..1);
                 }
             }
         }

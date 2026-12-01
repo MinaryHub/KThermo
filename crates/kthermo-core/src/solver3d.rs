@@ -10,8 +10,9 @@ use glam::Vec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::cfd_channel::{evaluate_channel_cfd, CfdSliceGeometry, ChannelCfdResult};
 use crate::materials::SolidMaterial;
-use crate::mesh3d::{BodyPart, ThermalScene3D, TriMesh, VolumeShape};
+use crate::mesh3d::{BodyPart, FaceBoundaryKind, FaceSide, ThermalScene3D, TriMesh, VolumeShape};
 
 /// Stefan-Boltzmann constant [W/(m^2·K^4)].
 pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
@@ -75,6 +76,8 @@ pub struct ThermalSolution3D {
     pub residual_history: Vec<f64>,
     pub body_summaries: Vec<BodyThermalSummary>,
     pub transient_frames: Vec<TransientStepRecord>,
+    /// Conjugate channel CFD result when `scene.cfd.enabled` is true.
+    pub cfd_result: Option<ChannelCfdResult>,
     pub diagnosis_ko: String,
     pub diagnosis_en: String,
 }
@@ -396,8 +399,125 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
     let t_amb = scene.t_ambient_k.max(50.0);
     let h_conv = scene.h_conv_w_m2_k.max(0.1);
 
+    // Precompute n_bodies x n_bodies interfacial thermal contact resistance table [m^2·K/W]
+    let n_bodies = scene.bodies.len();
+    let mut contact_r =
+        vec![vec![scene.default_contact_resistance_m2_k_w.max(0.0); n_bodies]; n_bodies];
+    for (bi, row) in contact_r.iter_mut().enumerate() {
+        row[bi] = 0.0;
+    }
+    for ci in &scene.contact_interfaces {
+        let r_val = ci.resistance_m2_k_w.max(0.0);
+        for (ia, ba) in scene.bodies.iter().enumerate() {
+            for (ib, bb) in scene.bodies.iter().enumerate() {
+                if ia == ib {
+                    continue;
+                }
+                let fwd = ba.name.eq_ignore_ascii_case(&ci.body_a)
+                    && bb.name.eq_ignore_ascii_case(&ci.body_b);
+                let rev = ba.name.eq_ignore_ascii_case(&ci.body_b)
+                    && bb.name.eq_ignore_ascii_case(&ci.body_a);
+                if fwd || rev {
+                    contact_r[ia][ib] = r_val;
+                    contact_r[ib][ia] = r_val;
+                }
+            }
+        }
+    }
+
+    let side_to_idx = |side: FaceSide| -> usize {
+        match side {
+            FaceSide::NegX => 0,
+            FaceSide::PosX => 1,
+            FaceSide::NegY => 2,
+            FaceSide::PosY => 3,
+            FaceSide::NegZ => 4,
+            FaceSide::PosZ => 5,
+        }
+    };
+
+    // Precompute per-body, per-side directional face boundary condition table (wildcards first, exact body names override)
+    let mut face_bc_table: Vec<[Option<FaceBoundaryKind>; 6]> = vec![[None; 6]; n_bodies];
+    for bc in &scene.face_bcs {
+        let is_wildcard = bc
+            .body_name
+            .as_deref()
+            .map(|s| s.trim().is_empty() || s.trim() == "*")
+            .unwrap_or(true);
+        if is_wildcard {
+            let s_idx = side_to_idx(bc.side);
+            for row in &mut face_bc_table {
+                row[s_idx] = Some(bc.kind);
+            }
+        }
+    }
+    for bc in &scene.face_bcs {
+        if let Some(ref target) = bc.body_name {
+            let target = target.trim();
+            if !target.is_empty() && target != "*" {
+                let s_idx = side_to_idx(bc.side);
+                for (bi, body) in scene.bodies.iter().enumerate() {
+                    if body.name.eq_ignore_ascii_case(target) {
+                        face_bc_table[bi][s_idx] = Some(bc.kind);
+                    }
+                }
+            }
+        }
+    }
+
+    let pair_conductance =
+        |bi: usize, nb_bi: usize, kp: f64, kn: f64, face_area: f64, dist: f64| {
+            let r_c = if bi != nb_bi {
+                contact_r[bi][nb_bi]
+            } else {
+                0.0
+            };
+            let r_tot = (0.5 * dist / kp.max(1e-5)) + r_c + (0.5 * dist / kn.max(1e-5));
+            face_area / r_tot.max(1e-12)
+        };
+
+    // Optional conjugate channel CFD slice geometry
+    let cfd_geom = if scene.cfd.enabled {
+        Some(CfdSliceGeometry::from_voxel_grid(
+            &cell_body,
+            [nx, ny, nz],
+            [dx, dy, dz],
+            &scene.cfd,
+        ))
+    } else {
+        None
+    };
+
+    let resolve_face_bc = |bi: usize,
+                           side_idx: usize,
+                           ix: usize,
+                           iy: usize,
+                           iz: usize,
+                           is_domain_edge: bool,
+                           cfd_field: Option<(&[f64], &[f64])>|
+     -> FaceBoundaryKind {
+        if let Some(bc) = face_bc_table[bi][side_idx] {
+            return bc;
+        }
+        if scene.insulate_bottom && side_idx == 4 && iz == 0 && is_domain_edge {
+            return FaceBoundaryKind::Adiabatic;
+        }
+        if let (Some(geom), Some((h_sl, t_sl))) = (&cfd_geom, cfd_field) {
+            let s = geom.stream_index(ix, iy, scene.cfd.axis);
+            return FaceBoundaryKind::Convection {
+                h_w_m2_k: h_sl[s].max(0.1),
+                t_amb_k: t_sl[s].max(50.0),
+            };
+        }
+        FaceBoundaryKind::Convection {
+            h_w_m2_k: h_conv,
+            t_amb_k: t_amb,
+        }
+    };
+
     let assemble_system = |t_cur: &[f64],
-                           dt_inv_theta: Option<(f64, &[f64])>|
+                           dt_inv_theta: Option<(f64, &[f64])>,
+                           cfd_field: Option<(&[f64], &[f64])>|
      -> (CsrMatrix, Vec<f64>) {
         let mut row_ptr = Vec::with_capacity(n_dof + 1);
         let mut col_idx = Vec::with_capacity(n_dof * 7);
@@ -432,36 +552,36 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             let mut b_val = body_q_vol[bi] * dv;
             let mut off_entries: Vec<(usize, f64)> = Vec::with_capacity(6);
 
-            let neighbors: [(Option<usize>, f64, f64, bool); 6] = [
+            let neighbors: [(Option<usize>, f64, f64, usize); 6] = [
                 (
                     if ix > 0 { Some(g_idx - 1) } else { None },
                     area_x,
                     dx as f64,
-                    false,
+                    0,
                 ),
                 (
                     if ix + 1 < nx { Some(g_idx + 1) } else { None },
                     area_x,
                     dx as f64,
-                    false,
+                    1,
                 ),
                 (
                     if iy > 0 { Some(g_idx - nx) } else { None },
                     area_y,
                     dy as f64,
-                    false,
+                    2,
                 ),
                 (
                     if iy + 1 < ny { Some(g_idx + nx) } else { None },
                     area_y,
                     dy as f64,
-                    false,
+                    3,
                 ),
                 (
                     if iz > 0 { Some(g_idx - nx * ny) } else { None },
                     area_z,
                     dz as f64,
-                    scene.insulate_bottom && iz == 0,
+                    4,
                 ),
                 (
                     if iz + 1 < nz {
@@ -471,19 +591,18 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
                     },
                     area_z,
                     dz as f64,
-                    false,
+                    5,
                 ),
             ];
 
-            for (nb_opt, face_area, dist, adiabatic) in neighbors {
+            for (nb_opt, face_area, dist, side_idx) in neighbors {
                 if let Some(nb_g) = nb_opt {
                     let nb_dof = grid_to_dof[nb_g];
                     if nb_dof != usize::MAX {
                         let nb_bi = cell_body[nb_g].unwrap();
                         let kn =
                             materials[nb_bi].conductivity_at(t_cur[nb_dof].clamp(40.0, 4000.0));
-                        let k_harm = (2.0 * kp * kn / (kp + kn).max(1e-9)).max(1e-5);
-                        let g_cond = k_harm * face_area / dist;
+                        let g_cond = pair_conductance(bi, nb_bi, kp, kn, face_area, dist);
                         if let Some((_inv_dt, t_old)) = dt_inv_theta {
                             diag += theta * g_cond;
                             off_entries.push((nb_dof, -theta * g_cond));
@@ -496,36 +615,55 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
                     }
                 }
                 // Exposed exterior solid face!
-                let is_bottom = adiabatic || (scene.insulate_bottom && iz == 0 && nb_opt.is_none());
-                if is_bottom {
-                    continue;
-                }
-                // Half-cell conduction in series with surface convection + linearized Stefan-Boltzmann radiation
-                let h_rad_lin = if scene.enable_radiation {
-                    4.0 * mat_p.emissivity * STEFAN_BOLTZMANN * tp.powi(3)
-                } else {
-                    0.0
-                };
-                let h_eff = h_conv + h_rad_lin;
-                let r_surf = (0.5 * dist / kp.max(1e-5)) + (1.0 / h_eff.max(1e-6));
-                let g_ext = face_area / r_surf;
+                let bc = resolve_face_bc(bi, side_idx, ix, iy, iz, nb_opt.is_none(), cfd_field);
+                match bc {
+                    FaceBoundaryKind::Adiabatic => {}
+                    FaceBoundaryKind::HeatFlux { q_w_m2 } => {
+                        b_val += q_w_m2 * face_area;
+                    }
+                    FaceBoundaryKind::FixedTemp { t_k } => {
+                        let t_fix = t_k.clamp(40.0, 4000.0);
+                        let g_dir = face_area / (0.5 * dist / kp.max(1e-5)).max(1e-12);
+                        if let Some((_inv_dt, t_old)) = dt_inv_theta {
+                            diag += theta * g_dir;
+                            b_val += theta * g_dir * t_fix
+                                - (1.0 - theta) * g_dir * (t_old[dof] - t_fix);
+                        } else {
+                            diag += g_dir;
+                            b_val += g_dir * t_fix;
+                        }
+                    }
+                    FaceBoundaryKind::Convection { h_w_m2_k, t_amb_k } => {
+                        let h_loc = h_w_m2_k.max(0.05);
+                        let t_loc = t_amb_k.max(50.0);
+                        // Half-cell conduction in series with surface convection + linearized Stefan-Boltzmann radiation
+                        let h_rad_lin = if scene.enable_radiation {
+                            4.0 * mat_p.emissivity * STEFAN_BOLTZMANN * tp.powi(3)
+                        } else {
+                            0.0
+                        };
+                        let h_eff = h_loc + h_rad_lin;
+                        let r_surf = (0.5 * dist / kp.max(1e-5)) + (1.0 / h_eff.max(1e-6));
+                        let g_ext = face_area / r_surf;
 
-                // Exact Newton-Raphson RHS for q_rad = eps*sigma*(T^4 - T_amb^4) ≈ 4*eps*sigma*Tp^3 * T - (3*eps*sigma*Tp^4 + eps*sigma*T_amb^4)
-                let t_eff_amb = if scene.enable_radiation && h_eff > 1e-6 {
-                    let q_rad_offset =
-                        mat_p.emissivity * STEFAN_BOLTZMANN * (3.0 * tp.powi(4) + t_amb.powi(4));
-                    (h_conv * t_amb + q_rad_offset) / h_eff
-                } else {
-                    t_amb
-                };
+                        let t_eff_amb = if scene.enable_radiation && h_eff > 1e-6 {
+                            let q_rad_offset = mat_p.emissivity
+                                * STEFAN_BOLTZMANN
+                                * (3.0 * tp.powi(4) + t_amb.powi(4));
+                            (h_loc * t_loc + q_rad_offset) / h_eff
+                        } else {
+                            t_loc
+                        };
 
-                if let Some((_inv_dt, t_old)) = dt_inv_theta {
-                    diag += theta * g_ext;
-                    b_val += theta * g_ext * t_eff_amb
-                        - (1.0 - theta) * g_ext * (t_old[dof] - t_eff_amb);
-                } else {
-                    diag += g_ext;
-                    b_val += g_ext * t_eff_amb;
+                        if let Some((_inv_dt, t_old)) = dt_inv_theta {
+                            diag += theta * g_ext;
+                            b_val += theta * g_ext * t_eff_amb
+                                - (1.0 - theta) * g_ext * (t_old[dof] - t_eff_amb);
+                        } else {
+                            diag += g_ext;
+                            b_val += g_ext * t_eff_amb;
+                        }
+                    }
                 }
             }
 
@@ -638,6 +776,113 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
     let mut residual_history = Vec::new();
     let mut transient_frames = Vec::new();
 
+    // Initialize conjugate CFD slice fields if enabled
+    let mut cfd_h_slices: Vec<f64> = Vec::new();
+    let mut cfd_t_slices: Vec<f64> = Vec::new();
+    if let Some(ref geom) = cfd_geom {
+        let zeros = vec![0.0; geom.n_slices];
+        let init_cfd = evaluate_channel_cfd(
+            geom,
+            &scene.cfd,
+            &zeros,
+            &cell_body,
+            [nx, ny, nz],
+            b_min,
+            [dx, dy, dz],
+            false,
+        );
+        cfd_h_slices = init_cfd.slices.iter().map(|s| s.h_local_w_m2_k).collect();
+        cfd_t_slices = init_cfd.slices.iter().map(|s| s.t_fluid_k).collect();
+    }
+
+    // Helper: computes convective heat [W] rejected into each CFD streamwise slice for a given T field
+    let compute_cfd_slice_heat = |t_cur: &[f64], h_sl: &[f64], t_sl: &[f64]| -> Vec<f64> {
+        let Some(ref geom) = cfd_geom else {
+            return Vec::new();
+        };
+        let mut q_sl = vec![0.0; geom.n_slices];
+        for dof in 0..n_dof {
+            let g = dof_to_grid[dof];
+            let bi = cell_body[g].unwrap();
+            let ix = g % nx;
+            let iy = (g / nx) % ny;
+            let iz = g / (nx * ny);
+            let tp = t_cur[dof].clamp(40.0, 4000.0);
+            let mat_p = &materials[bi];
+            let kp = mat_p.conductivity_at(tp);
+            let s_idx_stream = geom.stream_index(ix, iy, scene.cfd.axis);
+            let neighbors: [(Option<usize>, f64, f64, usize); 6] = [
+                (
+                    if ix > 0 { Some(g - 1) } else { None },
+                    area_x,
+                    dx as f64,
+                    0,
+                ),
+                (
+                    if ix + 1 < nx { Some(g + 1) } else { None },
+                    area_x,
+                    dx as f64,
+                    1,
+                ),
+                (
+                    if iy > 0 { Some(g - nx) } else { None },
+                    area_y,
+                    dy as f64,
+                    2,
+                ),
+                (
+                    if iy + 1 < ny { Some(g + nx) } else { None },
+                    area_y,
+                    dy as f64,
+                    3,
+                ),
+                (
+                    if iz > 0 { Some(g - nx * ny) } else { None },
+                    area_z,
+                    dz as f64,
+                    4,
+                ),
+                (
+                    if iz + 1 < nz { Some(g + nx * ny) } else { None },
+                    area_z,
+                    dz as f64,
+                    5,
+                ),
+            ];
+            for (nb_opt, face_area, dist, side_idx) in neighbors {
+                if let Some(nb_g) = nb_opt {
+                    if grid_to_dof[nb_g] != usize::MAX {
+                        continue;
+                    }
+                }
+                let bc = resolve_face_bc(
+                    bi,
+                    side_idx,
+                    ix,
+                    iy,
+                    iz,
+                    nb_opt.is_none(),
+                    Some((h_sl, t_sl)),
+                );
+                if let FaceBoundaryKind::Convection { h_w_m2_k, t_amb_k } = bc {
+                    let h_loc = h_w_m2_k.max(0.05);
+                    let t_loc = t_amb_k.max(50.0);
+                    let h_rad_lin = if scene.enable_radiation {
+                        4.0 * mat_p.emissivity * STEFAN_BOLTZMANN * tp.powi(3)
+                    } else {
+                        0.0
+                    };
+                    let h_eff = h_loc + h_rad_lin;
+                    let r_cond_half = 0.5 * dist / kp.max(1e-5);
+                    let t_surf = (tp / r_cond_half.max(1e-9) + h_eff * t_loc)
+                        / (1.0 / r_cond_half.max(1e-9) + h_eff);
+                    q_sl[s_idx_stream] += face_area * h_loc * (t_surf - t_loc);
+                }
+            }
+        }
+        q_sl
+    };
+
     if scene.transient_duration_s > 1e-4 {
         let dt = scene.transient_dt_s.max(0.05);
         let n_steps = ((scene.transient_duration_s / dt).ceil() as usize).clamp(2, 120);
@@ -666,12 +911,35 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         let stride = (n_steps / 30).max(1);
         for step in 1..=n_steps {
             let t_prev = t_dof.clone();
-            let (mat, rhs) = assemble_system(&t_prev, Some((inv_dt, &t_prev)));
+            let cfd_arg = if cfd_geom.is_some() {
+                Some((cfd_h_slices.as_slice(), cfd_t_slices.as_slice()))
+            } else {
+                None
+            };
+            let (mat, rhs) = assemble_system(&t_prev, Some((inv_dt, &t_prev)), cfd_arg);
             let (it, res, _) = solve_pcg(&mat, &rhs, &mut t_dof, 1e-8, 600);
             total_lin_iters += it;
             final_res = res;
             residual_history.push(res);
             nonlin_iters += 1;
+
+            if let Some(ref geom) = cfd_geom {
+                let q_sl = compute_cfd_slice_heat(&t_dof, &cfd_h_slices, &cfd_t_slices);
+                let upd = evaluate_channel_cfd(
+                    geom,
+                    &scene.cfd,
+                    &q_sl,
+                    &cell_body,
+                    [nx, ny, nz],
+                    b_min,
+                    [dx, dy, dz],
+                    false,
+                );
+                for (i, sl) in upd.slices.iter().enumerate() {
+                    cfd_h_slices[i] = sl.h_local_w_m2_k;
+                    cfd_t_slices[i] = sl.t_fluid_k;
+                }
+            }
 
             if step % stride == 0 || step == n_steps {
                 let vt: Vec<f32> = combined_mesh
@@ -695,12 +963,21 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             }
         }
     } else {
-        // Steady-state outer Newton-Raphson loop for nonlinear k(T) and T^4 radiation
-        let max_outer = if scene.enable_radiation { 8 } else { 4 };
+        // Steady-state outer Newton-Raphson loop for nonlinear k(T), T^4 radiation, and conjugate CFD
+        let max_outer = if scene.cfd.enabled || scene.enable_radiation {
+            10
+        } else {
+            4
+        };
         for outer in 1..=max_outer {
             nonlin_iters = outer;
             let t_prev = t_dof.clone();
-            let (mat, rhs) = assemble_system(&t_prev, None);
+            let cfd_arg = if cfd_geom.is_some() {
+                Some((cfd_h_slices.as_slice(), cfd_t_slices.as_slice()))
+            } else {
+                None
+            };
+            let (mat, rhs) = assemble_system(&t_prev, None, cfd_arg);
             let (it, res, hist) = solve_pcg(&mat, &rhs, &mut t_dof, 1e-9, 1500);
             total_lin_iters += it;
             final_res = res;
@@ -709,16 +986,56 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             } else {
                 residual_history.push(res);
             }
+
+            let mut max_cfd_dt = 0.0_f64;
+            if let Some(ref geom) = cfd_geom {
+                let q_sl = compute_cfd_slice_heat(&t_dof, &cfd_h_slices, &cfd_t_slices);
+                let upd = evaluate_channel_cfd(
+                    geom,
+                    &scene.cfd,
+                    &q_sl,
+                    &cell_body,
+                    [nx, ny, nz],
+                    b_min,
+                    [dx, dy, dz],
+                    false,
+                );
+                for (i, sl) in upd.slices.iter().enumerate() {
+                    let old_t = cfd_t_slices[i];
+                    let new_t = 0.72 * sl.t_fluid_k + 0.28 * old_t;
+                    max_cfd_dt = max_cfd_dt.max((new_t - old_t).abs());
+                    cfd_h_slices[i] = sl.h_local_w_m2_k;
+                    cfd_t_slices[i] = new_t;
+                }
+            }
+
             let max_delta = t_dof
                 .iter()
                 .zip(t_prev.iter())
                 .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f64, f64::max);
+                .fold(0.0_f64, f64::max)
+                .max(max_cfd_dt);
             if outer >= 2 && max_delta < 1e-4 {
                 break;
             }
         }
     }
+
+    let cfd_result = if let Some(ref geom) = cfd_geom {
+        let q_sl = compute_cfd_slice_heat(&t_dof, &cfd_h_slices, &cfd_t_slices);
+        Some(evaluate_channel_cfd(
+            geom,
+            &scene.cfd,
+            &q_sl,
+            &cell_body,
+            [nx, ny, nz],
+            b_min,
+            [dx, dy, dz],
+            true,
+        ))
+    } else {
+        None
+    };
 
     // Compute dense grid temperatures, cell gradients, flux vectors, and global energy conservation
     let mut grid_temps_k = vec![f32::NAN; n_grid];
@@ -819,47 +1136,52 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             ));
         }
 
-        // Exterior surface fluxes & Dirichlet conduction injection
-        let neighbors: [(Option<usize>, f64, f64, bool); 6] = [
+        // Exterior surface fluxes, face BCs, & Dirichlet conduction injection
+        let cfd_field_final = if cfd_geom.is_some() {
+            Some((cfd_h_slices.as_slice(), cfd_t_slices.as_slice()))
+        } else {
+            None
+        };
+        let neighbors: [(Option<usize>, f64, f64, usize); 6] = [
             (
                 if ix > 0 { Some(g - 1) } else { None },
                 area_x,
                 dx as f64,
-                false,
+                0,
             ),
             (
                 if ix + 1 < nx { Some(g + 1) } else { None },
                 area_x,
                 dx as f64,
-                false,
+                1,
             ),
             (
                 if iy > 0 { Some(g - nx) } else { None },
                 area_y,
                 dy as f64,
-                false,
+                2,
             ),
             (
                 if iy + 1 < ny { Some(g + nx) } else { None },
                 area_y,
                 dy as f64,
-                false,
+                3,
             ),
             (
                 if iz > 0 { Some(g - nx * ny) } else { None },
                 area_z,
                 dz as f64,
-                scene.insulate_bottom && iz == 0,
+                4,
             ),
             (
                 if iz + 1 < nz { Some(g + nx * ny) } else { None },
                 area_z,
                 dz as f64,
-                false,
+                5,
             ),
         ];
 
-        for (nb_opt, face_area, dist, adiabatic) in neighbors {
+        for (nb_opt, face_area, dist, side_idx) in neighbors {
             if let Some(nb_g) = nb_opt {
                 let nb_dof = grid_to_dof[nb_g];
                 if nb_dof != usize::MAX {
@@ -867,31 +1189,47 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
                         let nb_bi = cell_body[nb_g].unwrap();
                         if scene.bodies[nb_bi].fixed_temperature_k.is_none() {
                             let kn = materials[nb_bi].conductivity_at(t_dof[nb_dof]);
-                            let k_harm = 2.0 * kp * kn / (kp + kn).max(1e-9);
-                            q_dirichlet_net += k_harm * face_area * (tp - t_dof[nb_dof]) / dist;
+                            let g_cond = pair_conductance(bi, nb_bi, kp, kn, face_area, dist);
+                            q_dirichlet_net += g_cond * (tp - t_dof[nb_dof]);
                         }
                     }
                     continue;
                 }
             }
-            if adiabatic || (scene.insulate_bottom && iz == 0 && nb_opt.is_none()) {
+            if scene.bodies[bi].fixed_temperature_k.is_some() {
                 continue;
             }
-            let h_rad_lin = if scene.enable_radiation {
-                4.0 * mat_p.emissivity * STEFAN_BOLTZMANN * tp.powi(3)
-            } else {
-                0.0
-            };
-            let h_eff = h_conv + h_rad_lin;
-            let r_cond_half = 0.5 * dist / kp.max(1e-5);
-            let t_surf = (tp / r_cond_half.max(1e-9) + h_eff * t_amb)
-                / (1.0 / r_cond_half.max(1e-9) + h_eff);
-            q_conv_out += face_area * h_conv * (t_surf - t_amb);
-            if scene.enable_radiation {
-                q_rad_out += face_area
-                    * mat_p.emissivity
-                    * STEFAN_BOLTZMANN
-                    * (t_surf.powi(4) - t_amb.powi(4));
+            let bc = resolve_face_bc(bi, side_idx, ix, iy, iz, nb_opt.is_none(), cfd_field_final);
+            match bc {
+                FaceBoundaryKind::Adiabatic => {}
+                FaceBoundaryKind::HeatFlux { q_w_m2 } => {
+                    q_in_total += q_w_m2 * face_area;
+                }
+                FaceBoundaryKind::FixedTemp { t_k } => {
+                    let t_fix = t_k.clamp(40.0, 4000.0);
+                    let g_dir = face_area / (0.5 * dist / kp.max(1e-5)).max(1e-12);
+                    q_dirichlet_net += g_dir * (t_fix - tp);
+                }
+                FaceBoundaryKind::Convection { h_w_m2_k, t_amb_k } => {
+                    let h_loc = h_w_m2_k.max(0.05);
+                    let t_loc = t_amb_k.max(50.0);
+                    let h_rad_lin = if scene.enable_radiation {
+                        4.0 * mat_p.emissivity * STEFAN_BOLTZMANN * tp.powi(3)
+                    } else {
+                        0.0
+                    };
+                    let h_eff = h_loc + h_rad_lin;
+                    let r_cond_half = 0.5 * dist / kp.max(1e-5);
+                    let t_surf = (tp / r_cond_half.max(1e-9) + h_eff * t_loc)
+                        / (1.0 / r_cond_half.max(1e-9) + h_eff);
+                    q_conv_out += face_area * h_loc * (t_surf - t_loc);
+                    if scene.enable_radiation {
+                        q_rad_out += face_area
+                            * mat_p.emissivity
+                            * STEFAN_BOLTZMANN
+                            * (t_surf.powi(4) - t_amb.powi(4));
+                    }
+                }
             }
         }
     }
@@ -1057,6 +1395,7 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         residual_history,
         body_summaries,
         transient_frames,
+        cfd_result,
         diagnosis_ko,
         diagnosis_en,
     })
@@ -1065,7 +1404,7 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh3d::ThermalPreset3D;
+    use crate::mesh3d::{ContactInterface, FaceBoundaryPatch, ThermalPreset3D};
 
     #[test]
     fn steady_cpu_heatsink_conserves_energy_and_converges() {
@@ -1092,5 +1431,89 @@ mod tests {
         let first = sol.transient_frames.first().unwrap().t_max_k;
         let last = sol.transient_frames.last().unwrap().t_max_k;
         assert!(last > first + 2.0, "heated from {first} to {last}");
+    }
+
+    #[test]
+    fn contact_resistance_raises_junction_temperature_and_conserves_energy() {
+        let mut s_ideal = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        s_ideal.grid_resolution = 34;
+        let sol_ideal = solve_thermal_3d(&s_ideal).expect("ideal contact solve");
+
+        let mut s_poor = s_ideal.clone();
+        s_poor.default_contact_resistance_m2_k_w = 3.5e-4; // High dry-contact resistance
+        let sol_poor = solve_thermal_3d(&s_poor).expect("high contact R solve");
+
+        assert!(
+            sol_poor.t_max_k > sol_ideal.t_max_k + 8.0,
+            "poor contact {} K should exceed ideal {} K by >8K",
+            sol_poor.t_max_k,
+            sol_ideal.t_max_k
+        );
+        assert!(
+            sol_poor.energy_balance_rel_err < 0.02,
+            "energy err={}",
+            sol_poor.energy_balance_rel_err
+        );
+
+        // Also test explicit body-pair ContactInterface on MultiChipPcb
+        let mut pcb_ideal = ThermalScene3D::from_preset(ThermalPreset3D::MultiChipPcb);
+        pcb_ideal.grid_resolution = 30;
+        let p0 = solve_thermal_3d(&pcb_ideal).expect("pcb ideal");
+        let mut pcb_ci = pcb_ideal.clone();
+        pcb_ci.contact_interfaces.push(ContactInterface {
+            body_a: "Main_SoC_Die".into(),
+            body_b: "Copper_Heat_Spreader".into(),
+            resistance_m2_k_w: 8.0e-4,
+        });
+        let p1 = solve_thermal_3d(&pcb_ci).expect("pcb contact interface");
+        assert!(
+            p1.t_max_k > p0.t_max_k + 4.0,
+            "SoC contact interface {} K should exceed ideal {} K",
+            p1.t_max_k,
+            p0.t_max_k
+        );
+    }
+
+    #[test]
+    fn per_face_heat_flux_and_fixed_temp_bcs_work_and_conserve_energy() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::MultiChipPcb);
+        scene.grid_resolution = 22;
+        scene.face_bcs.push(FaceBoundaryPatch {
+            body_name: Some("Copper_Heat_Spreader".into()),
+            side: FaceSide::PosZ,
+            kind: FaceBoundaryKind::HeatFlux { q_w_m2: 8_000.0 },
+        });
+        scene.face_bcs.push(FaceBoundaryPatch {
+            body_name: Some("FR4_Motherboard".into()),
+            side: FaceSide::NegZ,
+            kind: FaceBoundaryKind::FixedTemp { t_k: 295.15 },
+        });
+        let sol = solve_thermal_3d(&scene).expect("face BC solve");
+        assert!(sol.final_residual < 1e-6);
+        assert!(
+            sol.energy_balance_rel_err < 0.03,
+            "face BC energy err={}",
+            sol.energy_balance_rel_err
+        );
+    }
+
+    #[test]
+    fn conjugate_cfd_coupling_computes_pressure_drop_and_reports() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        scene.grid_resolution = 26;
+        scene.cfd.enabled = true;
+        scene.cfd.inlet_velocity_m_s = 3.2;
+        let sol = solve_thermal_3d(&scene).expect("CFD coupled solve");
+        let cfd = sol.cfd_result.as_ref().expect("cfd_result present");
+        assert!(cfd.pressure_drop_pa > 0.1, "dP={}", cfd.pressure_drop_pa);
+        assert!(cfd.delta_t_fluid_k > 0.2, "dT={}", cfd.delta_t_fluid_k);
+        assert!(cfd.mean_h_w_m2_k > 5.0);
+        assert!(!cfd.flow_arrows.is_empty());
+
+        let csv = crate::report::generate_thermal_csv(&scene, &sol);
+        assert!(csv.contains("CFD,PressureDrop"));
+        let html = crate::report::generate_thermal_html(&scene, &sol, None);
+        assert!(html.contains("KThermo 3D 열전달·유동 엔지니어링 보고서"));
+        assert!(html.contains("<svg"));
     }
 }

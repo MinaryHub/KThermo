@@ -296,6 +296,74 @@ impl ThermalPreset3D {
     }
 }
 
+/// Thermal contact resistance between two touching solid bodies (`R''_c` in `[m^2·K/W]`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContactInterface {
+    pub body_a: String,
+    pub body_b: String,
+    /// Interfacial contact resistance `R''_c` [m^2·K/W] (e.g. `2.5e-5` for TIM, `2.0e-4` for dry bolted metal).
+    pub resistance_m2_k_w: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FaceSide {
+    NegX,
+    PosX,
+    NegY,
+    PosY,
+    NegZ,
+    PosZ,
+}
+
+impl FaceSide {
+    pub const ALL: [FaceSide; 6] = [
+        Self::PosZ,
+        Self::NegZ,
+        Self::PosX,
+        Self::NegX,
+        Self::PosY,
+        Self::NegY,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::PosZ => "+Z (상면)",
+            Self::NegZ => "-Z (하면)",
+            Self::PosX => "+X (우측면)",
+            Self::NegX => "-X (좌측면)",
+            Self::PosY => "+Y (후면)",
+            Self::NegY => "-Y (전면)",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::PosZ => "+Z (Top)",
+            Self::NegZ => "-Z (Bottom)",
+            Self::PosX => "+X (Right)",
+            Self::NegX => "-X (Left)",
+            Self::PosY => "+Y (Back)",
+            Self::NegY => "-Y (Front)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum FaceBoundaryKind {
+    Convection { h_w_m2_k: f64, t_amb_k: f64 },
+    HeatFlux { q_w_m2: f64 },
+    FixedTemp { t_k: f64 },
+    Adiabatic,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FaceBoundaryPatch {
+    /// Target body name (`None` or `"*"` applies to all exposed faces facing `side`).
+    pub body_name: Option<String>,
+    pub side: FaceSide,
+    pub kind: FaceBoundaryKind,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThermalScene3D {
     pub title: String,
@@ -316,6 +384,18 @@ pub struct ThermalScene3D {
     pub transient_dt_s: f64,
     /// Initial solid temperature [K] for transient analysis.
     pub initial_temperature_k: f64,
+    /// Default interfacial thermal contact resistance `R''_c` [m^2·K/W] between any two distinct touching bodies.
+    #[serde(default)]
+    pub default_contact_resistance_m2_k_w: f64,
+    /// Explicit per-pair contact resistances overriding `default_contact_resistance_m2_k_w`.
+    #[serde(default)]
+    pub contact_interfaces: Vec<ContactInterface>,
+    /// Per-face directional boundary condition patches (`Convection`, `HeatFlux`, `FixedTemp`, `Adiabatic`).
+    #[serde(default)]
+    pub face_bcs: Vec<FaceBoundaryPatch>,
+    /// Conjugate 1D/3D channel flow CFD & pressure-drop coupling settings.
+    #[serde(default)]
+    pub cfd: crate::cfd_channel::ChannelCfdConfig,
 }
 
 impl Default for ThermalScene3D {
@@ -425,6 +505,17 @@ impl ThermalScene3D {
             transient_duration_s: 0.0,
             transient_dt_s: 2.0,
             initial_temperature_k: hp.t_ambient_k,
+            default_contact_resistance_m2_k_w: 0.0,
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                enabled: false,
+                fluid: crate::fluids::FluidKind::Air,
+                axis: crate::cfd_channel::CfdFlowAxis::PosY,
+                inlet_velocity_m_s: hp.air_velocity_m_s.max(0.5),
+                t_inlet_k: hp.t_ambient_k,
+                ..Default::default()
+            },
         }
     }
 
@@ -480,6 +571,13 @@ impl ThermalScene3D {
             transient_duration_s: 0.0,
             transient_dt_s: 5.0,
             initial_temperature_k: 298.15,
+            default_contact_resistance_m2_k_w: 0.0,
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: 303.15,
+                ..Default::default()
+            },
         }
     }
 
@@ -528,6 +626,14 @@ impl ThermalScene3D {
             transient_duration_s: 0.0,
             transient_dt_s: 10.0,
             initial_temperature_k: 293.15,
+            default_contact_resistance_m2_k_w: 0.0,
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: 293.15,
+                axis: crate::cfd_channel::CfdFlowAxis::PosX,
+                ..Default::default()
+            },
         }
     }
 
@@ -601,6 +707,14 @@ impl ThermalScene3D {
             transient_duration_s: 0.0,
             transient_dt_s: 2.0,
             initial_temperature_k: 298.15,
+            default_contact_resistance_m2_k_w: 0.0,
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: 298.15,
+                axis: crate::cfd_channel::CfdFlowAxis::PosX,
+                ..Default::default()
+            },
         }
     }
 
