@@ -16,9 +16,9 @@ use kthermo_core::hx::{
     HeatsinkParams, HxFlowArrangement,
 };
 use kthermo_core::materials::SolidMaterialId;
-use kthermo_core::mesh3d::{
-    export_thermal_glb, import_cad_mesh, BodyPart, ThermalPreset3D, ThermalScene3D, VolumeShape,
-};
+#[cfg(not(target_os = "android"))]
+use kthermo_core::mesh3d::{export_thermal_glb, import_cad_mesh, BodyPart, VolumeShape};
+use kthermo_core::mesh3d::{ThermalPreset3D, ThermalScene3D};
 use kthermo_core::solver3d::{solve_thermal_3d, ThermalSolution3D};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::ai_connect::{locate_sibling_mcp_binary, AiClientApp, ConnectStatus};
