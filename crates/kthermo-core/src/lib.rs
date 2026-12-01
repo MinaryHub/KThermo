@@ -6,6 +6,7 @@ pub mod fluids;
 pub mod hx;
 pub mod materials;
 pub mod mesh3d;
+pub mod psychrometrics;
 pub mod report;
 pub mod solver3d;
 

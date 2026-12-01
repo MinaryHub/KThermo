@@ -1401,6 +1401,114 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
     })
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OptimizationIteration {
+    pub iter: usize,
+    pub fin_count: usize,
+    pub fin_height_mm: f64,
+    pub t_max_c: f64,
+    pub r_theta_ja_k_w: f64,
+    pub pressure_drop_pa: Option<f64>,
+    pub mass_g: f64,
+    pub feasible: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClosedLoopOptResult {
+    pub best_params: crate::hx::HeatsinkParams,
+    pub best_scene: ThermalScene3D,
+    pub best_solution: ThermalSolution3D,
+    pub iterations: Vec<OptimizationIteration>,
+    pub target_met: bool,
+}
+
+/// Closed-loop 3D FVM + optional CFD heatsink geometry optimizer targeting `t_target_max_k` and optional `max_dp_pa`.
+pub fn closed_loop_heatsink_optimize(
+    base_params: &crate::hx::HeatsinkParams,
+    t_target_max_k: f64,
+    max_dp_pa: Option<f64>,
+    enable_cfd: bool,
+) -> anyhow::Result<ClosedLoopOptResult> {
+    let mat = SolidMaterial::preset(base_params.material);
+    let fin_candidates = [7usize, 10, 13, 16];
+    let height_candidates = [0.024_f64, 0.032, 0.044];
+
+    let mut iterations = Vec::new();
+    let mut best_params = base_params.clone();
+    let mut best_score = f64::INFINITY;
+    let mut any_feasible = false;
+
+    for &nf in &fin_candidates {
+        for &fh in &height_candidates {
+            let mut hp = base_params.clone();
+            hp.fin_count = nf;
+            hp.fin_height_m = fh;
+            // Ensure minimum fin gap >= 1.5 mm
+            let gap = (hp.base_width_m - nf as f64 * hp.fin_thickness_m)
+                / (nf.saturating_sub(1).max(1) as f64);
+            if gap < 0.0015 {
+                continue;
+            }
+            let mut sc = ThermalScene3D::from_heatsink(&hp);
+            sc.grid_resolution = 24;
+            sc.cfd.enabled = enable_cfd;
+            sc.cfd.t_inlet_k = sc.t_ambient_k;
+            sc.cfd.inlet_velocity_m_s = hp.air_velocity_m_s.max(0.5);
+            let Ok(sol) = solve_thermal_3d(&sc) else {
+                continue;
+            };
+            let dp = sol.cfd_result.as_ref().map(|c| c.pressure_drop_pa);
+            let vol_m3 = hp.base_width_m * hp.base_length_m * hp.base_thickness_m
+                + nf as f64 * hp.fin_thickness_m * hp.base_length_m * fh;
+            let mass_g = vol_m3 * mat.rho_kg_m3 * 1e3;
+            let dp_ok = match (dp, max_dp_pa) {
+                (Some(d), Some(lim)) => d <= lim,
+                _ => true,
+            };
+            let feasible = sol.t_max_k <= t_target_max_k && dp_ok;
+            // Prefer feasible designs with lowest mass, else lowest junction temperature
+            let score = if feasible {
+                mass_g
+            } else {
+                100_000.0 + (sol.t_max_k - t_target_max_k).max(0.0) * 100.0 + mass_g * 0.1
+            };
+            if feasible {
+                any_feasible = true;
+            }
+            if score < best_score {
+                best_score = score;
+                best_params = hp;
+            }
+            iterations.push(OptimizationIteration {
+                iter: iterations.len() + 1,
+                fin_count: nf,
+                fin_height_mm: fh * 1e3,
+                t_max_c: sol.t_max_k - 273.15,
+                r_theta_ja_k_w: sol.r_theta_ja_k_w.unwrap_or(0.0),
+                pressure_drop_pa: dp,
+                mass_g,
+                feasible,
+            });
+        }
+    }
+
+    // Final high-resolution verification solve on winning geometry
+    let mut best_scene = ThermalScene3D::from_heatsink(&best_params);
+    best_scene.grid_resolution = 34;
+    best_scene.cfd.enabled = enable_cfd;
+    best_scene.cfd.t_inlet_k = best_scene.t_ambient_k;
+    best_scene.cfd.inlet_velocity_m_s = best_params.air_velocity_m_s.max(0.5);
+    let best_solution = solve_thermal_3d(&best_scene)?;
+
+    Ok(ClosedLoopOptResult {
+        best_params,
+        best_scene,
+        best_solution,
+        iterations,
+        target_met: any_feasible,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

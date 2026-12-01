@@ -9,6 +9,7 @@ use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind};
 use kthermo_core::fluids::{state_pt, FluidKind};
 use kthermo_core::hx::{optimize_heatsink, HeatsinkParams};
 use kthermo_core::mesh3d::{export_thermal_glb, ThermalPreset3D, ThermalScene3D};
+use kthermo_core::psychrometrics::{psychro_from_tdb_rh, solve_hvac_coil};
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
 use kthermo_core::solver3d::solve_thermal_3d;
 use kthermo_core::ColormapKind;
@@ -20,8 +21,10 @@ fn print_help() {
 
 사용법:
   kthermo-cli state <Fluid> <P_Pa> <T_K>          실제유체 상태량 계산 (예: Water 8000000 773.15)
-  kthermo-cli cycle <Rankine|Brayton|VCC|Otto|Diesel|Stirling>
+  kthermo-cli cycle <Rankine|Brayton|CCGT|sCO2|ORC|VCC|Otto|Diesel|Stirling>
                                                   열역학 사이클 해석 및 엑서지 분석 JSON 출력
+  kthermo-cli psychro <T_db_C> <RH_pct> [T_coil_C]
+                                                  ASHRAE 습공기 물성 및 냉각·제습 코일 부하 계산
   kthermo-cli thermal3d [Cpu|Battery|Pipe|Pcb] [out.glb] [--cfd] [--velocity 3.5] [--transient 60]
                         [--contact-r 2.5e-5] [--html report.html] [--csv report.csv]
                                                   3D 유한체적 열전달·CFD 해석 및 GLB/HTML/CSV 내보내기
@@ -60,6 +63,9 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or("rankine")
             {
                 "brayton" => CycleKind::Brayton,
+                "ccgt" | "combined" | "combinedcycle" => CycleKind::CombinedCycle,
+                "sco2" | "supercriticalco2" => CycleKind::SupercriticalCo2,
+                "orc" | "organicrankine" => CycleKind::OrganicRankine,
                 "vcc" | "heatpump" | "vaporcompression" => CycleKind::VaporCompression,
                 "otto" => CycleKind::Otto,
                 "diesel" => CycleKind::Diesel,
@@ -80,6 +86,30 @@ fn main() -> anyhow::Result<()> {
                     "components": res.components,
                 }))?
             );
+        }
+        "psychro" => {
+            let t_db_c: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(32.0);
+            let rh_pct: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(65.0);
+            let t_coil_c: Option<f64> = args.get(3).and_then(|s| s.parse().ok());
+            let st = psychro_from_tdb_rh(t_db_c + 273.15, rh_pct * 0.01, 101_325.0);
+            if let Some(tc) = t_coil_c {
+                let coil = solve_hvac_coil(&st, tc + 273.15, 0.15, 1.0);
+                println!("{}", serde_json::to_string_pretty(&coil)?);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "t_db_c": st.t_db_c(),
+                        "rh_pct": st.rh * 100.0,
+                        "t_wb_c": st.t_wb_c(),
+                        "t_dp_c": st.t_dp_c(),
+                        "w_g_per_kg": st.w_g_per_kg(),
+                        "h_kj_per_kg_da": st.h_kj_per_kg(),
+                        "v_m3_per_kg_da": st.specific_volume_m3_kg_da,
+                        "in_ashrae55_comfort": st.in_ashrae55_comfort,
+                    }))?
+                );
+            }
         }
         "thermal3d" => {
             let preset = match args

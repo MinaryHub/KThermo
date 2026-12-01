@@ -22,12 +22,18 @@ pub enum CycleKind {
     Otto,
     Diesel,
     Stirling,
+    CombinedCycle,
+    SupercriticalCo2,
+    OrganicRankine,
 }
 
 impl CycleKind {
-    pub const ALL: [CycleKind; 6] = [
+    pub const ALL: [CycleKind; 9] = [
         CycleKind::Rankine,
         CycleKind::Brayton,
+        CycleKind::CombinedCycle,
+        CycleKind::SupercriticalCo2,
+        CycleKind::OrganicRankine,
         CycleKind::VaporCompression,
         CycleKind::Otto,
         CycleKind::Diesel,
@@ -38,6 +44,9 @@ impl CycleKind {
         match self {
             CycleKind::Rankine => "랭킨 증기 발전 사이클 (Rankine)",
             CycleKind::Brayton => "브레이튼 가스터빈 사이클 (Brayton)",
+            CycleKind::CombinedCycle => "복합발전 CCGT (Brayton + HRSG + Rankine)",
+            CycleKind::SupercriticalCo2 => "초임계 CO₂ 재생 브레이튼 (sCO₂)",
+            CycleKind::OrganicRankine => "유기 랭킨 폐열 발전 사이클 (ORC)",
             CycleKind::VaporCompression => "증기압축 냉동·히트펌프 (VCC / Heat Pump)",
             CycleKind::Otto => "오토 가솔린 엔진 사이클 (Otto)",
             CycleKind::Diesel => "디젤 압축착화 엔진 사이클 (Diesel)",
@@ -49,6 +58,9 @@ impl CycleKind {
         match self {
             CycleKind::Rankine => "Rankine Steam Power Cycle",
             CycleKind::Brayton => "Brayton Gas Turbine Cycle",
+            CycleKind::CombinedCycle => "Combined-Cycle Gas Turbine (CCGT)",
+            CycleKind::SupercriticalCo2 => "Supercritical CO2 Recuperated Brayton (sCO2)",
+            CycleKind::OrganicRankine => "Organic Rankine Waste-Heat Cycle (ORC)",
             CycleKind::VaporCompression => "Vapor-Compression Refrigeration / Heat Pump",
             CycleKind::Otto => "Otto Spark-Ignition Cycle",
             CycleKind::Diesel => "Diesel Compression-Ignition Cycle",
@@ -210,6 +222,63 @@ impl CycleConfig {
                 t_source_k: 1050.0,
                 t_sink_k: 298.15,
             },
+            CycleKind::CombinedCycle => Self {
+                kind,
+                fluid: FluidKind::Air,
+                mass_flow_kg_s: 100.0,
+                p_high_pa: 1_600_000.0, // 16 bar gas turbine pressure ratio
+                p_low_pa: 101_325.0,
+                t_high_k: 1523.15, // 1250 °C TIT
+                t_low_k: 298.15,
+                eta_turbine: 0.90,
+                eta_compressor: 0.87,
+                regenerator_effectiveness: 0.0,
+                enable_reheat: false,
+                superheat_k: 0.0,
+                subcooling_k: 2.0,
+                compression_ratio: 16.0,
+                cutoff_ratio: 2.0,
+                t_source_k: 1650.0,
+                t_sink_k: 298.15,
+            },
+            CycleKind::SupercriticalCo2 => Self {
+                kind,
+                fluid: FluidKind::CO2,
+                mass_flow_kg_s: 50.0,
+                p_high_pa: 20_000_000.0, // 20 MPa supercritical
+                p_low_pa: 7_700_000.0,   // 7.7 MPa just above P_crit=7.38 MPa
+                t_high_k: 823.15,        // 550 °C
+                t_low_k: 306.15,         // 33 °C near dense critical point
+                eta_turbine: 0.90,
+                eta_compressor: 0.86,
+                regenerator_effectiveness: 0.90,
+                enable_reheat: false,
+                superheat_k: 0.0,
+                subcooling_k: 0.0,
+                compression_ratio: 2.6,
+                cutoff_ratio: 1.5,
+                t_source_k: 900.0,
+                t_sink_k: 298.15,
+            },
+            CycleKind::OrganicRankine => Self {
+                kind,
+                fluid: FluidKind::R1234yf,
+                mass_flow_kg_s: 12.0,
+                p_high_pa: 2_600_000.0, // 26 bar subcritical organic evaporator
+                p_low_pa: 780_000.0,    // ~30 °C condenser
+                t_high_k: 413.15,       // 140 °C waste heat / geothermal
+                t_low_k: 303.15,
+                eta_turbine: 0.84,
+                eta_compressor: 0.80,
+                regenerator_effectiveness: 0.75,
+                enable_reheat: false,
+                superheat_k: 10.0,
+                subcooling_k: 2.0,
+                compression_ratio: 3.3,
+                cutoff_ratio: 1.5,
+                t_source_k: 433.15,
+                t_sink_k: 298.15,
+            },
         }
     }
 }
@@ -280,6 +349,9 @@ pub fn solve_cycle(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
     match cfg.kind {
         CycleKind::Rankine => solve_rankine(cfg),
         CycleKind::Brayton => solve_brayton(cfg),
+        CycleKind::CombinedCycle => solve_combined_cycle(cfg),
+        CycleKind::SupercriticalCo2 => solve_sco2_brayton(cfg),
+        CycleKind::OrganicRankine => solve_organic_rankine(cfg),
         CycleKind::VaporCompression => solve_vcc(cfg),
         CycleKind::Otto => solve_otto(cfg),
         CycleKind::Diesel => solve_diesel(cfg),
@@ -1555,12 +1627,507 @@ fn solve_stirling(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
     })
 }
 
+/// Combined-Cycle Gas Turbine (CCGT): Topping Brayton Air Cycle + HRSG + Bottoming Steam Rankine Cycle.
+fn solve_combined_cycle(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
+    // 1. Topping Brayton Gas Turbine (force regenerator=0 so hot exhaust drives HRSG)
+    let mut gas_cfg = cfg.clone();
+    gas_cfg.kind = CycleKind::Brayton;
+    gas_cfg.fluid = FluidKind::Air;
+    gas_cfg.regenerator_effectiveness = 0.0;
+    let gas_res = solve_brayton(&gas_cfg)?;
+
+    let m_gas = gas_cfg.mass_flow_kg_s.max(1e-3);
+    // Exhaust state leaving gas turbine (last state in simple Brayton is state 4)
+    let gas_exh = gas_res
+        .states
+        .last()
+        .map(|sp| sp.state.clone())
+        .ok_or_else(|| ThermoError::ConvergenceFailed("CCGT gas turbine exhaust missing".into()))?;
+    // Stack exit temperature leaving HRSG (respecting acid dew-point >= 115 °C)
+    let t_stack = (gas_cfg.t_low_k + 95.0).clamp(388.15, (gas_exh.t_k - 25.0).max(388.15));
+    let gas_stack = state_pt(FluidKind::Air, gas_exh.p_pa, t_stack)?;
+    let q_hrsg = (m_gas * (gas_exh.h_j_kg - gas_stack.h_j_kg)).max(0.0);
+
+    // 2. Bottoming Steam Rankine Cycle matched to HRSG exhaust energy
+    let t_steam_max = (gas_exh.t_k - 35.0).clamp(573.15, 833.15);
+    let mut stm_cfg = CycleConfig::preset(CycleKind::Rankine);
+    stm_cfg.fluid = FluidKind::Water;
+    stm_cfg.mass_flow_kg_s = 1.0; // Solve per-unit mass flow first to size m_dot_steam
+    stm_cfg.p_high_pa = 6_000_000.0;
+    stm_cfg.p_low_pa = 10_000.0;
+    stm_cfg.t_high_k = t_steam_max;
+    stm_cfg.enable_reheat = false;
+    stm_cfg.eta_turbine = cfg.eta_turbine.clamp(0.4, 0.98);
+    stm_cfg.eta_compressor = cfg.eta_compressor.clamp(0.4, 0.98);
+    let stm_unit = solve_rankine(&stm_cfg)?;
+
+    let m_steam = if stm_unit.q_in_w > 1.0 && q_hrsg > 1.0 {
+        q_hrsg / stm_unit.q_in_w
+    } else {
+        0.0
+    };
+    stm_cfg.mass_flow_kg_s = m_steam.max(1e-3);
+    let stm_res = solve_rankine(&stm_cfg)?;
+
+    let w_gas = gas_res.net_power_w;
+    let w_stm = if m_steam > 1e-4 {
+        stm_res.net_power_w
+    } else {
+        0.0
+    };
+    let w_net = w_gas + w_stm;
+    let q_in = gas_res.q_in_w.max(1.0);
+    let q_out = (m_gas * (gas_stack.h_j_kg - gas_res.states[0].state.h_j_kg)).max(0.0)
+        + if m_steam > 1e-4 { stm_res.q_out_w } else { 0.0 };
+    let eta_th = (w_net / q_in).clamp(0.0, 0.99);
+    let eta_carnot = (1.0 - cfg.t_low_k / cfg.t_high_k.max(cfg.t_low_k + 20.0)).clamp(0.05, 0.98);
+
+    // HRSG 2nd-law exergy destruction: E_in(gas cooling) - E_out(steam heating)
+    let ex_gas_drop = m_gas * (gas_exh.exergy_j_kg - gas_stack.exergy_j_kg);
+    let stm_pump_out = &stm_res.states[1].state;
+    let stm_turb_in = &stm_res.states[2].state;
+    let ex_stm_gain = m_steam * (stm_turb_in.exergy_j_kg - stm_pump_out.exergy_j_kg);
+    let ex_hrsg = (ex_gas_drop - ex_stm_gain).max(0.0);
+
+    let mut components = Vec::new();
+    for c in &gas_res.components {
+        if !c.name_en.contains("Exhaust") && !c.name_en.contains("Cooler") {
+            components.push(c.clone());
+        }
+    }
+    components.push(ComponentBalance {
+        name_ko: format!("폐열회수보일러 HRSG (증기 {:.1} kg/s)", m_steam),
+        name_en: format!("HRSG Boiler (Steam {:.1} kg/s)", m_steam),
+        q_dot_w: 0.0,
+        w_dot_w: 0.0,
+        exergy_destruction_w: ex_hrsg,
+    });
+    for c in &stm_res.components {
+        if !c.name_en.contains("Boiler") {
+            components.push(c.clone());
+        }
+    }
+    let ex_dest: f64 = components.iter().map(|c| c.exergy_destruction_w).sum();
+
+    let mut states = gas_res.states.clone();
+    states.push(CycleStatePoint {
+        index: states.len() + 1,
+        name_ko: "5: HRSG 배기가스 출구 (연돌)".into(),
+        name_en: "5: HRSG Stack Exhaust".into(),
+        state: gas_stack.clone(),
+    });
+    let mut legs = gas_res.legs.clone();
+    legs.push(ProcessLeg {
+        label: "4→5 HRSG Gas Cooling".into(),
+        points: sample_isobar_ph(
+            FluidKind::Air,
+            gas_exh.p_pa,
+            gas_exh.h_j_kg,
+            gas_stack.p_pa,
+            gas_stack.h_j_kg,
+            14,
+        ),
+        ideal_points: Vec::new(),
+    });
+
+    Ok(CycleResult {
+        config: cfg.clone(),
+        states,
+        components,
+        legs,
+        dome_liquid: Vec::new(),
+        dome_vapor: Vec::new(),
+        net_power_w: w_net,
+        q_in_w: q_in,
+        q_out_w: q_out,
+        thermal_efficiency: eta_th,
+        carnot_efficiency: eta_carnot,
+        second_law_efficiency: (eta_th / eta_carnot).clamp(0.0, 1.0),
+        cop_cooling: None,
+        cop_heating: None,
+        back_work_ratio: gas_res.back_work_ratio,
+        total_exergy_destruction_w: ex_dest,
+        summary_ko: format!(
+            "CCGT 복합효율 {:.1}% (카르노 {:.1}%) | 총 출력 {:.1} MW (가스터빈 {:.1} + 증기터빈 {:.1} MW, 증기 {:.1} kg/s)",
+            eta_th * 100.0,
+            eta_carnot * 100.0,
+            w_net * 1e-6,
+            w_gas * 1e-6,
+            w_stm * 1e-6,
+            m_steam
+        ),
+        summary_en: format!(
+            "CCGT Eff {:.1}% (Carnot {:.1}%) | Net {:.1} MW (GT {:.1} + ST {:.1} MW, Steam {:.1} kg/s)",
+            eta_th * 100.0,
+            eta_carnot * 100.0,
+            w_net * 1e-6,
+            w_gas * 1e-6,
+            w_stm * 1e-6,
+            m_steam
+        ),
+    })
+}
+
+/// Supercritical CO2 (sCO2) Recuperated Brayton Cycle operating near the CO2 critical point.
+fn solve_sco2_brayton(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
+    let mut c = cfg.clone();
+    c.kind = CycleKind::Brayton;
+    c.fluid = FluidKind::CO2;
+    let p_crit = FluidKind::CO2.spec().p_crit_pa;
+    let t_crit = FluidKind::CO2.spec().t_crit_k;
+    // Keep low side safely above CO2 critical pressure & temperature
+    c.p_low_pa = c.p_low_pa.max(p_crit * 1.03);
+    c.p_high_pa = c.p_high_pa.max(c.p_low_pa * 1.5);
+    c.t_low_k = c.t_low_k.max(t_crit + 1.5);
+    c.t_high_k = c.t_high_k.max(c.t_low_k + 120.0);
+
+    let mut res = solve_brayton(&c)?;
+    res.config = cfg.clone();
+    // Attach CO2 saturation dome so user sees supercritical compression right above the critical point!
+    let (dl, dv) = saturation_dome(FluidKind::CO2, 32);
+    res.dome_liquid = dl;
+    res.dome_vapor = dv;
+    res.summary_ko = format!(
+        "sCO₂ 초임계 재생 브레이튼 | 열효율 {:.1}% (카르노 {:.1}%) | 순 출력 {:.1} kW | 배압비 {:.1}%",
+        res.thermal_efficiency * 100.0,
+        res.carnot_efficiency * 100.0,
+        res.net_power_w * 1e-3,
+        res.back_work_ratio * 100.0
+    );
+    res.summary_en = format!(
+        "sCO2 Recuperated Brayton | Thermal Eff {:.1}% (Carnot {:.1}%) | Net {:.1} kW | BWR {:.1}%",
+        res.thermal_efficiency * 100.0,
+        res.carnot_efficiency * 100.0,
+        res.net_power_w * 1e-3,
+        res.back_work_ratio * 100.0
+    );
+    Ok(res)
+}
+
+/// Organic Rankine Cycle (ORC) with optional Internal Heat Exchanger (IHX / Recuperator) for waste-heat recovery.
+fn solve_organic_rankine(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
+    let mut f = cfg.fluid;
+    if matches!(
+        f,
+        FluidKind::Air | FluidKind::Nitrogen | FluidKind::Hydrogen | FluidKind::Methane
+    ) {
+        f = FluidKind::R1234yf;
+    }
+    let spec = f.spec();
+    let m = cfg.mass_flow_kg_s.max(1e-4);
+    let p_low = cfg
+        .p_low_pa
+        .clamp(spec.p_crit_pa * 0.05, spec.p_crit_pa * 0.55);
+    let p_high = cfg.p_high_pa.clamp(p_low * 1.6, spec.p_crit_pa * 0.92);
+    let eta_p = cfg.eta_compressor.clamp(0.25, 1.0);
+    let eta_t = cfg.eta_turbine.clamp(0.25, 1.0);
+    let eps = cfg.regenerator_effectiveness.clamp(0.0, 0.92);
+
+    let sat_low = saturation_at_p(f, p_low)?;
+    let sat_high = saturation_at_p(f, p_high)?;
+    let s1 = state_pt(
+        f,
+        p_low,
+        (sat_low.t_sat_k - cfg.subcooling_k.max(0.5)).max(spec.t_min_k + 2.0),
+    )?;
+    let s2s = state_ps(f, p_high, s1.s_j_kg_k)?;
+    let h2 = s1.h_j_kg + (s2s.h_j_kg - s1.h_j_kg) / eta_p;
+    let s2 = state_ph(f, p_high, h2)?;
+
+    let t3 = cfg
+        .t_high_k
+        .max(sat_high.t_sat_k + cfg.superheat_k.max(5.0));
+    let s3 = state_pt(f, p_high, t3)?;
+    let s4s = state_ps(f, p_low, s3.s_j_kg_k)?;
+    let h4 = s3.h_j_kg - eta_t * (s3.h_j_kg - s4s.h_j_kg);
+    let s4 = state_ph(f, p_low, h4)?;
+
+    // Optional Internal Heat Exchanger (IHX): dry organic vapor at s4 preheats pumped liquid s2 -> s2r
+    let (s2r, s4r, q_ihx) = if eps > 0.02 && s4.t_k > s2.t_k + 8.0 {
+        let s4_min = state_pt(f, p_low, (s2.t_k + 5.0).max(sat_low.t_sat_k + 1.0))?;
+        let dh_max = (s4.h_j_kg - s4_min.h_j_kg).max(0.0);
+        let dh_ihx = eps * dh_max;
+        let s2r = state_ph(f, p_high, s2.h_j_kg + dh_ihx)?;
+        let s4r = state_ph(f, p_low, s4.h_j_kg - dh_ihx)?;
+        (s2r, s4r, m * dh_ihx)
+    } else {
+        (s2.clone(), s4.clone(), 0.0)
+    };
+
+    let w_pump = m * (s2.h_j_kg - s1.h_j_kg).max(0.0);
+    let w_turb = m * (s3.h_j_kg - s4.h_j_kg).max(0.0);
+    let w_net = w_turb - w_pump;
+    let q_in = (m * (s3.h_j_kg - s2r.h_j_kg)).max(1.0);
+    let q_out = (m * (s4r.h_j_kg - s1.h_j_kg)).max(0.0);
+    let eta_th = (w_net / q_in).clamp(0.0, 0.99);
+    let eta_carnot = (1.0 - sat_low.t_sat_k / t3.max(sat_low.t_sat_k + 10.0)).clamp(0.03, 0.95);
+
+    let ex_pump = (m * T0_DEAD_K * (s2.s_j_kg_k - s1.s_j_kg_k)).max(0.0);
+    let ex_turb = (m * T0_DEAD_K * (s4.s_j_kg_k - s3.s_j_kg_k)).max(0.0);
+    let ex_evap = (m * (s2r.exergy_j_kg - s3.exergy_j_kg)
+        + q_in * (1.0 - T0_DEAD_K / cfg.t_source_k.max(t3 + 10.0)))
+    .max(0.0);
+    let ex_cond = (m * (s4r.exergy_j_kg - s1.exergy_j_kg)
+        - q_out * (1.0 - T0_DEAD_K / cfg.t_sink_k.max(250.0)))
+    .max(0.0);
+    let ex_ihx =
+        (m * ((s4.exergy_j_kg - s4r.exergy_j_kg) - (s2r.exergy_j_kg - s2.exergy_j_kg))).max(0.0);
+
+    let components = vec![
+        ComponentBalance {
+            name_ko: "유기유체 순환펌프 (ORC Pump)".into(),
+            name_en: "ORC Pump".into(),
+            q_dot_w: 0.0,
+            w_dot_w: -w_pump,
+            exergy_destruction_w: ex_pump,
+        },
+        ComponentBalance {
+            name_ko: format!("내부 열교환기 IHX (회수 {:.1} kW)", q_ihx * 1e-3),
+            name_en: format!("Internal Heat Exchanger ({:.1} kW)", q_ihx * 1e-3),
+            q_dot_w: 0.0,
+            w_dot_w: 0.0,
+            exergy_destruction_w: ex_ihx,
+        },
+        ComponentBalance {
+            name_ko: "폐열 증발기 (Evaporator)".into(),
+            name_en: "Waste-Heat Evaporator".into(),
+            q_dot_w: q_in,
+            w_dot_w: 0.0,
+            exergy_destruction_w: ex_evap,
+        },
+        ComponentBalance {
+            name_ko: "유기 팽창기/터빈 (ORC Expander)".into(),
+            name_en: "ORC Expander".into(),
+            q_dot_w: 0.0,
+            w_dot_w: w_turb,
+            exergy_destruction_w: ex_turb,
+        },
+        ComponentBalance {
+            name_ko: "응축기 (Condenser)".into(),
+            name_en: "Condenser".into(),
+            q_dot_w: -q_out,
+            w_dot_w: 0.0,
+            exergy_destruction_w: ex_cond,
+        },
+    ];
+    let ex_dest: f64 = components.iter().map(|c| c.exergy_destruction_w).sum();
+    let (dl, dv) = saturation_dome(f, 36);
+
+    Ok(CycleResult {
+        config: cfg.clone(),
+        states: vec![
+            CycleStatePoint {
+                index: 1,
+                name_ko: "1: 응축기 출구 (펌프 입구)".into(),
+                name_en: "1: Condenser Out".into(),
+                state: s1.clone(),
+            },
+            CycleStatePoint {
+                index: 2,
+                name_ko: "2: 펌프 출구 (고압 액체)".into(),
+                name_en: "2: Pump Out".into(),
+                state: s2.clone(),
+            },
+            CycleStatePoint {
+                index: 3,
+                name_ko: "3: 증발기 출구 (팽창기 입구)".into(),
+                name_en: "3: Evaporator Out".into(),
+                state: s3.clone(),
+            },
+            CycleStatePoint {
+                index: 4,
+                name_ko: "4: 팽창기 출구".into(),
+                name_en: "4: Expander Out".into(),
+                state: s4.clone(),
+            },
+        ],
+        components,
+        legs: vec![
+            ProcessLeg {
+                label: "1→2 Pump".into(),
+                points: vec![s1.clone(), s2.clone()],
+                ideal_points: vec![s1.clone(), s2s],
+            },
+            ProcessLeg {
+                label: "2→3 IHX + Evaporator".into(),
+                points: sample_isobar_ph(f, p_high, s2.h_j_kg, p_high, s3.h_j_kg, 22),
+                ideal_points: Vec::new(),
+            },
+            ProcessLeg {
+                label: "3→4 Expander".into(),
+                points: sample_polytropic_ps(f, p_high, s3.s_j_kg_k, p_low, s4.s_j_kg_k, 14),
+                ideal_points: sample_polytropic_ps(f, p_high, s3.s_j_kg_k, p_low, s3.s_j_kg_k, 10),
+            },
+            ProcessLeg {
+                label: "4→1 IHX + Condenser".into(),
+                points: sample_isobar_ph(f, p_low, s4.h_j_kg, p_low, s1.h_j_kg, 22),
+                ideal_points: Vec::new(),
+            },
+        ],
+        dome_liquid: dl,
+        dome_vapor: dv,
+        net_power_w: w_net,
+        q_in_w: q_in,
+        q_out_w: q_out,
+        thermal_efficiency: eta_th,
+        carnot_efficiency: eta_carnot,
+        second_law_efficiency: (eta_th / eta_carnot).clamp(0.0, 1.0),
+        cop_cooling: None,
+        cop_heating: None,
+        back_work_ratio: (w_pump / w_turb.max(1.0)).clamp(0.0, 1.0),
+        total_exergy_destruction_w: ex_dest,
+        summary_ko: format!(
+            "ORC ({}) | 폐열 {:.1}°C | 열효율 {:.1}% (카르노 {:.1}%) | 순 출력 {:.1} kW",
+            f.label_ko(),
+            t3 - 273.15,
+            eta_th * 100.0,
+            eta_carnot * 100.0,
+            w_net * 1e-3
+        ),
+        summary_en: format!(
+            "ORC ({}) | Source {:.1}°C | Thermal Eff {:.1}% (Carnot {:.1}%) | Net {:.1} kW",
+            f.label_en(),
+            t3 - 273.15,
+            eta_th * 100.0,
+            eta_carnot * 100.0,
+            w_net * 1e-3
+        ),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CycleSweepParam {
+    PressureRatio,
+    PeakTemperature,
+    TurbineEfficiency,
+    RegeneratorEffectiveness,
+}
+
+impl CycleSweepParam {
+    pub const ALL: [CycleSweepParam; 4] = [
+        Self::PressureRatio,
+        Self::PeakTemperature,
+        Self::TurbineEfficiency,
+        Self::RegeneratorEffectiveness,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::PressureRatio => "고압/압력비 (P_high / r_p)",
+            Self::PeakTemperature => "최고 온도 T_high [°C]",
+            Self::TurbineEfficiency => "터빈 등엔트로피 효율 η_t [%]",
+            Self::RegeneratorEffectiveness => "재생기 효율 ε_regen [%]",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::PressureRatio => "Pressure Ratio (P_high / P_low)",
+            Self::PeakTemperature => "Peak Temperature T_high [°C]",
+            Self::TurbineEfficiency => "Turbine Efficiency η_t [%]",
+            Self::RegeneratorEffectiveness => "Regenerator Effectiveness [%]",
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::PressureRatio => "ratio",
+            Self::PeakTemperature => "°C",
+            Self::TurbineEfficiency | Self::RegeneratorEffectiveness => "%",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CycleSweepPoint {
+    pub x_value: f64,
+    pub thermal_eff_pct: f64,
+    pub second_law_eff_pct: f64,
+    pub net_power_kw: f64,
+    pub cop_cooling: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CycleSweepResult {
+    pub param: CycleSweepParam,
+    pub param_label_ko: String,
+    pub param_label_en: String,
+    pub unit: String,
+    pub points: Vec<CycleSweepPoint>,
+}
+
+/// Sweeps a design parameter across `n_steps` points around `base` and collects efficiency/COP/power sensitivity curves.
+pub fn sweep_cycle_parameter(
+    base: &CycleConfig,
+    param: CycleSweepParam,
+    n_steps: usize,
+) -> CycleSweepResult {
+    let n = n_steps.clamp(5, 31);
+    let mut points = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let frac = i as f64 / (n - 1) as f64;
+        let mut cfg = base.clone();
+        let x_val = match param {
+            CycleSweepParam::PressureRatio => {
+                if matches!(cfg.kind, CycleKind::Otto | CycleKind::Diesel) {
+                    let r = 6.0 + frac * 16.0;
+                    cfg.compression_ratio = r;
+                    r
+                } else {
+                    let cur_pr = (base.p_high_pa / base.p_low_pa.max(100.0)).max(2.0);
+                    let lo = (cur_pr * 0.45).max(1.8);
+                    let hi = (cur_pr * 1.85).max(lo + 2.0);
+                    let pr = lo + frac * (hi - lo);
+                    cfg.p_high_pa = base.p_low_pa * pr;
+                    pr
+                }
+            }
+            CycleSweepParam::PeakTemperature => {
+                let lo = (base.t_high_k - 120.0).max(base.t_low_k + 45.0);
+                let hi = base.t_high_k + 160.0;
+                let tk = lo + frac * (hi - lo);
+                cfg.t_high_k = tk;
+                tk - 273.15
+            }
+            CycleSweepParam::TurbineEfficiency => {
+                let eta = 0.65 + frac * 0.31;
+                cfg.eta_turbine = eta;
+                eta * 100.0
+            }
+            CycleSweepParam::RegeneratorEffectiveness => {
+                let eps = frac * 0.94;
+                cfg.regenerator_effectiveness = eps;
+                eps * 100.0
+            }
+        };
+
+        if let Ok(res) = solve_cycle(&cfg) {
+            points.push(CycleSweepPoint {
+                x_value: x_val,
+                thermal_eff_pct: res.thermal_efficiency * 100.0,
+                second_law_eff_pct: res.second_law_efficiency * 100.0,
+                net_power_kw: res.net_power_w * 1e-3,
+                cop_cooling: res.cop_cooling,
+            });
+        }
+    }
+
+    CycleSweepResult {
+        param,
+        param_label_ko: param.label_ko().into(),
+        param_label_en: param.label_en().into(),
+        unit: param.unit().into(),
+        points,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn all_six_preset_cycles_solve_and_obey_carnot_bound() {
+    fn all_nine_preset_cycles_solve_and_obey_carnot_bound() {
         for kind in CycleKind::ALL {
             let cfg = CycleConfig::preset(kind);
             let res = solve_cycle(&cfg).expect("preset cycle solves");
@@ -1571,13 +2138,40 @@ mod tests {
                 assert!(cop > 1.5 && cop < res.carnot_efficiency, "COP={cop}");
                 assert!((res.cop_heating.unwrap() - (cop + 1.0)).abs() < 0.05);
             } else {
+                let min_eta = if kind == CycleKind::OrganicRankine {
+                    0.07
+                } else {
+                    0.15
+                };
                 assert!(
-                    res.thermal_efficiency > 0.15 && res.thermal_efficiency < res.carnot_efficiency,
+                    res.thermal_efficiency > min_eta
+                        && res.thermal_efficiency < res.carnot_efficiency,
                     "{kind:?}: eta={} vs carnot={}",
                     res.thermal_efficiency,
                     res.carnot_efficiency
                 );
             }
         }
+    }
+
+    #[test]
+    fn ccgt_beats_simple_brayton_and_parametric_sweep_runs() {
+        let br = solve_cycle(&CycleConfig::preset(CycleKind::Brayton)).unwrap();
+        let ccgt = solve_cycle(&CycleConfig::preset(CycleKind::CombinedCycle)).unwrap();
+        assert!(
+            ccgt.thermal_efficiency > br.thermal_efficiency,
+            "CCGT {:.3} should beat simple Brayton {:.3}",
+            ccgt.thermal_efficiency,
+            br.thermal_efficiency
+        );
+        let sw = sweep_cycle_parameter(
+            &CycleConfig::preset(CycleKind::SupercriticalCo2),
+            CycleSweepParam::PeakTemperature,
+            9,
+        );
+        assert!(sw.points.len() >= 7);
+        assert!(
+            sw.points.last().unwrap().thermal_eff_pct > sw.points.first().unwrap().thermal_eff_pct
+        );
     }
 }

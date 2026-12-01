@@ -6,8 +6,9 @@
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
-use kthermo_core::cycles::CycleResult;
+use kthermo_core::cycles::{CycleResult, CycleSweepResult};
 use kthermo_core::fluids::FluidState;
+use kthermo_core::psychrometrics::{psychro_rh_curve, HvacCoilResult};
 use kthermo_core::solver3d::TransientStepRecord;
 use kthermo_core::ColormapKind;
 
@@ -487,4 +488,317 @@ pub fn draw_colorbar_overlay(
             Color32::from_rgb(232, 238, 248),
         );
     }
+}
+
+/// Interactive Parametric Sensitivity Sweep Chart (Efficiency/COP & Net Power vs Design Parameter).
+pub fn draw_parametric_sweep_chart(ui: &mut Ui, sweep: &CycleSweepResult, lang: Lang) {
+    if sweep.points.len() < 2 {
+        return;
+    }
+    let desired = Vec2::new(ui.available_width().max(260.0), 195.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 8.0, Color32::from_rgb(13, 17, 25));
+    p.rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(1.0, Color32::from_rgb(44, 54, 74)),
+        egui::StrokeKind::Inside,
+    );
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 52.0, rect.top() + 26.0),
+        Pos2::new(rect.right() - 18.0, rect.bottom() - 32.0),
+    );
+    let is_cop = sweep.points.iter().any(|pt| pt.cop_cooling.is_some());
+
+    let x_min = sweep.points.first().map(|pt| pt.x_value).unwrap_or(0.0);
+    let x_max = sweep
+        .points
+        .last()
+        .map(|pt| pt.x_value)
+        .unwrap_or(1.0)
+        .max(x_min + 1e-4);
+
+    let y_vals: Vec<f64> = sweep
+        .points
+        .iter()
+        .map(|pt| {
+            if is_cop {
+                pt.cop_cooling.unwrap_or(0.0)
+            } else {
+                pt.thermal_eff_pct
+            }
+        })
+        .collect();
+    let y2_vals: Vec<f64> = sweep
+        .points
+        .iter()
+        .map(|pt| pt.second_law_eff_pct)
+        .collect();
+
+    let mut y_min = y_vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut y_max = y_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !is_cop {
+        for &v in &y2_vals {
+            y_min = y_min.min(v);
+            y_max = y_max.max(v);
+        }
+    }
+    let y_span = (y_max - y_min).max(1.0);
+    y_min = (y_min - 0.1 * y_span).max(0.0);
+    y_max += 0.12 * y_span;
+
+    let map = |x: f64, y: f64| -> Pos2 {
+        let fx = ((x - x_min) / (x_max - x_min)).clamp(0.0, 1.0) as f32;
+        let fy = ((y - y_min) / (y_max - y_min).max(1e-6)).clamp(0.0, 1.0) as f32;
+        Pos2::new(
+            plot.left() + fx * plot.width(),
+            plot.bottom() - fy * plot.height(),
+        )
+    };
+
+    for i in 0..=4 {
+        let f = i as f32 / 4.0;
+        let gy = plot.bottom() - f * plot.height();
+        p.line_segment(
+            [Pos2::new(plot.left(), gy), Pos2::new(plot.right(), gy)],
+            Stroke::new(1.0, Color32::from_rgb(28, 36, 52)),
+        );
+        let yv = y_min + f as f64 * (y_max - y_min);
+        p.text(
+            Pos2::new(plot.left() - 6.0, gy),
+            Align2::RIGHT_CENTER,
+            format!("{yv:.1}"),
+            FontId::monospace(9.8),
+            Color32::from_rgb(150, 165, 190),
+        );
+    }
+    for i in 0..=4 {
+        let f = i as f32 / 4.0;
+        let gx = plot.left() + f * plot.width();
+        let xv = x_min + f as f64 * (x_max - x_min);
+        p.text(
+            Pos2::new(gx, plot.bottom() + 12.0),
+            Align2::CENTER_CENTER,
+            format!("{xv:.1}"),
+            FontId::monospace(9.8),
+            Color32::from_rgb(150, 165, 190),
+        );
+    }
+
+    let pts1: Vec<Pos2> = sweep
+        .points
+        .iter()
+        .zip(y_vals.iter())
+        .map(|(pt, &y)| map(pt.x_value, y))
+        .collect();
+    p.add(egui::Shape::line(
+        pts1.clone(),
+        Stroke::new(2.4, Color32::from_rgb(251, 146, 60)),
+    ));
+    for pt in &pts1 {
+        p.circle_filled(*pt, 2.8, Color32::from_rgb(255, 196, 118));
+    }
+
+    if !is_cop {
+        let pts2: Vec<Pos2> = sweep
+            .points
+            .iter()
+            .zip(y2_vals.iter())
+            .map(|(pt, &y)| map(pt.x_value, y))
+            .collect();
+        p.add(egui::Shape::line(
+            pts2,
+            Stroke::new(1.8, Color32::from_rgb(56, 189, 248)),
+        ));
+    }
+
+    p.text(
+        Pos2::new(plot.left(), rect.top() + 12.0),
+        Align2::LEFT_CENTER,
+        if is_cop {
+            lang.pick("파라메트릭 스윕: 냉방 COP", "Parametric Sweep: Cooling COP")
+        } else {
+            lang.pick(
+                "파라메트릭 스윕: 제1법칙 효율(주황) vs 제2법칙 효율(하늘) [%]",
+                "Parametric Sweep: 1st-Law (Orange) vs 2nd-Law Eff (Blue) [%]",
+            )
+        },
+        FontId::proportional(11.5),
+        Color32::from_rgb(225, 233, 245),
+    );
+    p.text(
+        Pos2::new(plot.center().x, rect.bottom() - 8.0),
+        Align2::CENTER_CENTER,
+        lang.pick(&sweep.param_label_ko, &sweep.param_label_en),
+        FontId::proportional(10.8),
+        Color32::from_rgb(175, 190, 215),
+    );
+}
+
+/// Interactive ASHRAE Psychrometric Chart (`T_db [°C]` vs Humidity Ratio `W [g/kg_da]`)
+/// showing constant-RH curves (20%..100%), ASHRAE 55 thermal comfort zone, and HVAC coil process vector.
+pub fn draw_psychrometric_chart(ui: &mut Ui, coil: &HvacCoilResult, lang: Lang) {
+    let desired = Vec2::new(ui.available_width().max(320.0), 275.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 8.0, Color32::from_rgb(12, 16, 24));
+    p.rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(1.0, Color32::from_rgb(44, 54, 74)),
+        egui::StrokeKind::Inside,
+    );
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 48.0, rect.top() + 26.0),
+        Pos2::new(rect.right() - 22.0, rect.bottom() - 34.0),
+    );
+
+    let t_min = 0.0_f64;
+    let t_max = 46.0_f64;
+    let w_min = 0.0_f64;
+    let w_max = 32.0_f64; // g/kg_da
+    let map = |tc: f64, wg: f64| -> Pos2 {
+        let fx = ((tc - t_min) / (t_max - t_min)).clamp(0.0, 1.0) as f32;
+        let fy = ((wg - w_min) / (w_max - w_min)).clamp(0.0, 1.0) as f32;
+        Pos2::new(
+            plot.left() + fx * plot.width(),
+            plot.bottom() - fy * plot.height(),
+        )
+    };
+
+    // Grid
+    for t_tick in (0..=45).step_by(5) {
+        let x = map(t_tick as f64, 0.0).x;
+        p.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.0, Color32::from_rgb(24, 31, 44)),
+        );
+        p.text(
+            Pos2::new(x, plot.bottom() + 12.0),
+            Align2::CENTER_CENTER,
+            format!("{t_tick}°C"),
+            FontId::monospace(9.5),
+            Color32::from_rgb(145, 160, 185),
+        );
+    }
+    for w_tick in (0..=30).step_by(5) {
+        let y = map(0.0, w_tick as f64).y;
+        p.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.0, Color32::from_rgb(24, 31, 44)),
+        );
+        p.text(
+            Pos2::new(plot.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{w_tick}"),
+            FontId::monospace(9.5),
+            Color32::from_rgb(145, 160, 185),
+        );
+    }
+
+    // ASHRAE 55 Thermal Comfort Zone polygon (20..26.5°C, 30%..65% RH, W <= 12.5 g/kg)
+    let c_bl = map(20.0, 4.4);
+    let c_br = map(26.5, 6.5);
+    let c_tr = map(26.5, 12.5);
+    let c_tl = map(20.0, 9.5);
+    p.add(egui::Shape::convex_polygon(
+        vec![c_bl, c_br, c_tr, c_tl],
+        Color32::from_rgba_unmultiplied(52, 211, 153, 38),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(52, 211, 153, 130)),
+    ));
+
+    // Constant RH curves (20%, 40%, 60%, 80%, 100%)
+    for &rh in &[0.20, 0.40, 0.60, 0.80, 1.00] {
+        let curve = psychro_rh_curve(t_min, t_max, rh, coil.inlet.p_total_pa, 46);
+        let pts: Vec<Pos2> = curve
+            .into_iter()
+            .filter(|&(_, wg)| wg <= w_max + 0.5)
+            .map(|(tc, wg)| map(tc, wg.min(w_max)))
+            .collect();
+        if pts.len() >= 2 {
+            let is_sat = (rh - 1.0).abs() < 1e-3;
+            let col = if is_sat {
+                Color32::from_rgb(96, 185, 255)
+            } else {
+                Color32::from_rgb(65, 92, 132)
+            };
+            p.add(egui::Shape::line(
+                pts.clone(),
+                Stroke::new(if is_sat { 2.2 } else { 1.1 }, col),
+            ));
+            if let Some(&last) = pts.last() {
+                p.text(
+                    Pos2::new(
+                        (last.x - 10.0).max(plot.left() + 18.0),
+                        (last.y - 6.0).max(plot.top() + 8.0),
+                    ),
+                    Align2::CENTER_CENTER,
+                    format!("{:.0}%", rh * 100.0),
+                    FontId::monospace(8.8),
+                    col,
+                );
+            }
+        }
+    }
+
+    // HVAC Cooling/Heating Process Line: Inlet -> Outlet (-> dashed to Coil ADP)
+    let p_in = map(coil.inlet.t_db_c(), coil.inlet.w_g_per_kg());
+    let p_out = map(coil.outlet.t_db_c(), coil.outlet.w_g_per_kg());
+    let p_adp = map(coil.coil_adp.t_db_c(), coil.coil_adp.w_g_per_kg());
+
+    p.line_segment(
+        [p_out, p_adp],
+        Stroke::new(1.2, Color32::from_rgb(100, 116, 139)),
+    );
+    p.line_segment(
+        [p_in, p_out],
+        Stroke::new(3.0, Color32::from_rgb(251, 146, 60)),
+    );
+
+    p.circle_filled(p_adp, 4.0, Color32::from_rgb(56, 189, 248));
+    p.circle_filled(p_in, 5.5, Color32::from_rgb(248, 113, 113));
+    p.circle_filled(p_out, 5.5, Color32::from_rgb(52, 211, 153));
+
+    p.text(
+        Pos2::new(p_in.x + 8.0, p_in.y - 8.0),
+        Align2::LEFT_CENTER,
+        lang.pick("입구 공기", "Inlet"),
+        FontId::proportional(10.5),
+        Color32::from_rgb(248, 113, 113),
+    );
+    p.text(
+        Pos2::new(p_out.x + 8.0, p_out.y + 10.0),
+        Align2::LEFT_CENTER,
+        lang.pick("급기 출구", "Supply"),
+        FontId::proportional(10.5),
+        Color32::from_rgb(52, 211, 153),
+    );
+
+    p.text(
+        Pos2::new(plot.left(), rect.top() + 12.0),
+        Align2::LEFT_CENTER,
+        lang.pick(
+            "습공기선도 (Psychrometric Chart · ASHRAE 55 쾌적영역 녹색)",
+            "ASHRAE Psychrometric Chart (Green = ASHRAE 55 Comfort Zone)",
+        ),
+        FontId::proportional(11.8),
+        Color32::from_rgb(225, 235, 248),
+    );
+    p.text(
+        Pos2::new(plot.center().x, rect.bottom() - 8.0),
+        Align2::CENTER_CENTER,
+        lang.pick("건구 온도 T_db [°C]", "Dry-Bulb Temperature T_db [°C]"),
+        FontId::proportional(10.8),
+        Color32::from_rgb(175, 190, 215),
+    );
+    p.text(
+        Pos2::new(rect.left() + 8.0, plot.top() - 2.0),
+        Align2::LEFT_CENTER,
+        "W [g/kg]",
+        FontId::monospace(9.5),
+        Color32::from_rgb(175, 190, 215),
+    );
 }

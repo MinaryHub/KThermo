@@ -11,7 +11,9 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use kthermo_core::cfd_channel::CfdFlowAxis;
-use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind};
+use kthermo_core::cycles::{
+    solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleSweepParam,
+};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind,
 };
@@ -24,8 +26,12 @@ use kthermo_core::mesh3d::{
     export_thermal_glb, export_thermal_obj, import_cad_mesh, BodyPart, FaceBoundaryKind,
     FaceBoundaryPatch, FaceSide, ThermalPreset3D, ThermalScene3D, VolumeShape,
 };
+use kthermo_core::psychrometrics::{
+    psychro_from_tdb_rh, psychro_from_tdb_twb, psychro_from_tdb_w, solve_hvac_adiabatic_mixing,
+    solve_hvac_coil,
+};
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
-use kthermo_core::solver3d::solve_thermal_3d;
+use kthermo_core::solver3d::{closed_loop_heatsink_optimize, solve_thermal_3d};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::{
     discover_kreate, pull_bodies_from_kreate, push_heatsink_to_kreate,
@@ -36,12 +42,13 @@ use kthermo_kreate::local_bridge::try_call_live_kthermo_gui;
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const KNOWN_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "KThermo is an expert thermodynamics & 3D heat-transfer FEA/FVM simulator integrated with Kreate 3D CAD. \
+const INSTRUCTIONS: &str = "KThermo is an expert thermodynamics, ASHRAE HVAC psychrometrics, & 3D heat-transfer FEA/FVM + CFD simulator integrated with Kreate 3D CAD. \
 All inputs and outputs use SI units (Pa, K, m, W, J/kg, J/(kg·K)) alongside Celsius convenience fields. \
 Use `fluid_state` for real-fluid properties (Water/Steam, Air, R134a, R410A, R1234yf, CO2, Ammonia, N2, H2, CH4), \
-`solve_cycle` for power & heat-pump cycles with 2nd-law exergy destruction, `design_heat_exchanger` for epsilon-NTU/LMTD, \
-`optimize_heatsink` and `push_heatsink_to_kreate` to design and build 3D heatsinks directly inside Kreate, \
-and `pull_kreate_and_solve` or `solve_3d_thermal` for 3D conduction + convection + T^4 radiation + thermal stress analysis.";
+`solve_cycle` & `parametric_cycle_sweep` for 9 power & heat-pump cycles (Rankine, Brayton, CombinedCycle CCGT, SupercriticalCo2 sCO2, OrganicRankine ORC, VaporCompression, Otto, Diesel, Stirling) with 2nd-law exergy destruction, \
+`psychrometric_state` for ASHRAE moist-air properties, comfort checks, and HVAC cooling/dehumidification coils, \
+`design_heat_exchanger` for epsilon-NTU/LMTD, `optimize_heatsink` / `optimize_3d_heatsink_loop` / `push_heatsink_to_kreate` to design and auto-sync 3D heatsinks inside Kreate, \
+and `pull_kreate_and_solve` or `solve_3d_thermal` for 3D conduction + conjugate CFD + T^4 radiation + thermal stress analysis.";
 
 pub fn tools() -> Value {
     json!([
@@ -82,12 +89,12 @@ pub fn tools() -> Value {
         },
         {
             "name": "solve_cycle",
-            "description": "Solves a complete thermodynamic power or refrigeration/heat-pump cycle (Rankine, Brayton, VaporCompression, Otto, Diesel, Stirling) with real-fluid properties, 1st-law efficiency/COP, and 2nd-law component exergy destruction. Updates KThermo GUI live if running.",
+            "description": "Solves a complete thermodynamic power or refrigeration/heat-pump cycle (Rankine, Brayton, CombinedCycle/CCGT, SupercriticalCo2/sCO2, OrganicRankine/ORC, VaporCompression, Otto, Diesel, Stirling) with real-fluid properties, 1st-law efficiency/COP, and 2nd-law component exergy destruction. Updates KThermo GUI live if running.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["Rankine", "Brayton", "VaporCompression", "Otto", "Diesel", "Stirling"] },
-                    "fluid": { "type": "string", "description": "Optional override fluid (e.g. Water, Air, R134a, R410A, CO2, Hydrogen)" },
+                    "kind": { "type": "string", "enum": ["Rankine", "Brayton", "CombinedCycle", "SupercriticalCo2", "OrganicRankine", "VaporCompression", "Otto", "Diesel", "Stirling"] },
+                    "fluid": { "type": "string", "description": "Optional override fluid (e.g. Water, Air, R134a, R410A, R1234yf, CO2, Hydrogen)" },
                     "mass_flow_kg_s": { "type": "number" },
                     "p_high_pa": { "type": "number" },
                     "p_low_pa": { "type": "number" },
@@ -104,6 +111,40 @@ pub fn tools() -> Value {
                 },
                 "required": ["kind"]
             }
+        },
+        {
+            "name": "parametric_cycle_sweep",
+            "description": "Runs a multi-point parametric sensitivity sweep on any of the 9 thermodynamic cycles across PressureRatio, PeakTemperature, TurbineEfficiency, or RegeneratorEffectiveness, returning efficiency, 2nd-law efficiency, COP, and net power curves.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["Rankine", "Brayton", "CombinedCycle", "SupercriticalCo2", "OrganicRankine", "VaporCompression", "Otto", "Diesel", "Stirling"], "default": "CombinedCycle" },
+                    "param": { "type": "string", "enum": ["PressureRatio", "PeakTemperature", "TurbineEfficiency", "RegeneratorEffectiveness"], "default": "PressureRatio" },
+                    "n_steps": { "type": "integer", "minimum": 3, "maximum": 31, "default": 11 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "psychrometric_state",
+            "description": "Computes ASHRAE moist-air psychrometric properties (T_db, RH, T_wb, T_dp, humidity ratio W, enthalpy h, specific volume v, ASHRAE 55 comfort check), optional HVAC cooling/dehumidification coil load (sensible, latent, SHR, condensate kg/h), or adiabatic mixing with a second air stream.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "t_db_c": { "type": "number", "default": 32.0, "description": "Dry-bulb temperature [°C]" },
+                    "rh_pct": { "type": "number", "description": "Relative humidity [%], 0..100 (default 60 if neither w_g_kg nor t_wb_c is given)" },
+                    "w_g_kg": { "type": "number", "description": "Optional humidity ratio W [g_water/kg_dry_air]" },
+                    "t_wb_c": { "type": "number", "description": "Optional wet-bulb temperature [°C]" },
+                    "p_total_pa": { "type": "number", "default": 101325.0 },
+                    "coil_surface_t_c": { "type": "number", "description": "Optional cooling/heating coil ADP temperature [°C] to evaluate HVAC coil duty" },
+                    "coil_bypass_factor": { "type": "number", "default": 0.15 },
+                    "air_flow_m3_s": { "type": "number", "default": 1.0 },
+                    "mix_t_db_c": { "type": "number", "description": "Optional second stream dry-bulb [°C] for adiabatic mixing" },
+                    "mix_rh_pct": { "type": "number", "description": "Optional second stream RH [%] for adiabatic mixing" },
+                    "mix_ratio_stream2": { "type": "number", "default": 0.25, "description": "Mass fraction of second stream (0..1)" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
         },
         {
             "name": "design_heat_exchanger",
@@ -137,6 +178,22 @@ pub fn tools() -> Value {
                     "heat_load_w": { "type": "number", "default": 65.0 },
                     "t_ambient_k": { "type": "number", "default": 298.15 },
                     "air_velocity_m_s": { "type": "number", "default": 2.5 }
+                }
+            }
+        },
+        {
+            "name": "optimize_3d_heatsink_loop",
+            "description": "Runs an automated closed-loop 3D FVM (+ optional conjugate CFD) heatsink optimizer searching fin count and fin height to satisfy target_max_temp_c and optional max_pressure_drop_pa at minimum metal mass. Automatically updates KThermo GUI and pushes the winning 3D heatsink into Kreate if running.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "heat_load_w": { "type": "number", "default": 65.0 },
+                    "target_max_temp_c": { "type": "number", "default": 75.0 },
+                    "max_pressure_drop_pa": { "type": "number", "description": "Optional CFD pressure drop ceiling [Pa]" },
+                    "enable_cfd": { "type": "boolean", "default": true },
+                    "air_velocity_m_s": { "type": "number", "default": 2.8 },
+                    "material": { "type": "string", "default": "Aluminum6063" },
+                    "push_to_kreate": { "type": "boolean", "default": true }
                 }
             }
         },
@@ -260,7 +317,7 @@ fn prompts() -> Value {
             "name": "power_cycle_audit",
             "description": "1st-law and 2nd-law exergy destruction audit of a thermodynamic cycle",
             "arguments": [
-                { "name": "cycle", "description": "Cycle type (Rankine, Brayton, VaporCompression, Otto, Diesel, Stirling)", "required": true }
+                { "name": "cycle", "description": "Cycle type (Rankine, Brayton, CombinedCycle, SupercriticalCo2, OrganicRankine, VaporCompression, Otto, Diesel, Stirling)", "required": true }
             ]
         }
     ])
@@ -605,6 +662,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let kind = match kind_str.to_ascii_lowercase().as_str() {
                 "rankine" => CycleKind::Rankine,
                 "brayton" => CycleKind::Brayton,
+                "combinedcycle" | "ccgt" | "combined" => CycleKind::CombinedCycle,
+                "supercriticalco2" | "sco2" => CycleKind::SupercriticalCo2,
+                "organicrankine" | "orc" => CycleKind::OrganicRankine,
                 "vaporcompression" | "vcc" | "heatpump" => CycleKind::VaporCompression,
                 "otto" => CycleKind::Otto,
                 "diesel" => CycleKind::Diesel,
@@ -707,6 +767,120 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "summary_en": res.summary_en
             }))
         }
+        "parametric_cycle_sweep" => {
+            let kind_str = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("CombinedCycle");
+            let kind = match kind_str.to_ascii_lowercase().as_str() {
+                "rankine" => CycleKind::Rankine,
+                "brayton" => CycleKind::Brayton,
+                "combinedcycle" | "ccgt" | "combined" => CycleKind::CombinedCycle,
+                "supercriticalco2" | "sco2" => CycleKind::SupercriticalCo2,
+                "organicrankine" | "orc" => CycleKind::OrganicRankine,
+                "vaporcompression" | "vcc" | "heatpump" => CycleKind::VaporCompression,
+                "otto" => CycleKind::Otto,
+                "diesel" => CycleKind::Diesel,
+                "stirling" => CycleKind::Stirling,
+                _ => return fail(format!("지원하지 않는 사이클 종류: {kind_str}")),
+            };
+            let param = match args
+                .get("param")
+                .and_then(Value::as_str)
+                .unwrap_or("PressureRatio")
+            {
+                "PeakTemperature" => CycleSweepParam::PeakTemperature,
+                "TurbineEfficiency" => CycleSweepParam::TurbineEfficiency,
+                "RegeneratorEffectiveness" => CycleSweepParam::RegeneratorEffectiveness,
+                _ => CycleSweepParam::PressureRatio,
+            };
+            let n_steps = args
+                .get("n_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(11)
+                .clamp(3, 31) as usize;
+            let cfg = CycleConfig::preset(kind);
+            let sweep = sweep_cycle_parameter(&cfg, param, n_steps);
+            text_ok(serde_json::to_value(sweep).unwrap())
+        }
+        "psychrometric_state" => {
+            let t_db_c = args.get("t_db_c").and_then(Value::as_f64).unwrap_or(32.0);
+            let p_tot = args
+                .get("p_total_pa")
+                .and_then(Value::as_f64)
+                .unwrap_or(101_325.0);
+            let st = if let Some(w_g) = args.get("w_g_kg").and_then(Value::as_f64) {
+                psychro_from_tdb_w(t_db_c + 273.15, w_g * 1e-3, p_tot)
+            } else if let Some(twb_c) = args.get("t_wb_c").and_then(Value::as_f64) {
+                psychro_from_tdb_twb(t_db_c + 273.15, twb_c + 273.15, p_tot)
+            } else {
+                let rh_pct = args.get("rh_pct").and_then(Value::as_f64).unwrap_or(60.0);
+                psychro_from_tdb_rh(t_db_c + 273.15, rh_pct * 0.01, p_tot)
+            };
+
+            let coil_json = args
+                .get("coil_surface_t_c")
+                .and_then(Value::as_f64)
+                .map(|tc| {
+                    let bf = args
+                        .get("coil_bypass_factor")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.15);
+                    let flow = args
+                        .get("air_flow_m3_s")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0);
+                    let coil = solve_hvac_coil(&st, tc + 273.15, bf, flow);
+                    json!({
+                        "outlet_t_db_c": coil.outlet.t_db_c(),
+                        "outlet_rh_pct": coil.outlet.rh * 100.0,
+                        "outlet_w_g_kg": coil.outlet.w_g_per_kg(),
+                        "outlet_in_ashrae55_comfort": coil.outlet.in_ashrae55_comfort,
+                        "q_total_kw": coil.q_total_w * 1e-3,
+                        "q_sensible_kw": coil.q_sensible_w * 1e-3,
+                        "q_latent_kw": coil.q_latent_w * 1e-3,
+                        "sensible_heat_ratio": coil.sensible_heat_ratio,
+                        "condensate_kg_h": coil.condensate_kg_h
+                    })
+                });
+
+            let mixed_json = args.get("mix_t_db_c").and_then(Value::as_f64).map(|mt| {
+                let mrh = args
+                    .get("mix_rh_pct")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(50.0);
+                let frac2 = args
+                    .get("mix_ratio_stream2")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.25)
+                    .clamp(0.0, 1.0);
+                let st2 = psychro_from_tdb_rh(mt + 273.15, mrh * 0.01, p_tot);
+                let mix = solve_hvac_adiabatic_mixing(&st, 1.0 - frac2, &st2, frac2);
+                json!({
+                    "t_db_c": mix.t_db_c(),
+                    "rh_pct": mix.rh * 100.0,
+                    "t_wb_c": mix.t_wb_c(),
+                    "t_dp_c": mix.t_dp_c(),
+                    "w_g_kg": mix.w_g_per_kg(),
+                    "h_kj_kg": mix.h_kj_per_kg(),
+                    "in_ashrae55_comfort": mix.in_ashrae55_comfort
+                })
+            });
+
+            text_ok(json!({
+                "t_db_c": st.t_db_c(),
+                "rh_pct": st.rh * 100.0,
+                "t_wb_c": st.t_wb_c(),
+                "t_dp_c": st.t_dp_c(),
+                "w_g_kg": st.w_g_per_kg(),
+                "h_kj_kg_da": st.h_kj_per_kg(),
+                "specific_volume_m3_kg_da": st.specific_volume_m3_kg_da,
+                "density_kg_m3": st.density_kg_m3,
+                "in_ashrae55_comfort": st.in_ashrae55_comfort,
+                "coil": coil_json,
+                "adiabatic_mix": mixed_json
+            }))
+        }
         "design_heat_exchanger" => {
             let mut spec = HeatExchangerSpec::default();
             if let Some(arr) = args.get("arrangement").and_then(Value::as_str) {
@@ -781,6 +955,63 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "initial_rating": initial,
                 "optimized_params": opt_params,
                 "optimized_rating": opt_rating
+            }))
+        }
+        "optimize_3d_heatsink_loop" => {
+            let mut hp = HeatsinkParams::default();
+            if let Some(v) = args.get("heat_load_w").and_then(Value::as_f64) {
+                hp.heat_load_w = v;
+            }
+            if let Some(v) = args.get("air_velocity_m_s").and_then(Value::as_f64) {
+                hp.air_velocity_m_s = v;
+            }
+            if let Some(m) = args
+                .get("material")
+                .and_then(Value::as_str)
+                .and_then(SolidMaterialId::from_name)
+            {
+                hp.material = m;
+            }
+            let target_t_k = args
+                .get("target_max_temp_c")
+                .and_then(Value::as_f64)
+                .unwrap_or(75.0)
+                + 273.15;
+            let max_dp = args.get("max_pressure_drop_pa").and_then(Value::as_f64);
+            let enable_cfd = args
+                .get("enable_cfd")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            let opt = closed_loop_heatsink_optimize(&hp, target_t_k, max_dp, enable_cfd)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+
+            let _ = try_call_live_kthermo_gui(
+                "set_scene_3d",
+                &serde_json::to_value(&opt.best_scene).unwrap_or(Value::Null),
+            );
+            let pushed_kreate = if args
+                .get("push_to_kreate")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                discover_kreate()
+                    .and_then(|ep| push_heatsink_to_kreate(&ep, &opt.best_params).ok())
+                    .is_some()
+            } else {
+                false
+            };
+
+            text_ok(json!({
+                "target_met": opt.target_met,
+                "best_params": opt.best_params,
+                "best_t_max_celsius": opt.best_solution.t_max_k - 273.15,
+                "best_r_theta_ja_k_w": opt.best_solution.r_theta_ja_k_w,
+                "best_pressure_drop_pa": opt.best_solution.cfd_result.as_ref().map(|c| c.pressure_drop_pa),
+                "iterations_evaluated": opt.iterations.len(),
+                "iterations": opt.iterations,
+                "pushed_to_kreate": pushed_kreate,
+                "diagnosis_ko": opt.best_solution.diagnosis_ko
             }))
         }
         "solve_3d_thermal" => {
@@ -1275,7 +1506,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -1297,5 +1528,41 @@ mod tests {
         let txt = solve["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("t_max_celsius"));
         assert!(txt.contains("pressure_drop_pa"));
+
+        let psy = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "psychrometric_state",
+                "arguments": {
+                    "t_db_c": 32.0,
+                    "rh_pct": 68.0,
+                    "coil_surface_t_c": 11.0
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(psy["result"]["isError"], false);
+        let psy_txt = psy["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(psy_txt.contains("condensate_kg_h"));
+
+        let sw = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "parametric_cycle_sweep",
+                "arguments": {
+                    "kind": "CombinedCycle",
+                    "param": "PressureRatio",
+                    "n_steps": 7
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(sw["result"]["isError"], false);
+        let sw_txt = sw["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(sw_txt.contains("thermal_eff_pct"));
     }
 }

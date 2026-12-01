@@ -9,7 +9,10 @@ use egui::{Color32, RichText, ScrollArea, Sense, Slider, Stroke, Ui, Vec2};
 use glam::Vec3;
 
 use kthermo_core::cfd_channel::CfdFlowAxis;
-use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind, CycleResult};
+use kthermo_core::cycles::{
+    solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleResult, CycleSweepParam,
+    CycleSweepResult,
+};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind, FluidState,
 };
@@ -19,13 +22,15 @@ use kthermo_core::hx::{
 };
 use kthermo_core::materials::SolidMaterialId;
 #[cfg(not(target_os = "android"))]
-use kthermo_core::mesh3d::{export_thermal_glb, import_cad_mesh, BodyPart, VolumeShape};
+use kthermo_core::mesh3d::export_thermal_glb;
 use kthermo_core::mesh3d::{
-    FaceBoundaryKind, FaceBoundaryPatch, FaceSide, ThermalPreset3D, ThermalScene3D,
+    import_cad_mesh, BodyPart, FaceBoundaryKind, FaceBoundaryPatch, FaceSide, ThermalPreset3D,
+    ThermalScene3D, VolumeShape,
 };
+use kthermo_core::psychrometrics::{psychro_from_tdb_rh, solve_hvac_coil, HvacCoilResult};
 #[cfg(not(target_os = "android"))]
 use kthermo_core::report::export_thermal_csv;
-use kthermo_core::solver3d::{solve_thermal_3d, ThermalSolution3D};
+use kthermo_core::solver3d::{closed_loop_heatsink_optimize, solve_thermal_3d, ThermalSolution3D};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::ai_connect::{locate_sibling_mcp_binary, AiClientApp, ConnectStatus};
 use kthermo_kreate::bridge_client::{
@@ -35,7 +40,8 @@ use kthermo_kreate::bridge_client::{
 
 use crate::i18n::{CoolingEnvironmentPreset, Lang, UxLevel, WorkspaceTab};
 use crate::plots::{
-    draw_colorbar_overlay, draw_cycle_diagram, draw_exergy_bars, draw_transient_curve, DiagramKind,
+    draw_colorbar_overlay, draw_cycle_diagram, draw_exergy_bars, draw_parametric_sweep_chart,
+    draw_psychrometric_chart, draw_transient_curve, DiagramKind,
 };
 use crate::renderer3d::{FieldMode3D, OrbitCamera, SliceAxis};
 
@@ -88,12 +94,14 @@ pub struct AppState {
     pub prev_pinch_dist: Option<f32>,
     pub prev_pinch_center: Option<egui::Pos2>,
 
-    // --- Thermodynamic Cycle State ---
+    // --- Thermodynamic Cycle & Parametric Sweep State ---
     pub cycle_cfg: CycleConfig,
     pub cycle_result: Option<CycleResult>,
     pub diagram_kind: DiagramKind,
+    pub sweep_param: CycleSweepParam,
+    pub sweep_result: CycleSweepResult,
 
-    // --- EOS Flash & Heat Exchanger State ---
+    // --- EOS Flash, Heat Exchanger & Psychrometrics (HVAC) State ---
     pub eos_fluid: FluidKind,
     pub eos_pair: FlashPairUi,
     pub eos_p_bar: f64,
@@ -107,6 +115,12 @@ pub struct AppState {
     pub conv_pipe: bool,
     pub hx_spec: HeatExchangerSpec,
     pub hx_result: HeatExchangerResult,
+    pub psychro_tdb_c: f64,
+    pub psychro_rh_pct: f64,
+    pub psychro_t_coil_c: f64,
+    pub psychro_bf: f64,
+    pub psychro_flow_m3_s: f64,
+    pub psychro_coil: HvacCoilResult,
 
     // --- Kreate & MCP Hub State ---
     pub kreate_endpoint: Option<KreateEndpoint>,
@@ -127,9 +141,13 @@ impl Default for AppState {
 
         let cycle_cfg = CycleConfig::preset(CycleKind::Rankine);
         let cycle_result = solve_cycle(&cycle_cfg).ok();
+        let sweep_param = CycleSweepParam::PressureRatio;
+        let sweep_result = sweep_cycle_parameter(&cycle_cfg, sweep_param, 11);
         let eos_state = state_pt(FluidKind::Water, 8_000_000.0, 773.15).ok();
         let hx_spec = HeatExchangerSpec::default();
         let hx_result = solve_heat_exchanger(&hx_spec);
+        let psychro_in = psychro_from_tdb_rh(305.15, 0.68, 101_325.0); // 32°C, 68% RH summer outdoor air
+        let psychro_coil = solve_hvac_coil(&psychro_in, 284.15, 0.15, 1.2); // 11°C coil ADP
         let kreate_endpoint = discover_kreate();
         let kreate_objects = kreate_endpoint
             .as_ref()
@@ -172,6 +190,8 @@ impl Default for AppState {
             cycle_cfg,
             cycle_result,
             diagram_kind: DiagramKind::Ts,
+            sweep_param,
+            sweep_result,
             eos_fluid: FluidKind::Water,
             eos_pair: FlashPairUi::PT,
             eos_p_bar: 80.0,
@@ -185,6 +205,12 @@ impl Default for AppState {
             conv_pipe: false,
             hx_spec,
             hx_result,
+            psychro_tdb_c: 32.0,
+            psychro_rh_pct: 68.0,
+            psychro_t_coil_c: 11.0,
+            psychro_bf: 0.15,
+            psychro_flow_m3_s: 1.2,
+            psychro_coil,
             kreate_endpoint,
             kreate_objects,
             local_bridge_port: None,
@@ -194,6 +220,48 @@ impl Default for AppState {
 }
 
 impl AppState {
+    pub fn load_mesh_file(&mut self, path: &std::path::Path) {
+        match import_cad_mesh(path) {
+            Ok(mesh) => {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("ImportedMesh")
+                    .to_string();
+                self.scene_3d = ThermalScene3D {
+                    title: name.clone(),
+                    bodies: vec![BodyPart {
+                        name,
+                        material: SolidMaterialId::Aluminum6063,
+                        mesh,
+                        shape: VolumeShape::CustomMesh,
+                        heat_power_w: 45.0,
+                        fixed_temperature_k: None,
+                    }],
+                    ..ThermalScene3D::default()
+                };
+                let (mn, mx) = self.scene_3d.bounds();
+                self.camera.fit_bounds(mn, mx);
+                self.run_3d_solver();
+            }
+            Err(e) => self.status_toast = format!("{e}"),
+        }
+    }
+
+    pub fn recompute_psychrometrics(&mut self) {
+        let inlet = psychro_from_tdb_rh(
+            self.psychro_tdb_c + 273.15,
+            self.psychro_rh_pct * 0.01,
+            101_325.0,
+        );
+        self.psychro_coil = solve_hvac_coil(
+            &inlet,
+            self.psychro_t_coil_c + 273.15,
+            self.psychro_bf,
+            self.psychro_flow_m3_s,
+        );
+    }
+
     pub fn tick_transient_animation(&mut self) -> bool {
         if !self.transient_playing {
             self.last_anim_instant = None;
@@ -261,6 +329,7 @@ impl AppState {
                     res.summary_en.clone()
                 };
                 self.cycle_result = Some(res);
+                self.sweep_result = sweep_cycle_parameter(&self.cycle_cfg, self.sweep_param, 11);
             }
             Err(e) => {
                 self.status_toast = format!("사이클 해석 오류: {e}");
@@ -641,31 +710,18 @@ fn draw_thermal_3d_tab(
                                 .add_filter("3D Mesh", &["stl", "obj"])
                                 .pick_file()
                             {
-                                match import_cad_mesh(&path) {
-                                    Ok(mesh) => {
-                                        let name = path
-                                            .file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("ImportedMesh")
-                                            .to_string();
-                                        state.scene_3d = ThermalScene3D {
-                                            title: name.clone(),
-                                            bodies: vec![BodyPart {
-                                                name,
-                                                material: SolidMaterialId::Aluminum6063,
-                                                mesh,
-                                                shape: VolumeShape::CustomMesh,
-                                                heat_power_w: 45.0,
-                                                fixed_temperature_k: None,
-                                            }],
-                                            ..ThermalScene3D::default()
-                                        };
-                                        let (mn, mx) = state.scene_3d.bounds();
-                                        state.camera.fit_bounds(mn, mx);
-                                        state.run_3d_solver();
-                                    }
-                                    Err(e) => state.status_toast = format!("{e}"),
-                                }
+                                state.load_mesh_file(&path);
+                            }
+                        }
+
+                        #[cfg(target_os = "android")]
+                        if ui
+                            .button(lang.pick("📂 STL/OBJ 열기", "📂 Import STL/OBJ"))
+                            .clicked()
+                        {
+                            if !crate::android_bridge::request_open_mesh_file() {
+                                state.status_toast =
+                                    "Android 파일 피커를 열 수 없습니다.".into();
                             }
                         }
 
@@ -874,6 +930,54 @@ fn draw_thermal_3d_tab(
                                         let (opt, _r) = optimize_heatsink(&state.heatsink_params);
                                         state.heatsink_params = opt;
                                         rebuild_hs = true;
+                                    }
+                                    if ui
+                                        .button(lang.pick(
+                                            "🔁 3D 폐루프 최적화",
+                                            "🔁 3D Closed-Loop Opt",
+                                        ))
+                                        .on_hover_text(lang.pick(
+                                            "실제 3D FVM(+CFD) 반복 해석으로 목표 온도(75°C) 이내 최소 질량 방열판을 탐색하고, Kreate 연결 시 자동 동기화합니다",
+                                            "Runs iterative 3D FVM+CFD search targeting <=75°C and syncs to Kreate if live",
+                                        ))
+                                        .clicked()
+                                    {
+                                        match closed_loop_heatsink_optimize(
+                                            &state.heatsink_params,
+                                            348.15,
+                                            None,
+                                            state.scene_3d.cfd.enabled,
+                                        ) {
+                                            Ok(opt) => {
+                                                state.heatsink_params = opt.best_params;
+                                                state.scene_3d = opt.best_scene;
+                                                let t_pk = opt.best_solution.t_max_k - 273.15;
+                                                let n_it = opt.iterations.len();
+                                                state.solution_3d = Some(opt.best_solution);
+                                                state.mesh_dirty_gpu = true;
+                                                let (mn, mx) = state.scene_3d.bounds();
+                                                state.camera.fit_bounds(mn, mx);
+                                                let pushed = discover_kreate()
+                                                    .and_then(|ep| {
+                                                        push_heatsink_to_kreate(
+                                                            &ep,
+                                                            &state.heatsink_params,
+                                                        )
+                                                        .ok()
+                                                    })
+                                                    .is_some();
+                                                state.status_toast = format!(
+                                                    "3D 폐루프 최적화 완료 ({n_it}회 평가): 핀 {}개, 높이 {:.0}mm, 최고온도 {:.1}°C{}",
+                                                    state.heatsink_params.fin_count,
+                                                    state.heatsink_params.fin_height_m * 1e3,
+                                                    t_pk,
+                                                    if pushed { " → Kreate 자동 전송됨!" } else { "" }
+                                                );
+                                            }
+                                            Err(e) => {
+                                                state.status_toast = format!("폐루프 최적화 오류: {e}");
+                                            }
+                                        }
                                     }
                                     if ui
                                         .button(lang.pick(
@@ -1836,7 +1940,13 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                                 .text(lang.pick("압축기/펌프 효율", "Comp/Pump Eta_s")),
                         )
                         .changed();
-                    if matches!(state.cycle_cfg.kind, CycleKind::Brayton | CycleKind::Stirling) {
+                    if matches!(
+                        state.cycle_cfg.kind,
+                        CycleKind::Brayton
+                            | CycleKind::Stirling
+                            | CycleKind::SupercriticalCo2
+                            | CycleKind::OrganicRankine
+                    ) {
                         *changed |= ui
                             .add(
                                 Slider::new(
@@ -1894,6 +2004,44 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
             });
         };
 
+        let render_sweep = |ui: &mut Ui, state: &mut AppState| {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "📈 파라미터 민감도 스윕 (Parametric Sweep)",
+                            "📈 Parametric Sensitivity Sweep",
+                        ))
+                        .strong(),
+                    );
+                    let mut sweep_changed = false;
+                    egui::ComboBox::from_id_salt("cycle_sweep_param_cb")
+                        .width(200.0)
+                        .selected_text(lang.pick(
+                            state.sweep_param.label_ko(),
+                            state.sweep_param.label_en(),
+                        ))
+                        .show_ui(ui, |ui| {
+                            for sp in CycleSweepParam::ALL {
+                                sweep_changed |= ui
+                                    .selectable_value(
+                                        &mut state.sweep_param,
+                                        sp,
+                                        lang.pick(sp.label_ko(), sp.label_en()),
+                                    )
+                                    .changed();
+                            }
+                        });
+                    if sweep_changed {
+                        state.sweep_result =
+                            sweep_cycle_parameter(&state.cycle_cfg, state.sweep_param, 11);
+                    }
+                });
+                draw_parametric_sweep_chart(ui, &state.sweep_result, lang);
+            });
+        };
+
         if is_compact {
             render_controls(ui, state, &mut changed);
             if changed {
@@ -1903,9 +2051,14 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                 draw_cycle_diagram(ui, cyc, state.diagram_kind, lang);
                 draw_cycle_summary_and_tables(ui, cyc, lang);
             }
+            render_sweep(ui, state);
         } else {
             ui.columns(2, |cols| {
                 render_controls(&mut cols[0], state, &mut changed);
+                if changed {
+                    state.run_cycle_solver();
+                }
+                render_sweep(&mut cols[0], state);
                 if let Some(ref cyc) = state.cycle_result {
                     cols[0].add_space(6.0);
                     cols[0].label(
@@ -1918,9 +2071,6 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                     draw_exergy_bars(&mut cols[0], cyc, lang);
                 }
 
-                if changed {
-                    state.run_cycle_solver();
-                }
                 if let Some(ref cyc) = state.cycle_result {
                     draw_cycle_diagram(&mut cols[1], cyc, state.diagram_kind, lang);
                     cols[1].add_space(6.0);
@@ -2254,6 +2404,132 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
             });
         };
 
+        let render_psychro = |ui: &mut Ui, state: &mut AppState| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(lang.pick(
+                        "💧 ASHRAE 습공기선도 & 공조(HVAC) 냉각·제습 코일",
+                        "💧 ASHRAE Psychrometrics & HVAC Cooling/Dehumidification Coil",
+                    ));
+                    let c = &state.psychro_coil;
+                    let comfort_badge = if c.outlet.in_ashrae55_comfort {
+                        RichText::new(lang.pick(
+                            "● 급기: ASHRAE 55 쾌적영역 만족",
+                            "● Supply: Within ASHRAE 55 Comfort Zone",
+                        ))
+                        .color(Color32::from_rgb(74, 222, 128))
+                        .strong()
+                    } else {
+                        RichText::new(lang.pick(
+                            "● 급기: ASHRAE 55 쾌적영역 외",
+                            "● Supply: Outside ASHRAE 55 Comfort Zone",
+                        ))
+                        .color(Color32::from_rgb(251, 191, 36))
+                    };
+                    ui.label(comfort_badge);
+                });
+
+                let mut ch = false;
+                let render_p_inputs = |ui: &mut Ui, state: &mut AppState, ch: &mut bool| {
+                    *ch |= ui
+                        .add(
+                            Slider::new(&mut state.psychro_tdb_c, 0.0..=45.0)
+                                .text(lang.pick("입구 건구온도 T_db [°C]", "Inlet T_db [°C]")),
+                        )
+                        .changed();
+                    *ch |= ui
+                        .add(
+                            Slider::new(&mut state.psychro_rh_pct, 10.0..=100.0)
+                                .text(lang.pick("입구 상대습도 RH [%]", "Inlet RH [%]")),
+                        )
+                        .changed();
+                    *ch |= ui
+                        .add(
+                            Slider::new(&mut state.psychro_t_coil_c, 4.0..=40.0)
+                                .text(lang.pick("코일 표면온도 ADP [°C]", "Coil ADP [°C]")),
+                        )
+                        .changed();
+                    *ch |= ui
+                        .add(
+                            Slider::new(&mut state.psychro_bf, 0.05..=0.60)
+                                .text(lang.pick("바이패스 계수 (BF)", "Bypass Factor")),
+                        )
+                        .changed();
+                    *ch |= ui
+                        .add(
+                            Slider::new(&mut state.psychro_flow_m3_s, 0.1..=10.0)
+                                .logarithmic(true)
+                                .text(lang.pick("급기 풍량 [m³/s]", "Air Flow [m³/s]")),
+                        )
+                        .changed();
+
+                    if *ch {
+                        state.recompute_psychrometrics();
+                    }
+
+                    let c = &state.psychro_coil;
+                    ui.add_space(4.0);
+                    ui.columns(3, |cols| {
+                        metric_box(
+                            &mut cols[0],
+                            lang.pick("총 냉방/가열 Q_tot", "Total Load Q"),
+                            &format!("{:.2} kW", c.q_total_w * 1e-3),
+                            Color32::from_rgb(252, 165, 76),
+                        );
+                        metric_box(
+                            &mut cols[1],
+                            lang.pick("현열 / 잠열 (SHR)", "Sens / Lat (SHR)"),
+                            &format!(
+                                "{:.1} / {:.1} kW ({:.2})",
+                                c.q_sensible_w * 1e-3,
+                                c.q_latent_w * 1e-3,
+                                c.sensible_heat_ratio
+                            ),
+                            Color32::from_rgb(96, 185, 255),
+                        );
+                        metric_box(
+                            &mut cols[2],
+                            lang.pick("제습 응축수량", "Condensate"),
+                            &format!("{:.2} kg/h", c.condensate_kg_h),
+                            Color32::from_rgb(110, 231, 183),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.monospace(format!(
+                        "Inlet : T_db={:.1}°C | RH={:.0}% | T_wb={:.1}°C | T_dp={:.1}°C | W={:.2} g/kg | h={:.1} kJ/kg",
+                        c.inlet.t_db_c(),
+                        c.inlet.rh * 100.0,
+                        c.inlet.t_wb_c(),
+                        c.inlet.t_dp_c(),
+                        c.inlet.w_g_per_kg(),
+                        c.inlet.h_kj_per_kg(),
+                    ));
+                    ui.monospace(format!(
+                        "Supply: T_db={:.1}°C | RH={:.0}% | T_wb={:.1}°C | T_dp={:.1}°C | W={:.2} g/kg | h={:.1} kJ/kg",
+                        c.outlet.t_db_c(),
+                        c.outlet.rh * 100.0,
+                        c.outlet.t_wb_c(),
+                        c.outlet.t_dp_c(),
+                        c.outlet.w_g_per_kg(),
+                        c.outlet.h_kj_per_kg(),
+                    ));
+                };
+
+                if is_compact {
+                    render_p_inputs(ui, state, &mut ch);
+                    ui.add_space(6.0);
+                    draw_psychrometric_chart(ui, &state.psychro_coil, lang);
+                } else {
+                    ui.columns(2, |cols| {
+                        render_p_inputs(&mut cols[0], state, &mut ch);
+                        draw_psychrometric_chart(&mut cols[1], &state.psychro_coil, lang);
+                    });
+                }
+            });
+        };
+
+        render_psychro(ui, state);
+        ui.add_space(8.0);
         if is_compact {
             render_eos(ui, state);
             ui.add_space(8.0);
@@ -2430,8 +2706,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
 
             ui.add_space(6.0);
             ui.label(lang.pick(
-                "제공되는 10개 MCP 도구: fluid_state, estimate_convection, solve_cycle, design_heat_exchanger, optimize_heatsink, solve_3d_thermal, pull_kreate_and_solve, push_heatsink_to_kreate, export_thermal_mesh, capture_thermal_viewport",
-                "10 MCP Tools: fluid_state, estimate_convection, solve_cycle, design_heat_exchanger, optimize_heatsink, solve_3d_thermal, pull_kreate_and_solve, push_heatsink_to_kreate, export_thermal_mesh, capture_thermal_viewport",
+                "제공되는 14개 MCP 도구: fluid_state, estimate_convection, solve_cycle (9종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, pull_kreate_and_solve, push_heatsink_to_kreate, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
+                "14 MCP Tools: fluid_state, estimate_convection, solve_cycle (9 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, pull_kreate_and_solve, push_heatsink_to_kreate, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
             ));
         });
     });

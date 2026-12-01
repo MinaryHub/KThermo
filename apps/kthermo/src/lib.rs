@@ -1,6 +1,7 @@
 //! Shared cross-platform `wgpu` + `egui` + `winit` shell for KThermo (Windows, macOS, Linux, Android)
 //! plus headless full-UI offscreen showcase renderer for automated visual verification & CI!
 
+pub mod android_bridge;
 pub mod i18n;
 pub mod plots;
 pub mod renderer3d;
@@ -168,6 +169,9 @@ impl KThermoApp {
 
     fn redraw(&mut self) {
         self.serve_mcp_bridge();
+        if let Some(picked) = crate::android_bridge::take_picked_file() {
+            self.state.load_mesh_file(&picked);
+        }
         let animating = self.state.tick_transient_animation();
 
         let Some(ref mut g) = self.gpu else {
@@ -527,6 +531,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         (WorkspaceTab::Thermal3D, "kthermo_ui_3d.png"),
         (WorkspaceTab::Thermal3D, "kthermo_ui_cfd_transient.png"),
         (WorkspaceTab::Cycles, "kthermo_ui_cycles.png"),
+        (WorkspaceTab::PropsAndHx, "kthermo_ui_psychro_hx.png"),
         (WorkspaceTab::KreateMcp, "kthermo_ui_kreate_mcp.png"),
     ]
     .into_iter()
@@ -551,6 +556,10 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                     state.transient_frame_idx,
                 );
             }
+        } else if idx == 2 {
+            // Showcase v0.3.0: Combined-Cycle Gas Turbine (CCGT) + Parametric Sensitivity Sweep
+            state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::CombinedCycle);
+            state.run_cycle_solver();
         }
         // Run two passes so egui layout settles exact sizes and textures
         for _ in 0..2 {

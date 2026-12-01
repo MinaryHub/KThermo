@@ -15,4 +15,5 @@ path = "src/lib.rs"
 [target.'cfg(target_os = "android")'.dependencies]
 kthermo = { path = "../kthermo" }
 winit = { workspace = true, features = ["android-native-activity"] }
+jni-sys = "0.3"
 anyhow.workspace = true

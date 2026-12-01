@@ -16,15 +16,17 @@
 - **고속 병렬 선형 솔버**: CSR 희소 행렬 + Rayon 병렬 Jacobi-PCG
 - **실시간 3D GPU 열화상 뷰포트**: `wgpu` + `egui` 기반 5종 컬러맵(Ironbow, Turbo, Inferno, Viridis, Coolwarm), 단면 슬라이스(Cut-Plane), 열유속·CFD 유동 화살표 오버레이
 
-### 2. 실제 유체 열역학 사이클 & 물성 솔버 (`kthermo-core::fluids`, `cycles`, `hx`)
+### 2. 실제 유체 열역학 사이클 · 습공기선도(HVAC) & 물성 솔버 (`kthermo-core::fluids`, `cycles`, `psychrometrics`, `hx`)
 - **실제 유체 10종**: Water/Steam (IAPWS Wagner $P_{\text{sat}}$), Air, R134a, R410A, R1234yf, CO₂, Ammonia, Nitrogen, Hydrogen, Methane — Peng-Robinson 상태방정식 이탈 함수 + Lee-Kesler 포화곡선
 - **플래시 솔버**: `(P, T)`, `(P, h)`, `(P, s)`, `(P, x)`, `(T, x)` 상태량 및 포화 돔(Saturation Dome) 계산
-- **열역학 사이클 6종**: Rankine(재열/재생), Brayton(재생), 증기압축 냉동/히트펌프(Vapor Compression), Otto, Diesel, Stirling — 제1법칙 효율/COP 및 부품별 제2법칙 **엑서지 파괴(Exergy Destruction)** 분석
-- **T-s / P-h 선도 & 열교환기($\varepsilon$-NTU / LMTD) & 방열판 자동 최적화**
+- **열역학 사이클 9종**: Rankine(재열/재생), Brayton(재생), **복합발전 CCGT (Brayton+HRSG+Rankine)**, **초임계 CO₂ 재생 브레이튼 (sCO₂)**, **유기 랭킨 폐열 발전 (ORC)**, 증기압축 냉동/히트펌프(VCC), Otto, Diesel, Stirling — 제1법칙 효율/COP 및 부품별 제2법칙 **엑서지 파괴(Exergy Destruction)** 분석
+- **파라미터 민감도 스윕(Parametric Sweep)**: 압력비·최고온도·터빈효율·재생기 유용도 변화에 따른 효율/출력 곡선 실시간 플로팅
+- **ASHRAE 습공기선도 & 공조(HVAC) 코일**: $T_{\text{db}}/\text{RH}/T_{\text{wb}}/T_{\text{dp}}/W/h/v$, **ASHRAE 55 쾌적영역**, 냉각·제습 코일(현열·잠열·SHR·응축수량 kg/h) 및 단열 혼합
+- **T-s / P-h 선도 & 열교환기($\varepsilon$-NTU / LMTD) & 3D 폐루프 방열판 자동 최적화**
 
 ### 3. Kreate 3D CAD 양방향 연동 (`kthermo-kreate`)
-- **실시간 소켓 브리지 (`bridge.json`)**: 실행 중인 [Kreate](https://github.com/MinaryHub/Kreate) 인스턴스를 자동 탐색하여 3D 메쉬를 월드 좌표계로 즉시 불러오고(`scene` / `mesh`), 해석된 온도 컬러맵 또는 최적화된 방열판 3D 모델을 Kreate로 즉시 전송(`run`)
-- **파일 교환**: OBJ / STL 가져오기 및 열화상 정점 색상이 포함된 **glTF 2.0 Binary (`.glb`)** / OBJ 내보내기
+- **실시간 소켓 브리지 (`bridge.json`)**: 실행 중인 [Kreate](https://github.com/MinaryHub/Kreate) 인스턴스를 자동 탐색하여 3D 메쉬를 월드 좌표계로 즉시 불러오고(`scene` / `mesh`), 해석된 온도 컬러맵 또는 **3D 폐루프 최적화된 방열판 어셈블리**를 Kreate로 즉시 전송(`run`)
+- **파일 교환**: OBJ / STL 가져오기(**Android 네이티브 SAF 파일 피커 지원**) 및 열화상 정점 색상이 포함된 **glTF 2.0 Binary (`.glb`)** / OBJ 내보내기
 
 ### 4. MCP 서버 (`kthermo-mcp`) & CLI (`kthermo-cli`)
 - AI 에이전트(Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, Codex)와 연동하는 표준 JSON-RPC stdio **MCP 서버**
@@ -33,8 +35,8 @@
 
 ### 5. 초보자 & 전문가 듀얼 모드 + 크로스 플랫폼
 - **초보자 모드(Beginner)**: 직관적인 한국어/영어 가이드, 프리셋 원클릭 해석, 핵심 요약 지표
-- **전문가 모드(Expert)**: 격자 해상도, Newton/PCG 수렴 허용오차, 접촉열저항, 면별 경계조건, CFD 유동 연성, 엑서지 파괴 상세표, 단면/열유속 제어
-- **지원 플랫폼**: Windows, macOS (Apple Silicon / Intel), Linux, Android (Vulkan NativeActivity APK)
+- **전문가 모드(Expert)**: 격자 해상도, Newton/PCG 수렴 허용오차, 접촉열저항, 면별 경계조건, CFD 유동 연성, 엑서지 파괴 상세표, 파라미터 스윕, 습공기선도, 단면/열유속 제어
+- **지원 플랫폼**: Windows, macOS (Apple Silicon / Intel), Linux, Android (Vulkan NativeActivity + SAF 파일 피커 APK)
 
 ---
 
@@ -52,12 +54,15 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 }
 ```
 
-### 제공 MCP 도구 (11개)
+### 제공 MCP 도구 (14개)
 - `fluid_state` — 실제 유체 상태량(PT/PH/PS/PX/TX) 계산
 - `estimate_convection` — 대류 열전달 계수 $h$, Re, Pr, Nu 계산
-- `solve_cycle` — 6종 열역학 사이클 및 엑서지 해석
+- `solve_cycle` — 9종 열역학 사이클(CCGT·sCO₂·ORC 포함) 및 엑서지 해석
+- `parametric_cycle_sweep` — 사이클 설계 변수 민감도 스윕(압력비·최고온도·터빈효율·재생기)
+- `psychrometric_state` — ASHRAE 습공기 물성, ASHRAE 55 쾌적영역, 냉각·제습 코일 및 단열 혼합
 - `design_heat_exchanger` — $\varepsilon$-NTU / LMTD 열교환기 설계
-- `optimize_heatsink` — 목표 접합 온도 기반 방열판 핀 형상 최적화
+- `optimize_heatsink` — 목표 접합 온도 기반 방열판 핀 형상 해석적 최적화
+- `optimize_3d_heatsink_loop` — 3D FVM+CFD 반복 폐루프 방열판 자동 최적화 및 Kreate 자동 전송
 - `solve_3d_thermal` — 3D 열전달 FVM + 접촉열저항 + 면별 BC + 간이 CFD 연성 해석
 - `pull_kreate_and_solve` — 실행 중인 Kreate 씬에서 메쉬를 불러와 3D 열해석 수행
 - `push_heatsink_to_kreate` — 최적화된 방열판 3D 모델을 Kreate에 생성
@@ -111,11 +116,15 @@ gradle --no-daemon assembleRelease
 # 실제 유체 상태량 (수증기 8 MPa, 500°C)
 kthermo-cli state Water 8000000 773.15
 
-# 랭킨 사이클 + 엑서지 분석
-kthermo-cli cycle Rankine
+# 복합발전 CCGT / 초임계 CO2 / ORC 사이클 + 엑서지 분석
+kthermo-cli cycle ccgt
+kthermo-cli cycle sco2
 
-# 3D CPU 방열판 열해석 + 열화상 GLB 내보내기
-kthermo-cli thermal3d Cpu cpu_thermal.glb
+# ASHRAE 습공기 상태 및 냉각·제습 코일 부하 (32°C, 68% RH, 코일 11°C)
+kthermo-cli psychro 32 68 11
+
+# 3D CPU 방열판 열해석 + CFD + HTML/CSV 보고서 + GLB 내보내기
+kthermo-cli thermal3d Cpu cpu_thermal.glb --cfd --velocity 3.5 --html report.html --csv results.csv
 
 # 실행 중인 Kreate에 최적 방열판 전송 (120 W)
 kthermo-cli kreate-heatsink 120
