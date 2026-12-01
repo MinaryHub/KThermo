@@ -364,6 +364,42 @@ pub struct FaceBoundaryPatch {
     pub kind: FaceBoundaryKind,
 }
 
+/// Parametric EV cylindrical battery module + aluminum liquid cold-plate specification
+/// (shared by KThermo's 3D FVM solver and Kreate 3D CAD live generator).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatteryColdplateSpec {
+    pub rows: usize,
+    pub cols: usize,
+    pub cell_diameter_m: f64,
+    pub cell_height_m: f64,
+    pub cell_gap_m: f64,
+    pub coldplate_thickness_m: f64,
+    pub heat_per_cell_w: f64,
+    /// Optional hotspot multiplier on Cell (1,1) to simulate fast-charge or aging imbalance (`1.0` = uniform).
+    pub hotspot_multiplier: f64,
+    pub coolant_temp_k: f64,
+    pub t_ambient_k: f64,
+    pub tim_contact_r_m2_k_w: f64,
+}
+
+impl Default for BatteryColdplateSpec {
+    fn default() -> Self {
+        Self {
+            rows: 2,
+            cols: 4,
+            cell_diameter_m: 0.021, // 21700 cell
+            cell_height_m: 0.070,
+            cell_gap_m: 0.004,
+            coldplate_thickness_m: 0.006,
+            heat_per_cell_w: 10.0,
+            hotspot_multiplier: 2.4,
+            coolant_temp_k: 295.15, // 22 °C liquid coolant
+            t_ambient_k: 303.15,    // 30 °C ambient
+            tim_contact_r_m2_k_w: 30e-6,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThermalScene3D {
     pub title: String,
@@ -514,6 +550,89 @@ impl ThermalScene3D {
                 axis: crate::cfd_channel::CfdFlowAxis::PosY,
                 inlet_velocity_m_s: hp.air_velocity_m_s.max(0.5),
                 t_inlet_k: hp.t_ambient_k,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Builds a parametric EV cylindrical battery module + aluminum liquid cold-plate + TIM thermal scene.
+    pub fn from_battery_coldplate(spec: &BatteryColdplateSpec) -> Self {
+        let rows = spec.rows.clamp(1, 6);
+        let cols = spec.cols.clamp(1, 6);
+        let r_cell = (spec.cell_diameter_m * 0.5).clamp(0.005, 0.025) as f32;
+        let h_cell = spec.cell_height_m.clamp(0.03, 0.14) as f32;
+        let pitch =
+            (spec.cell_diameter_m + spec.cell_gap_m).max(spec.cell_diameter_m * 1.05) as f32;
+        let plate_t = spec.coldplate_thickness_m.clamp(0.003, 0.020) as f32;
+        let margin = 0.006_f32;
+        let plate_w = (cols as f32 - 1.0) * pitch + 2.0 * r_cell + 2.0 * margin;
+        let plate_l = (rows as f32 - 1.0) * pitch + 2.0 * r_cell + 2.0 * margin;
+
+        let mut bodies = Vec::with_capacity(rows * cols + 1);
+        let cp_min = [-0.5 * plate_w, -0.5 * plate_l, -plate_t];
+        let cp_max = [0.5 * plate_w, 0.5 * plate_l, 0.0];
+        bodies.push(BodyPart {
+            name: "KThermo_Battery_ColdPlate".into(),
+            material: SolidMaterialId::Aluminum6061,
+            mesh: TriMesh::box_solid(cp_min, cp_max),
+            shape: VolumeShape::Box {
+                min: cp_min,
+                max: cp_max,
+            },
+            heat_power_w: 0.0,
+            fixed_temperature_k: Some(spec.coolant_temp_k),
+        });
+
+        let x0 = -0.5 * (cols as f32 - 1.0) * pitch;
+        let y0 = -0.5 * (rows as f32 - 1.0) * pitch;
+        for r in 0..rows {
+            for c in 0..cols {
+                let cx = x0 + c as f32 * pitch;
+                let cy = y0 + r as f32 * pitch;
+                let is_hotspot = r == 0 && c == 0 && spec.hotspot_multiplier > 1.01;
+                let q = if is_hotspot {
+                    spec.heat_per_cell_w * spec.hotspot_multiplier
+                } else {
+                    spec.heat_per_cell_w
+                };
+                let name = if is_hotspot {
+                    format!("KThermo_Cell_{}_{}_HotSpot", r + 1, c + 1)
+                } else {
+                    format!("KThermo_Cell_{}_{}", r + 1, c + 1)
+                };
+                bodies.push(BodyPart {
+                    name,
+                    material: SolidMaterialId::Aluminum6063,
+                    mesh: TriMesh::cylinder_z([cx, cy], 0.0, h_cell, 0.0, r_cell, 20),
+                    shape: VolumeShape::CylinderZ {
+                        center_xy: [cx, cy],
+                        z0: 0.0,
+                        z1: h_cell,
+                        r_inner: 0.0,
+                        r_outer: r_cell,
+                    },
+                    heat_power_w: q,
+                    fixed_temperature_k: None,
+                });
+            }
+        }
+
+        Self {
+            title: format!("EV Battery {}×{} + Cold-Plate", rows, cols),
+            bodies,
+            t_ambient_k: spec.t_ambient_k,
+            h_conv_w_m2_k: 12.0,
+            enable_radiation: true,
+            insulate_bottom: false,
+            grid_resolution: 36,
+            transient_duration_s: 0.0,
+            transient_dt_s: 5.0,
+            initial_temperature_k: spec.coolant_temp_k,
+            default_contact_resistance_m2_k_w: spec.tim_contact_r_m2_k_w.max(0.0),
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: spec.coolant_temp_k,
                 ..Default::default()
             },
         }

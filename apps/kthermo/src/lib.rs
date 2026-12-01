@@ -173,6 +173,7 @@ impl KThermoApp {
             self.state.load_mesh_file(&picked);
         }
         let animating = self.state.tick_transient_animation();
+        let watch_active = self.state.tick_kreate_live_watch();
 
         let Some(ref mut g) = self.gpu else {
             return;
@@ -326,7 +327,7 @@ impl KThermoApp {
             }
         }
 
-        if animating || self.state.transient_playing {
+        if animating || self.state.transient_playing || watch_active {
             g.window.request_redraw();
         }
     }

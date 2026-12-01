@@ -7,17 +7,25 @@ use serde_json::json;
 
 use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind};
 use kthermo_core::fluids::{state_pt, FluidKind};
-use kthermo_core::hx::{optimize_heatsink, HeatsinkParams};
-use kthermo_core::mesh3d::{export_thermal_glb, ThermalPreset3D, ThermalScene3D};
+use kthermo_core::hx::{
+    optimize_heatsink, solve_heat_exchanger, HeatExchangerSpec, HeatsinkParams,
+};
+use kthermo_core::mesh3d::{
+    export_thermal_glb, BatteryColdplateSpec, ThermalPreset3D, ThermalScene3D,
+};
 use kthermo_core::psychrometrics::{psychro_from_tdb_rh, solve_hvac_coil};
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
 use kthermo_core::solver3d::solve_thermal_3d;
 use kthermo_core::ColormapKind;
-use kthermo_kreate::bridge_client::{discover_kreate, push_heatsink_to_kreate};
+use kthermo_kreate::bridge_client::{
+    detect_kreate_contacts, discover_kreate, push_battery_coldplate_to_kreate,
+    push_heat_exchanger_to_kreate, push_heatsink_to_kreate, push_hotspot_markers_to_kreate,
+    push_thermal_glb_to_kreate,
+};
 
 fn print_help() {
     println!(
-        "KThermo CLI {} — 열역학 & 3D 열전달·유동 시뮬레이터 커맨드라인 도구
+        "KThermo CLI {} — 열역학 & 3D 열전달·유동 시뮬레이터 · Kreate 3D CAD 연동 도구
 
 사용법:
   kthermo-cli state <Fluid> <P_Pa> <T_K>          실제유체 상태량 계산 (예: Water 8000000 773.15)
@@ -28,7 +36,12 @@ fn print_help() {
   kthermo-cli thermal3d [Cpu|Battery|Pipe|Pcb] [out.glb] [--cfd] [--velocity 3.5] [--transient 60]
                         [--contact-r 2.5e-5] [--html report.html] [--csv report.csv]
                                                   3D 유한체적 열전달·CFD 해석 및 GLB/HTML/CSV 내보내기
-  kthermo-cli kreate-heatsink [W_watts]           실행 중인 Kreate에 최적 방열판 3D 모델 즉시 생성
+  kthermo-cli kreate-heatsink [W_watts]           실행 중인 Kreate에 최적 방열판 3D 모델 생성
+  kthermo-cli kreate-battery [rows] [cols] [W]    실행 중인 Kreate에 EV 배터리+수냉 콜드플레이트 생성
+  kthermo-cli kreate-hx                           실행 중인 Kreate에 다관식 열교환기 3D 어셈블리 생성
+  kthermo-cli kreate-contacts                     실행 중인 Kreate 어셈블리의 접촉면(TIM)/간섭 자동감지
+  kthermo-cli kreate-overlay [Cpu|Battery|Pipe|Pcb]
+                                                  3D 열해석 후 열화상 GLB + 핫스팟 마커를 Kreate에 전송
 ",
         env!("CARGO_PKG_VERSION")
     );
@@ -242,6 +255,91 @@ fn main() -> anyhow::Result<()> {
                     "r_theta_k_w": rating.r_theta_k_w,
                     "t_base_max_c": rating.t_base_max_k - 273.15,
                     "kreate_result": res
+                }))?
+            );
+        }
+        "kreate-battery" => {
+            let mut spec = BatteryColdplateSpec::default();
+            if let Some(r) = args.get(1).and_then(|s| s.parse().ok()) {
+                spec.rows = r;
+            }
+            if let Some(c) = args.get(2).and_then(|s| s.parse().ok()) {
+                spec.cols = c;
+            }
+            if let Some(w) = args.get(3).and_then(|s| s.parse().ok()) {
+                spec.heat_per_cell_w = w;
+            }
+            let scene = ThermalScene3D::from_battery_coldplate(&spec);
+            let sol = solve_thermal_3d(&scene)?;
+            let Some(ep) = discover_kreate() else {
+                anyhow::bail!("실행 중인 Kreate를 찾을 수 없습니다 (~/.config/kreate/bridge.json)");
+            };
+            let reply =
+                push_battery_coldplate_to_kreate(&ep, &spec).map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "kreate_port": ep.port,
+                    "battery_spec": spec,
+                    "t_max_c": sol.t_max_k - 273.15,
+                    "kreate_result": reply
+                }))?
+            );
+        }
+        "kreate-hx" => {
+            let spec = HeatExchangerSpec::default();
+            let res = solve_heat_exchanger(&spec);
+            let Some(ep) = discover_kreate() else {
+                anyhow::bail!("실행 중인 Kreate를 찾을 수 없습니다 (~/.config/kreate/bridge.json)");
+            };
+            let reply =
+                push_heat_exchanger_to_kreate(&ep, &spec, &res).map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "kreate_port": ep.port,
+                    "q_dot_kw": res.q_dot_w * 1e-3,
+                    "effectiveness": res.effectiveness,
+                    "kreate_result": reply
+                }))?
+            );
+        }
+        "kreate-contacts" => {
+            let Some(ep) = discover_kreate() else {
+                anyhow::bail!("실행 중인 Kreate를 찾을 수 없습니다 (~/.config/kreate/bridge.json)");
+            };
+            let contacts =
+                detect_kreate_contacts(&ep, 0.001, false).map_err(|e| anyhow::anyhow!(e))?;
+            println!("{}", serde_json::to_string_pretty(&contacts)?);
+        }
+        "kreate-overlay" => {
+            let preset = match args
+                .get(1)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+                .unwrap_or("cpu")
+            {
+                "battery" => ThermalPreset3D::BatteryPackCooling,
+                "pipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "pcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let scene = ThermalScene3D::from_preset(preset);
+            let sol = solve_thermal_3d(&scene)?;
+            let Some(ep) = discover_kreate() else {
+                anyhow::bail!("실행 중인 Kreate를 찾을 수 없습니다 (~/.config/kreate/bridge.json)");
+            };
+            let (glb_path, imp) = push_thermal_glb_to_kreate(&ep, &sol, ColormapKind::Ironbow)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let pins = push_hotspot_markers_to_kreate(&ep, &sol).map_err(|e| anyhow::anyhow!(e))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "kreate_port": ep.port,
+                    "glb_path": glb_path,
+                    "t_max_c": sol.t_max_k - 273.15,
+                    "import_reply": imp,
+                    "hotspot_pins_reply": pins
                 }))?
             );
         }

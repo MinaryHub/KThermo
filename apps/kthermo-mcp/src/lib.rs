@@ -23,8 +23,8 @@ use kthermo_core::hx::{
 };
 use kthermo_core::materials::{SolidMaterial, SolidMaterialId};
 use kthermo_core::mesh3d::{
-    export_thermal_glb, export_thermal_obj, import_cad_mesh, BodyPart, FaceBoundaryKind,
-    FaceBoundaryPatch, FaceSide, ThermalPreset3D, ThermalScene3D, VolumeShape,
+    export_thermal_glb, export_thermal_obj, import_cad_mesh, BatteryColdplateSpec, BodyPart,
+    FaceBoundaryKind, FaceBoundaryPatch, FaceSide, ThermalPreset3D, ThermalScene3D, VolumeShape,
 };
 use kthermo_core::psychrometrics::{
     psychro_from_tdb_rh, psychro_from_tdb_twb, psychro_from_tdb_w, solve_hvac_adiabatic_mixing,
@@ -34,8 +34,10 @@ use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
 use kthermo_core::solver3d::{closed_loop_heatsink_optimize, solve_thermal_3d};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::{
-    discover_kreate, pull_bodies_from_kreate, push_heatsink_to_kreate,
-    push_thermal_colors_to_kreate,
+    capture_kreate_viewport, contacts_to_thermal_interfaces, detect_kreate_contacts,
+    discover_kreate, pull_bodies_from_kreate, push_battery_coldplate_to_kreate,
+    push_heat_exchanger_to_kreate, push_heatsink_to_kreate, push_hotspot_markers_to_kreate,
+    push_thermal_colors_to_kreate, push_thermal_glb_to_kreate,
 };
 use kthermo_kreate::local_bridge::try_call_live_kthermo_gui;
 
@@ -228,7 +230,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "pull_kreate_and_solve",
-            "description": "Connects directly to a running Kreate 3D CAD instance via Kreate's local bridge.json socket, pulls selected/visible 3D mesh objects in world metres, runs 3D thermal FEA/FVM, and optionally colors the objects inside Kreate by simulated temperature!",
+            "description": "Connects directly to a running Kreate 3D CAD instance via Kreate's local bridge.json socket, pulls selected/visible 3D mesh objects in world metres, auto-detects touching thermal contacts via Kreate's `overlaps` engine, runs 3D thermal FEA/FVM, and optionally colors the objects inside Kreate by simulated temperature!",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,9 +240,23 @@ pub fn tools() -> Value {
                     "t_ambient_k": { "type": "number", "default": 298.15 },
                     "h_conv_w_m2_k": { "type": "number", "default": 20.0 },
                     "grid_resolution": { "type": "integer", "default": 36 },
+                    "detect_contacts": { "type": "boolean", "default": true },
+                    "contact_resistance_m2_k_w": { "type": "number", "default": 2.5e-5 },
                     "apply_colors_in_kreate": { "type": "boolean", "default": true }
                 }
             }
+        },
+        {
+            "name": "detect_kreate_thermal_contacts",
+            "description": "Queries a running Kreate instance via its exact surface `overlaps` engine to discover touching part pairs (for TIM contact thermal resistance mapping) and crossing geometric interferences.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tolerance_m": { "type": "number", "default": 0.001 },
+                    "only_selected": { "type": "boolean", "default": false }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
         },
         {
             "name": "push_heatsink_to_kreate",
@@ -260,6 +276,57 @@ pub fn tools() -> Value {
                     "air_velocity_m_s": { "type": "number", "default": 2.5 }
                 }
             }
+        },
+        {
+            "name": "push_battery_coldplate_to_kreate",
+            "description": "Generates a parametric EV cylindrical battery module (rows × cols 21700/18650 cells + aluminum liquid cold-plate + inlet/outlet coolant manifold pipes), pushes it live into Kreate as a single undoable assembly, and returns the coupled 3D FVM thermal solution.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "rows": { "type": "integer", "minimum": 1, "maximum": 6, "default": 2 },
+                    "cols": { "type": "integer", "minimum": 1, "maximum": 6, "default": 4 },
+                    "heat_per_cell_w": { "type": "number", "default": 10.0 },
+                    "hotspot_multiplier": { "type": "number", "default": 2.4 },
+                    "coolant_temp_c": { "type": "number", "default": 22.0 },
+                    "push_to_kreate": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "push_heat_exchanger_to_kreate",
+            "description": "Solves an epsilon-NTU / LMTD heat exchanger and builds a matching 3D Shell-and-Tube Heat Exchanger CAD assembly (outer shell, 7-tube copper bundle, 4 hot/cold nozzles) directly inside Kreate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "t_hot_in_k": { "type": "number", "default": 363.15 },
+                    "t_cold_in_k": { "type": "number", "default": 293.15 },
+                    "u_overall_w_m2_k": { "type": "number", "default": 850.0 },
+                    "area_m2": { "type": "number", "default": 8.5 }
+                }
+            }
+        },
+        {
+            "name": "push_thermal_overlay_to_kreate",
+            "description": "Solves 3D thermal distribution and pushes both a continuous per-vertex FLIR thermal heatmap `.glb` (via Kreate `import`) and 3D hotspot marker pins (at exact T_max XYZ coordinates) live into Kreate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"], "default": "CpuFinnedHeatsink" },
+                    "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" },
+                    "include_hotspot_pins": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "capture_kreate_viewport",
+            "description": "Captures a PNG screenshot directly from a running Kreate 3D CAD viewport via Kreate's `capture` bridge RPC (returns MCP image content for side-by-side CAD + thermal inspection).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional absolute path to save the PNG" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
         },
         {
             "name": "export_thermal_mesh",
@@ -1210,6 +1277,20 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     first.heat_power_w = q;
                 }
             }
+            let detect_c = args
+                .get("detect_contacts")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let tim_r = args
+                .get("contact_resistance_m2_k_w")
+                .and_then(Value::as_f64)
+                .unwrap_or(2.5e-5);
+            let contacts = if detect_c {
+                detect_kreate_contacts(&ep, 0.001, only_sel).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let contact_interfaces = contacts_to_thermal_interfaces(&contacts, tim_r);
             let scene = ThermalScene3D {
                 title: "Kreate Live Scene".into(),
                 bodies,
@@ -1230,6 +1311,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 transient_duration_s: 0.0,
                 transient_dt_s: 2.0,
                 initial_temperature_k: 298.15,
+                contact_interfaces,
                 ..ThermalScene3D::default()
             };
             let _ = try_call_live_kthermo_gui(
@@ -1263,12 +1345,39 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             text_ok(json!({
                 "kreate_port": ep.port,
                 "pulled_bodies": sol.body_summaries.len(),
+                "detected_contacts": contacts,
                 "colored_in_kreate": colored,
                 "t_min_celsius": sol.t_min_k - 273.15,
                 "t_max_celsius": sol.t_max_k - 273.15,
                 "r_theta_ja_k_w": sol.r_theta_ja_k_w,
                 "bodies": sol.body_summaries,
                 "diagnosis_ko": sol.diagnosis_ko
+            }))
+        }
+        "detect_kreate_thermal_contacts" => {
+            let Some(ep) = discover_kreate() else {
+                return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
+            };
+            let tol = args
+                .get("tolerance_m")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.001);
+            let sel = args
+                .get("only_selected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let contacts =
+                detect_kreate_contacts(&ep, tol, sel).map_err(ProtocolOrToolErr::ToolFailed)?;
+            let touching = contacts
+                .iter()
+                .filter(|c| c.contact_kind == "touching")
+                .count();
+            let crossing = contacts.len().saturating_sub(touching);
+            text_ok(json!({
+                "kreate_port": ep.port,
+                "touching_count": touching,
+                "crossing_count": crossing,
+                "contacts": contacts
             }))
         }
         "push_heatsink_to_kreate" => {
@@ -1326,6 +1435,153 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "rating": rating,
                 "kreate_reply": reply
             }))
+        }
+        "push_battery_coldplate_to_kreate" => {
+            let mut spec = BatteryColdplateSpec::default();
+            if let Some(v) = args.get("rows").and_then(Value::as_u64) {
+                spec.rows = (v as usize).clamp(1, 6);
+            }
+            if let Some(v) = args.get("cols").and_then(Value::as_u64) {
+                spec.cols = (v as usize).clamp(1, 6);
+            }
+            if let Some(v) = args.get("heat_per_cell_w").and_then(Value::as_f64) {
+                spec.heat_per_cell_w = v.max(0.5);
+            }
+            if let Some(v) = args.get("hotspot_multiplier").and_then(Value::as_f64) {
+                spec.hotspot_multiplier = v.clamp(1.0, 5.0);
+            }
+            if let Some(v) = args.get("coolant_temp_c").and_then(Value::as_f64) {
+                spec.coolant_temp_k = v + 273.15;
+            }
+            let scene = ThermalScene3D::from_battery_coldplate(&spec);
+            let _ = try_call_live_kthermo_gui(
+                "set_scene_3d",
+                &serde_json::to_value(&scene).unwrap_or(Value::Null),
+            );
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let push_flag = args
+                .get("push_to_kreate")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let kreate_reply = if push_flag {
+                discover_kreate().and_then(|ep| push_battery_coldplate_to_kreate(&ep, &spec).ok())
+            } else {
+                None
+            };
+            text_ok(json!({
+                "battery_spec": spec,
+                "pushed_to_kreate": kreate_reply.is_some(),
+                "t_min_celsius": sol.t_min_k - 273.15,
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "hotspot_pos_m": sol.hotspot_pos,
+                "bodies": sol.body_summaries,
+                "diagnosis_ko": sol.diagnosis_ko,
+                "kreate_reply": kreate_reply
+            }))
+        }
+        "push_heat_exchanger_to_kreate" => {
+            let Some(ep) = discover_kreate() else {
+                return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
+            };
+            let mut spec = HeatExchangerSpec::default();
+            if let Some(v) = args.get("t_hot_in_k").and_then(Value::as_f64) {
+                spec.t_hot_in_k = v;
+            }
+            if let Some(v) = args.get("t_cold_in_k").and_then(Value::as_f64) {
+                spec.t_cold_in_k = v;
+            }
+            if let Some(v) = args.get("u_overall_w_m2_k").and_then(Value::as_f64) {
+                spec.u_overall_w_m2_k = v;
+            }
+            if let Some(v) = args.get("area_m2").and_then(Value::as_f64) {
+                spec.area_m2 = v;
+            }
+            let res = solve_heat_exchanger(&spec);
+            let reply = push_heat_exchanger_to_kreate(&ep, &spec, &res)
+                .map_err(ProtocolOrToolErr::ToolFailed)?;
+            text_ok(json!({
+                "kreate_port": ep.port,
+                "hx_result": res,
+                "kreate_reply": reply
+            }))
+        }
+        "push_thermal_overlay_to_kreate" => {
+            let Some(ep) = discover_kreate() else {
+                return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
+            };
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let cmap = match args
+                .get("colormap")
+                .and_then(Value::as_str)
+                .unwrap_or("Ironbow")
+            {
+                "Turbo" => ColormapKind::Turbo,
+                "Inferno" => ColormapKind::Inferno,
+                "Viridis" => ColormapKind::Viridis,
+                "Coolwarm" => ColormapKind::Coolwarm,
+                _ => ColormapKind::Ironbow,
+            };
+            let scene = ThermalScene3D::from_preset(preset);
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let (glb_path, imp) = push_thermal_glb_to_kreate(&ep, &sol, cmap)
+                .map_err(ProtocolOrToolErr::ToolFailed)?;
+            let pins = if args
+                .get("include_hotspot_pins")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                Some(
+                    push_hotspot_markers_to_kreate(&ep, &sol)
+                        .map_err(ProtocolOrToolErr::ToolFailed)?,
+                )
+            } else {
+                None
+            };
+            text_ok(json!({
+                "kreate_port": ep.port,
+                "imported_glb_path": glb_path,
+                "t_min_celsius": sol.t_min_k - 273.15,
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "hotspot_pos_m": sol.hotspot_pos,
+                "import_reply": imp,
+                "hotspot_pins_reply": pins
+            }))
+        }
+        "capture_kreate_viewport" => {
+            let Some(ep) = discover_kreate() else {
+                return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
+            };
+            let save_p = args.get("path").and_then(Value::as_str).map(Path::new);
+            let val =
+                capture_kreate_viewport(&ep, save_p).map_err(ProtocolOrToolErr::ToolFailed)?;
+            if let Some(b64) = val.get("png_base64").and_then(Value::as_str) {
+                return Ok(vec![
+                    json!({
+                        "type": "image",
+                        "mimeType": "image/png",
+                        "data": b64
+                    }),
+                    json!({
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&json!({
+                            "kreate_port": ep.port,
+                            "saved_path": args.get("path")
+                        })).unwrap_or_default()
+                    }),
+                ]);
+            }
+            text_ok(val)
         }
         "export_thermal_mesh" => {
             let Some(out_path) = args.get("output_path").and_then(Value::as_str) else {
@@ -1506,7 +1762,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 19);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -1564,5 +1820,25 @@ mod tests {
         assert_eq!(sw["result"]["isError"], false);
         let sw_txt = sw["result"]["content"][0]["text"].as_str().unwrap();
         assert!(sw_txt.contains("thermal_eff_pct"));
+
+        let bat = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "push_battery_coldplate_to_kreate",
+                "arguments": {
+                    "rows": 2,
+                    "cols": 2,
+                    "heat_per_cell_w": 12.0,
+                    "push_to_kreate": false
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(bat["result"]["isError"], false);
+        let bat_txt = bat["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(bat_txt.contains("KThermo_Battery_ColdPlate"));
+        assert!(bat_txt.contains("t_max_celsius"));
     }
 }

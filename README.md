@@ -24,9 +24,12 @@
 - **ASHRAE 습공기선도 & 공조(HVAC) 코일**: $T_{\text{db}}/\text{RH}/T_{\text{wb}}/T_{\text{dp}}/W/h/v$, **ASHRAE 55 쾌적영역**, 냉각·제습 코일(현열·잠열·SHR·응축수량 kg/h) 및 단열 혼합
 - **T-s / P-h 선도 & 열교환기($\varepsilon$-NTU / LMTD) & 3D 폐루프 방열판 자동 최적화**
 
-### 3. Kreate 3D CAD 양방향 연동 (`kthermo-kreate`)
-- **실시간 소켓 브리지 (`bridge.json`)**: 실행 중인 [Kreate](https://github.com/MinaryHub/Kreate) 인스턴스를 자동 탐색하여 3D 메쉬를 월드 좌표계로 즉시 불러오고(`scene` / `mesh`), 해석된 온도 컬러맵 또는 **3D 폐루프 최적화된 방열판 어셈블리**를 Kreate로 즉시 전송(`run`)
-- **파일 교환**: OBJ / STL 가져오기(**Android 네이티브 SAF 파일 피커 지원**) 및 열화상 정점 색상이 포함된 **glTF 2.0 Binary (`.glb`)** / OBJ 내보내기
+### 3. Kreate 3D CAD 실시간 양방향 코디자인 스튜디오 (`kthermo-kreate`)
+- **실시간 소켓 브리지 (`bridge.json`) & 자동 동기화(Live Watch 1.5s)**: 실행 중인 [Kreate](https://github.com/MinaryHub/Kreate) 인스턴스의 형상 변경 지문을 1.5초 주기로 감지해 부품 크기·위치 수정 시 자동으로 메쉬를 다시 불러오고(`scene` / `mesh`) 부품별 재질·발열량 할당을 유지한 채 3D 열해석을 재실행
+- **접촉면(TIM) & 간섭 자동감지 (`overlaps`)**: Kreate의 정밀 표면 접촉 엔진으로 맞닿은 부품쌍(`touching`)을 자동 탐색해 KThermo 계면 접촉열저항(`ContactInterface`)으로 즉시 매핑하고 형상 간섭(`crossing`)을 경고
+- **고해상도 열화상 GLB 임포트 (`import`) & 3D 핫스팟 마커 핀**: 연속 정점 컬러맵(`COLOR_0`)이 입혀진 3D 열화상 `.glb`를 Kreate 뷰포트에 직접 임포트하고, 최고온도($T_{\max}$) 3D 좌표에 발광 구 + 포인터 콘 마커 핀을 자동 배치(Kreate 원클릭 `Undo`/`Redo` 지원)
+- **파라메트릭 열설계 CAD 어셈블리 생성기 3종**: 최적 핀 방열판(`Heatsink`), **EV 원통형 배터리 팩 + 수냉 콜드플레이트·매니폴드(`Battery Cold-Plate`)**, **다관식 열교환기(`Shell-and-Tube HX`)** 를 `kreate.ops.*`로 Kreate 뷰포트에 즉시 생성
+- **파일 교환 & 프로젝트 저장**: OBJ / STL 가져오기(**Android 네이티브 SAF 파일 피커 지원**), 열화상 `.glb`/OBJ 내보내기, 전체 해석 작업공간을 저장/복원하는 **`.kthermo` 프로젝트 파일**
 
 ### 4. MCP 서버 (`kthermo-mcp`) & CLI (`kthermo-cli`)
 - AI 에이전트(Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, Codex)와 연동하는 표준 JSON-RPC stdio **MCP 서버**
@@ -54,7 +57,7 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 }
 ```
 
-### 제공 MCP 도구 (14개)
+### 제공 MCP 도구 (19개)
 - `fluid_state` — 실제 유체 상태량(PT/PH/PS/PX/TX) 계산
 - `estimate_convection` — 대류 열전달 계수 $h$, Re, Pr, Nu 계산
 - `solve_cycle` — 9종 열역학 사이클(CCGT·sCO₂·ORC 포함) 및 엑서지 해석
@@ -64,8 +67,13 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 - `optimize_heatsink` — 목표 접합 온도 기반 방열판 핀 형상 해석적 최적화
 - `optimize_3d_heatsink_loop` — 3D FVM+CFD 반복 폐루프 방열판 자동 최적화 및 Kreate 자동 전송
 - `solve_3d_thermal` — 3D 열전달 FVM + 접촉열저항 + 면별 BC + 간이 CFD 연성 해석
-- `pull_kreate_and_solve` — 실행 중인 Kreate 씬에서 메쉬를 불러와 3D 열해석 수행
+- `pull_kreate_and_solve` — 실행 중인 Kreate 씬에서 메쉬 + 접촉면(TIM)을 불러와 3D 열해석 수행
+- `detect_kreate_thermal_contacts` — Kreate `overlaps` 엔진으로 어셈블리 접촉면(TIM) 및 간섭 자동 감지
 - `push_heatsink_to_kreate` — 최적화된 방열판 3D 모델을 Kreate에 생성
+- `push_battery_coldplate_to_kreate` — EV 원통형 배터리 팩 + 수냉 콜드플레이트·매니폴드 CAD를 Kreate에 생성 및 3D 열해석
+- `push_heat_exchanger_to_kreate` — $\varepsilon$-NTU 열교환기 설계를 3D 다관식 열교환기 CAD로 Kreate에 생성
+- `push_thermal_overlay_to_kreate` — 3D 열해석 후 고해상도 열화상 `.glb` 임포트 + 3D 핫스팟 마커 핀을 Kreate에 배치
+- `capture_kreate_viewport` — 실행 중인 Kreate 3D CAD 뷰포트 PNG 캡처
 - `export_thermal_mesh` — 열화상 컬러맵이 입혀진 `.glb`/`.obj` 내보내기
 - `export_thermal_report` — SVG 차트 포함 HTML 엔지니어링 보고서 및 CSV 내보내기
 - `capture_thermal_viewport` — 실행 중인 KThermo 3D 뷰포트 PNG 캡처
@@ -126,8 +134,12 @@ kthermo-cli psychro 32 68 11
 # 3D CPU 방열판 열해석 + CFD + HTML/CSV 보고서 + GLB 내보내기
 kthermo-cli thermal3d Cpu cpu_thermal.glb --cfd --velocity 3.5 --html report.html --csv results.csv
 
-# 실행 중인 Kreate에 최적 방열판 전송 (120 W)
+# Kreate 실시간 연동 (방열판 / EV 배터리 콜드플레이트 / 다관식 열교환기 / 접촉감지 / 열화상 오버레이)
 kthermo-cli kreate-heatsink 120
+kthermo-cli kreate-battery 2 4 12
+kthermo-cli kreate-hx
+kthermo-cli kreate-contacts
+kthermo-cli kreate-overlay Cpu
 ```
 
 ---

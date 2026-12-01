@@ -1,7 +1,7 @@
 //! Complete Dual-Mode (Beginner Guided <-> Expert Detailed), Bilingual (KR/EN),
 //! Desktop & Mobile Touch-Responsive UI for KThermo.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -24,9 +24,12 @@ use kthermo_core::materials::SolidMaterialId;
 #[cfg(not(target_os = "android"))]
 use kthermo_core::mesh3d::export_thermal_glb;
 use kthermo_core::mesh3d::{
-    import_cad_mesh, BodyPart, FaceBoundaryKind, FaceBoundaryPatch, FaceSide, ThermalPreset3D,
-    ThermalScene3D, VolumeShape,
+    import_cad_mesh, BatteryColdplateSpec, BodyPart, FaceBoundaryKind, FaceBoundaryPatch, FaceSide,
+    ThermalPreset3D, ThermalScene3D, VolumeShape,
 };
+#[cfg(not(target_os = "android"))]
+use kthermo_core::project::{load_project, save_project};
+use kthermo_core::project::{KThermoProject, KreateThermalAssignment, PROJECT_SCHEMA_VERSION};
 use kthermo_core::psychrometrics::{psychro_from_tdb_rh, solve_hvac_coil, HvacCoilResult};
 #[cfg(not(target_os = "android"))]
 use kthermo_core::report::export_thermal_csv;
@@ -34,8 +37,11 @@ use kthermo_core::solver3d::{closed_loop_heatsink_optimize, solve_thermal_3d, Th
 use kthermo_core::ColormapKind;
 use kthermo_kreate::ai_connect::{locate_sibling_mcp_binary, AiClientApp, ConnectStatus};
 use kthermo_kreate::bridge_client::{
-    discover_kreate, list_kreate_meshes, pull_bodies_from_kreate, push_heatsink_to_kreate,
-    push_thermal_colors_to_kreate, KreateEndpoint, KreateObjectSummary,
+    contacts_to_thermal_interfaces, detect_kreate_contacts, discover_kreate, fetch_kreate_snapshot,
+    infer_material_from_name, kreate_redo, kreate_undo, pull_bodies_with_assignments,
+    push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_heatsink_to_kreate,
+    push_hotspot_markers_to_kreate, push_thermal_colors_to_kreate, push_thermal_glb_to_kreate,
+    KreateContactPair, KreateEndpoint, KreateObjectSummary,
 };
 
 use crate::i18n::{CoolingEnvironmentPreset, Lang, UxLevel, WorkspaceTab};
@@ -64,6 +70,7 @@ pub struct AppState {
     // --- 3D Thermal FEA/FVM State ---
     pub active_preset_3d: ThermalPreset3D,
     pub heatsink_params: HeatsinkParams,
+    pub battery_spec: BatteryColdplateSpec,
     pub cooling_preset: CoolingEnvironmentPreset,
     pub scene_3d: ThermalScene3D,
     pub solution_3d: Option<ThermalSolution3D>,
@@ -122,9 +129,16 @@ pub struct AppState {
     pub psychro_flow_m3_s: f64,
     pub psychro_coil: HvacCoilResult,
 
-    // --- Kreate & MCP Hub State ---
+    // --- Kreate Co-Design Studio & MCP Hub State ---
     pub kreate_endpoint: Option<KreateEndpoint>,
     pub kreate_objects: Vec<KreateObjectSummary>,
+    pub kreate_assignments: BTreeMap<String, KreateThermalAssignment>,
+    pub kreate_contacts: Vec<KreateContactPair>,
+    pub kreate_auto_watch: bool,
+    pub kreate_auto_push_colors: bool,
+    pub kreate_last_fingerprint: Option<u64>,
+    pub kreate_last_poll: Option<Instant>,
+    pub kreate_contact_tim_r_mm2: f64,
     pub local_bridge_port: Option<u16>,
     pub status_toast: String,
 }
@@ -132,6 +146,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         let heatsink_params = HeatsinkParams::default();
+        let battery_spec = BatteryColdplateSpec::default();
         let scene_3d = ThermalScene3D::from_heatsink(&heatsink_params);
         let solution_3d = solve_thermal_3d(&scene_3d).ok();
         let mut camera = OrbitCamera::default();
@@ -149,10 +164,11 @@ impl Default for AppState {
         let psychro_in = psychro_from_tdb_rh(305.15, 0.68, 101_325.0); // 32°C, 68% RH summer outdoor air
         let psychro_coil = solve_hvac_coil(&psychro_in, 284.15, 0.15, 1.2); // 11°C coil ADP
         let kreate_endpoint = discover_kreate();
-        let kreate_objects = kreate_endpoint
+        let snap = kreate_endpoint
             .as_ref()
-            .and_then(|ep| list_kreate_meshes(ep).ok())
-            .unwrap_or_default();
+            .and_then(|ep| fetch_kreate_snapshot(ep).ok());
+        let kreate_last_fingerprint = snap.as_ref().map(|s| s.fingerprint);
+        let kreate_objects = snap.map(|s| s.objects).unwrap_or_default();
 
         Self {
             lang: Lang::Ko,
@@ -162,6 +178,7 @@ impl Default for AppState {
             mobile_drawer_open: true,
             active_preset_3d: ThermalPreset3D::CpuFinnedHeatsink,
             heatsink_params,
+            battery_spec,
             cooling_preset: CoolingEnvironmentPreset::StandardCoolingFan,
             scene_3d,
             solution_3d,
@@ -213,6 +230,13 @@ impl Default for AppState {
             psychro_coil,
             kreate_endpoint,
             kreate_objects,
+            kreate_assignments: BTreeMap::new(),
+            kreate_contacts: Vec::new(),
+            kreate_auto_watch: false,
+            kreate_auto_push_colors: true,
+            kreate_last_fingerprint,
+            kreate_last_poll: None,
+            kreate_contact_tim_r_mm2: 25.0,
             local_bridge_port: None,
             status_toast: "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.".into(),
         }
@@ -220,6 +244,48 @@ impl Default for AppState {
 }
 
 impl AppState {
+    pub fn to_project(&self) -> KThermoProject {
+        KThermoProject {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            name: self.scene_3d.title.clone(),
+            scene_3d: self.scene_3d.clone(),
+            heatsink_params: self.heatsink_params.clone(),
+            battery_spec: self.battery_spec.clone(),
+            cycle_cfg: self.cycle_cfg.clone(),
+            sweep_param: self.sweep_param,
+            hx_spec: self.hx_spec.clone(),
+            psychro_tdb_c: self.psychro_tdb_c,
+            psychro_rh_pct: self.psychro_rh_pct,
+            psychro_t_coil_c: self.psychro_t_coil_c,
+            psychro_bf: self.psychro_bf,
+            psychro_flow_m3_s: self.psychro_flow_m3_s,
+            colormap: self.colormap,
+            kreate_assignments: self.kreate_assignments.clone(),
+        }
+    }
+
+    pub fn load_from_project(&mut self, proj: KThermoProject) {
+        self.scene_3d = proj.scene_3d;
+        self.heatsink_params = proj.heatsink_params;
+        self.battery_spec = proj.battery_spec;
+        self.cycle_cfg = proj.cycle_cfg;
+        self.sweep_param = proj.sweep_param;
+        self.hx_spec = proj.hx_spec;
+        self.hx_result = solve_heat_exchanger(&self.hx_spec);
+        self.psychro_tdb_c = proj.psychro_tdb_c;
+        self.psychro_rh_pct = proj.psychro_rh_pct;
+        self.psychro_t_coil_c = proj.psychro_t_coil_c;
+        self.psychro_bf = proj.psychro_bf;
+        self.psychro_flow_m3_s = proj.psychro_flow_m3_s;
+        self.recompute_psychrometrics();
+        self.colormap = proj.colormap;
+        self.kreate_assignments = proj.kreate_assignments;
+        let (mn, mx) = self.scene_3d.bounds();
+        self.camera.fit_bounds(mn, mx);
+        self.run_cycle_solver();
+        self.run_3d_solver();
+    }
+
     pub fn load_mesh_file(&mut self, path: &std::path::Path) {
         match import_cad_mesh(path) {
             Ok(mesh) => {
@@ -340,14 +406,48 @@ impl AppState {
     pub fn refresh_kreate(&mut self) {
         self.kreate_endpoint = discover_kreate();
         if let Some(ref ep) = self.kreate_endpoint {
-            match list_kreate_meshes(ep) {
-                Ok(list) => {
+            match fetch_kreate_snapshot(ep) {
+                Ok(snap) => {
+                    self.kreate_last_fingerprint = Some(snap.fingerprint);
+                    for o in &snap.objects {
+                        self.kreate_assignments
+                            .entry(o.name.clone())
+                            .or_insert_with(|| {
+                                let low = o.name.to_ascii_lowercase();
+                                let q = if low.contains("die")
+                                    || low.contains("chip")
+                                    || low.contains("heater")
+                                {
+                                    45.0
+                                } else if low.contains("cell") {
+                                    if low.contains("hotspot") {
+                                        24.0
+                                    } else {
+                                        10.0
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                let fixed_c =
+                                    if low.contains("coldplate") || low.contains("cold_plate") {
+                                        Some(22.0)
+                                    } else {
+                                        None
+                                    };
+                                KreateThermalAssignment {
+                                    material: infer_material_from_name(&o.name)
+                                        .unwrap_or(SolidMaterialId::Aluminum6063),
+                                    heat_power_w: q,
+                                    fixed_temperature_c: fixed_c,
+                                }
+                            });
+                    }
                     self.status_toast = format!(
                         "Kreate 연결됨 (포트 {}, 메쉬 {}개 감지)",
                         ep.port,
-                        list.len()
+                        snap.objects.len()
                     );
-                    self.kreate_objects = list;
+                    self.kreate_objects = snap.objects;
                 }
                 Err(e) => {
                     self.status_toast = format!("Kreate 조회 실패: {e}");
@@ -355,6 +455,7 @@ impl AppState {
             }
         } else {
             self.kreate_objects.clear();
+            self.kreate_contacts.clear();
             self.status_toast = self
                 .lang
                 .pick(
@@ -362,6 +463,31 @@ impl AppState {
                     "No running Kreate detected. Launch Kreate and click Rescan, or exchange .obj/.stl/.glb files.",
                 )
                 .into();
+        }
+    }
+
+    pub fn detect_kreate_contacts_now(&mut self, only_selected: bool) {
+        self.kreate_endpoint = discover_kreate();
+        let Some(ep) = self.kreate_endpoint.clone() else {
+            self.status_toast = "Kreate가 실행 중이지 않습니다.".into();
+            return;
+        };
+        match detect_kreate_contacts(&ep, 0.001, only_selected) {
+            Ok(pairs) => {
+                let n_touch = pairs
+                    .iter()
+                    .filter(|p| p.contact_kind == "touching")
+                    .count();
+                let n_cross = pairs.len().saturating_sub(n_touch);
+                self.scene_3d.contact_interfaces =
+                    contacts_to_thermal_interfaces(&pairs, self.kreate_contact_tim_r_mm2 * 1e-6);
+                self.kreate_contacts = pairs;
+                self.status_toast = format!(
+                    "Kreate 접촉/간섭 자동감지 완료: 접촉쌍 {n_touch}개(TIM R''_c={:.0} mm²·K/W 적용), 간섭 {n_cross}건",
+                    self.kreate_contact_tim_r_mm2
+                );
+            }
+            Err(e) => self.status_toast = format!("접촉 감지 실패: {e}"),
         }
     }
 
@@ -377,19 +503,83 @@ impl AppState {
                 .into();
             return;
         };
-        match pull_bodies_from_kreate(&ep, only_selected, SolidMaterialId::Aluminum6063) {
+        if let Ok(snap) = fetch_kreate_snapshot(&ep) {
+            self.kreate_last_fingerprint = Some(snap.fingerprint);
+            self.kreate_objects = snap.objects;
+        }
+        match pull_bodies_with_assignments(
+            &ep,
+            only_selected,
+            SolidMaterialId::Aluminum6063,
+            &self.kreate_assignments,
+        ) {
             Ok(bodies) => {
+                let contacts =
+                    detect_kreate_contacts(&ep, 0.001, only_selected).unwrap_or_default();
+                let ifaces =
+                    contacts_to_thermal_interfaces(&contacts, self.kreate_contact_tim_r_mm2 * 1e-6);
+                self.kreate_contacts = contacts;
                 self.scene_3d.title = "Kreate Live CAD".into();
                 self.scene_3d.bodies = bodies;
+                self.scene_3d.contact_interfaces = ifaces;
                 let (mn, mx) = self.scene_3d.bounds();
                 self.camera.fit_bounds(mn, mx);
                 self.run_3d_solver();
+                if self.kreate_auto_push_colors {
+                    if let Some(ref sol) = self.solution_3d {
+                        let pairs: Vec<(String, f64)> = sol
+                            .body_summaries
+                            .iter()
+                            .map(|b| (b.name.clone(), b.t_max_k))
+                            .collect();
+                        let _ = push_thermal_colors_to_kreate(
+                            &ep,
+                            &pairs,
+                            sol.t_min_k,
+                            sol.t_max_k,
+                            self.colormap,
+                        );
+                    }
+                }
                 self.tab = WorkspaceTab::Thermal3D;
             }
             Err(e) => {
                 self.status_toast = e;
             }
         }
+    }
+
+    /// Live Auto-Sync Watcher: polls Kreate every 1.5s when enabled and automatically re-solves
+    /// whenever the user modifies, scales, or moves CAD parts inside Kreate!
+    pub fn tick_kreate_live_watch(&mut self) -> bool {
+        if !self.kreate_auto_watch {
+            return false;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.kreate_last_poll {
+            if now.duration_since(last).as_millis() < 1500 {
+                return true;
+            }
+        }
+        self.kreate_last_poll = Some(now);
+        let ep = match self.kreate_endpoint.clone().or_else(discover_kreate) {
+            Some(ep) => {
+                self.kreate_endpoint = Some(ep.clone());
+                ep
+            }
+            None => return true,
+        };
+        if let Ok(snap) = fetch_kreate_snapshot(&ep) {
+            let changed = self
+                .kreate_last_fingerprint
+                .is_some_and(|prev| prev != snap.fingerprint);
+            self.kreate_last_fingerprint = Some(snap.fingerprint);
+            self.kreate_objects = snap.objects;
+            if changed {
+                self.pull_from_kreate_and_solve(false);
+            }
+        }
+        true
     }
 
     pub fn update_eos(&mut self) {
@@ -562,6 +752,58 @@ pub fn draw_app_ui(
                     if ui.small_button("A-").clicked() {
                         state.ui_scale = (state.ui_scale - 0.1).max(0.8);
                         ctx.set_zoom_factor(state.ui_scale);
+                    }
+
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if ui
+                            .small_button(state.lang.pick("💾 저장", "💾 Save"))
+                            .on_hover_text(state.lang.pick(
+                                "현재 3D 열해석·사이클·습공기·Kreate 부품 설정 전체를 .kthermo 프로젝트 파일로 저장",
+                                "Save workspace to .kthermo project file",
+                            ))
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("project.kthermo")
+                                .add_filter("KThermo Project", &["kthermo", "json"])
+                                .save_file()
+                            {
+                                match save_project(&path, &state.to_project()) {
+                                    Ok(()) => {
+                                        state.status_toast =
+                                            format!("프로젝트 저장 완료: {}", path.display());
+                                    }
+                                    Err(e) => {
+                                        state.status_toast = format!("프로젝트 저장 오류: {e}");
+                                    }
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button(state.lang.pick("📂 열기", "📂 Open"))
+                            .on_hover_text(state.lang.pick(
+                                ".kthermo 프로젝트 파일 불러오기",
+                                "Open .kthermo project file",
+                            ))
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("KThermo Project", &["kthermo", "json"])
+                                .pick_file()
+                            {
+                                match load_project(&path) {
+                                    Ok(proj) => {
+                                        let nm = proj.name.clone();
+                                        state.load_from_project(proj);
+                                        state.status_toast = format!("프로젝트 불러오기 완료: {nm}");
+                                    }
+                                    Err(e) => {
+                                        state.status_toast = format!("프로젝트 열기 오류: {e}");
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     let kreate_col = if state.kreate_endpoint.is_some() {
@@ -2547,20 +2789,52 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
     let lang = state.lang;
     ScrollArea::vertical().show(ui, |ui| {
         ui.heading(lang.pick(
-            "🔗 Kreate 3D CAD 실시간 양방향 연동 & AI MCP 허브",
-            "🔗 Kreate Live 3D CAD Sync & AI Assistant MCP Hub",
+            "🔗 Kreate 3D CAD 실시간 양방향 코디자인 스튜디오 & AI MCP 허브",
+            "🔗 Kreate Live 3D CAD Co-Design Studio & AI MCP Hub",
         ));
         ui.add_space(6.0);
 
-        // Card 1: Kreate Live Bridge
+        // Card 1: Kreate Live Bridge, Auto-Sync Watch, Contact Detection & Per-Part Thermal Table
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.subheading_or_strong(lang.pick(
-                    "1. Kreate 실시간 브리지 (bridge.json 소켓 연동)",
-                    "1. Kreate Live Socket Bridge",
+                    "1. Kreate 실시간 브리지 & 자동 동기화 (bridge.json)",
+                    "1. Kreate Live Socket Bridge & Auto-Sync",
                 ));
                 if ui.button(lang.pick("🔄 다시 검색", "🔄 Rescan Kreate")).clicked() {
                     state.refresh_kreate();
+                }
+                ui.checkbox(
+                    &mut state.kreate_auto_watch,
+                    lang.pick("👁 실시간 자동 동기화 (1.5s)", "👁 Live Watch (1.5s)"),
+                )
+                .on_hover_text(lang.pick(
+                    "Kreate에서 부품 크기·위치를 수정하면 자동으로 메쉬를 다시 가져와 3D 열해석을 갱신합니다",
+                    "Automatically re-pulls and re-solves whenever CAD geometry changes inside Kreate",
+                ));
+                ui.checkbox(
+                    &mut state.kreate_auto_push_colors,
+                    lang.pick("🎨 해석 후 자동 색상 반영", "🎨 Auto-Colorize Kreate"),
+                );
+                if let Some(ep) = state.kreate_endpoint.clone() {
+                    if ui
+                        .button(lang.pick("↩ Kreate 실행취소", "↩ Kreate Undo"))
+                        .clicked()
+                    {
+                        match kreate_undo(&ep) {
+                            Ok(_) => state.status_toast = "Kreate 실행취소(Undo) 완료".into(),
+                            Err(e) => state.status_toast = format!("Kreate Undo 실패: {e}"),
+                        }
+                    }
+                    if ui
+                        .button(lang.pick("↪ 다시실행", "↪ Redo"))
+                        .clicked()
+                    {
+                        match kreate_redo(&ep) {
+                            Ok(_) => state.status_toast = "Kreate 다시실행(Redo) 완료".into(),
+                            Err(e) => state.status_toast = format!("Kreate Redo 실패: {e}"),
+                        }
+                    }
                 }
             });
 
@@ -2577,8 +2851,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(lang.pick(
-                            "📥 선택된 Kreate 메쉬 가져와 열해석",
-                            "📥 Pull Selected Mesh & Solve",
+                            "📥 선택 메쉬 + 접촉 자동감지 열해석",
+                            "📥 Pull Selected + Contacts & Solve",
                         ))
                         .clicked()
                     {
@@ -2586,8 +2860,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     }
                     if ui
                         .button(lang.pick(
-                            "📥 전체 Kreate 씬 가져와 열해석",
-                            "📥 Pull Entire Scene & Solve",
+                            "📥 전체 씬 + 접촉 자동감지 열해석",
+                            "📥 Pull Entire Scene + Contacts & Solve",
                         ))
                         .clicked()
                     {
@@ -2595,7 +2869,72 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     }
                     if ui
                         .button(lang.pick(
-                            "🎨 현재 해석 온도를 Kreate 재질 색상으로 반영",
+                            "🔍 접촉면(TIM)·간섭 자동감지",
+                            "🔍 Auto-Detect Contacts / Overlaps",
+                        ))
+                        .clicked()
+                    {
+                        state.detect_kreate_contacts_now(false);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut state.kreate_contact_tim_r_mm2)
+                            .range(0.0..=500.0)
+                            .prefix("TIM R''_c=")
+                            .suffix(" mm²K/W"),
+                    );
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(lang.pick(
+                            "🌡 고해상도 열화상 GLB Kreate에 임포트",
+                            "🌡 Import Per-Vertex Thermal GLB to Kreate",
+                        ))
+                        .on_hover_text(lang.pick(
+                            "연속 정점 컬러맵(COLOR_0)이 입혀진 3D 열화상 메쉬를 Kreate 뷰포트에 직접 임포트합니다 (Undo 1단계)",
+                            "Imports continuous per-vertex FLIR thermal heatmap .glb straight into Kreate",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(ref sol) = state.solution_3d {
+                            match push_thermal_glb_to_kreate(&ep, sol, state.colormap) {
+                                Ok((p, _)) => {
+                                    state.status_toast = format!(
+                                        "Kreate에 고해상도 열화상 GLB를 임포트했습니다! ({})",
+                                        p.display()
+                                    );
+                                }
+                                Err(e) => state.status_toast = e,
+                            }
+                        }
+                    }
+                    if ui
+                        .button(lang.pick(
+                            "📍 핫스팟 3D 마커 핀 Kreate에 표시",
+                            "📍 Drop 3D Hotspot Marker Pin in Kreate",
+                        ))
+                        .on_hover_text(lang.pick(
+                            "최고온도(T_max) 3D 좌표에 발광 구 + 포인터 콘 마커를 Kreate에 배치합니다",
+                            "Places a 3D sphere + pointer cone pin at exact simulated T_max hotspot inside Kreate",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(ref sol) = state.solution_3d {
+                            match push_hotspot_markers_to_kreate(&ep, sol) {
+                                Ok(_) => {
+                                    state.status_toast = format!(
+                                        "Kreate에 핫스팟({:.1}°C) 3D 마커 핀을 생성했습니다!",
+                                        sol.t_max_k - 273.15
+                                    );
+                                }
+                                Err(e) => state.status_toast = e,
+                            }
+                        }
+                    }
+                    if ui
+                        .button(lang.pick(
+                            "🎨 부품별 온도 색상 Kreate 재질에 반영",
                             "🎨 Colorize Objects in Kreate by Temp",
                         ))
                         .clicked()
@@ -2621,58 +2960,288 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                             }
                         }
                     }
-                    if ui
-                        .button(lang.pick(
-                            "🚀 최적 방열판 3D 어셈블리를 Kreate에 생성",
-                            "🚀 Generate Optimized Heatsink in Kreate",
-                        ))
-                        .clicked()
-                    {
-                        match push_heatsink_to_kreate(&ep, &state.heatsink_params) {
-                            Ok(_) => {
-                                state.status_toast =
-                                    "Kreate에 파라메트릭 방열판을 생성했습니다!".into();
-                            }
-                            Err(e) => state.status_toast = e,
-                        }
-                    }
                 });
 
                 if !state.kreate_objects.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "부품별 열물성 · 발열량 매핑 (Kreate 실시간 수정 시에도 설정 자동 유지)",
+                            "Per-Object Thermal Assignments (Preserved across Kreate Live Re-Syncs)",
+                        ))
+                        .strong(),
+                    );
                     egui::Grid::new("kreate_obj_grid").striped(true).show(ui, |ui| {
                         ui.strong(lang.pick("Kreate 오브젝트", "Object"));
-                        ui.strong(lang.pick("선택됨", "Selected"));
-                        ui.strong(lang.pick("크기 (m)", "Dimensions (m)"));
-                        ui.strong(lang.pick("정점 / 면", "Verts / Faces"));
+                        ui.strong(lang.pick("선택", "Sel"));
+                        ui.strong(lang.pick("크기 (m)", "Size (m)"));
+                        ui.strong(lang.pick("할당 재질", "Material"));
+                        ui.strong(lang.pick("발열 Q [W]", "Heat Q [W]"));
+                        ui.strong(lang.pick("고정온도", "Fixed T"));
                         ui.end_row();
-                        for o in &state.kreate_objects {
+                        let objs_clone = state.kreate_objects.clone();
+                        for (idx, o) in objs_clone.iter().enumerate() {
+                            let entry = state
+                                .kreate_assignments
+                                .entry(o.name.clone())
+                                .or_insert_with(|| KreateThermalAssignment {
+                                    material: infer_material_from_name(&o.name)
+                                        .unwrap_or(SolidMaterialId::Aluminum6063),
+                                    heat_power_w: 0.0,
+                                    fixed_temperature_c: None,
+                                });
                             ui.label(&o.name);
                             ui.label(if o.selected { "✔" } else { "-" });
                             ui.monospace(format!(
-                                "{:.3} × {:.3} × {:.3}",
+                                "{:.3}×{:.3}×{:.3}",
                                 o.dimensions_m[0], o.dimensions_m[1], o.dimensions_m[2]
                             ));
-                            ui.monospace(format!("{} / {}", o.vertex_count, o.face_count));
+                            egui::ComboBox::from_id_salt(("kreate_mat", idx))
+                                .width(135.0)
+                                .selected_text(format!("{:?}", entry.material))
+                                .show_ui(ui, |ui| {
+                                    for &m in &SolidMaterialId::PRESETS {
+                                        ui.selectable_value(
+                                            &mut entry.material,
+                                            m,
+                                            format!("{m:?}"),
+                                        );
+                                    }
+                                });
+                            ui.add(
+                                egui::DragValue::new(&mut entry.heat_power_w)
+                                    .range(0.0..=500.0)
+                                    .speed(0.5)
+                                    .suffix(" W"),
+                            );
+                            let mut has_fixed = entry.fixed_temperature_c.is_some();
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut has_fixed, "").changed() {
+                                    entry.fixed_temperature_c =
+                                        if has_fixed { Some(22.0) } else { None };
+                                }
+                                if let Some(ref mut tc) = entry.fixed_temperature_c {
+                                    ui.add(
+                                        egui::DragValue::new(tc)
+                                            .range(-40.0..=400.0)
+                                            .suffix(" °C"),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                }
+
+                if !state.kreate_contacts.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "감지된 Kreate 어셈블리 접촉면(TIM) 및 간섭",
+                            "Detected Kreate Assembly Contacts (TIM) & Interferences",
+                        ))
+                        .strong(),
+                    );
+                    egui::Grid::new("kreate_contacts_grid").striped(true).show(ui, |ui| {
+                        ui.strong("Part A");
+                        ui.strong("Part B");
+                        ui.strong(lang.pick("상태", "Status"));
+                        ui.strong(lang.pick("겹침 깊이 [mm]", "Overlap [mm]"));
+                        ui.end_row();
+                        for c in &state.kreate_contacts {
+                            ui.label(&c.body_a);
+                            ui.label(&c.body_b);
+                            let col = if c.contact_kind == "touching" {
+                                Color32::from_rgb(74, 222, 128)
+                            } else {
+                                Color32::from_rgb(251, 146, 60)
+                            };
+                            ui.colored_label(col, &c.contact_kind);
+                            ui.monospace(format!("{:.3}", c.overlap_depth_m * 1e3));
                             ui.end_row();
                         }
                     });
                 }
             } else {
                 ui.label(lang.pick(
-                    "현재 이 PC에서 실행 중인 Kreate 소켓(bridge.json)이 감지되지 않았습니다. Kreate 앱을 켜면 실시간 메쉬 동기화가 활성화되며, Kreate가 꺼져 있어도 .stl / .obj / .glb 파일로 완벽하게 호환됩니다.",
-                    "Kreate is not currently running on this machine. Launch Kreate for live socket mesh sync, or exchange .stl / .obj / .glb files anytime.",
+                    "현재 이 PC에서 실행 중인 Kreate 소켓(bridge.json)이 감지되지 않았습니다. Kreate 앱을 켜면 실시간 자동 동기화·접촉 감지·고해상도 열화상 GLB 임포트·핫스팟 마커 핀이 활성화되며, 오프라인에서도 .stl / .obj / .glb 및 아래 3D 열설계 생성기를 즉시 시뮬레이션할 수 있습니다.",
+                    "Kreate is not currently running on this machine. Launch Kreate for live auto-watch, contact auto-detection, thermal GLB import, and 3D hotspot pins — or simulate the parametric assemblies below offline.",
                 ));
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        // Card 2: 1-Click AI Assistant MCP Registration
+        // Card 2: Parametric Thermal CAD Assembly Generators -> Kreate Live Push & KThermo Solve
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.subheading_or_strong(lang.pick(
-                "2. AI 코딩·설계 어시스턴트 MCP 서버 원클릭 등록 (kreate-mcp와 동시 사용 가능)",
-                "2. 1-Click MCP Server Registration (Works side-by-side with kreate-mcp)",
+                "2. 파라메트릭 열설계 3D CAD 어셈블리 생성기 (KThermo 해석 ↔ Kreate 즉시 생성)",
+                "2. Parametric Thermal CAD Assembly Generators (Simulate in KThermo ↔ Push to Kreate)",
+            ));
+            ui.add_space(4.0);
+            ui.columns(3, |cols| {
+                // Generator A: CPU Finned Heatsink
+                egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
+                    ui.strong(lang.pick("🔥 CPU 핀 방열판", "🔥 CPU Finned Heatsink"));
+                    ui.monospace(format!(
+                        "{} fins | H={:.0}mm | {:.0}W | {:?}",
+                        state.heatsink_params.fin_count,
+                        state.heatsink_params.fin_height_m * 1e3,
+                        state.heatsink_params.heat_load_w,
+                        state.heatsink_params.material
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(lang.pick("▶ 3D 해석", "▶ Solve 3D")).clicked() {
+                            state.scene_3d = ThermalScene3D::from_heatsink(&state.heatsink_params);
+                            let (mn, mx) = state.scene_3d.bounds();
+                            state.camera.fit_bounds(mn, mx);
+                            state.run_3d_solver();
+                            state.tab = WorkspaceTab::Thermal3D;
+                        }
+                        if ui
+                            .button(lang.pick("🚀 Kreate에 생성", "🚀 Push to Kreate"))
+                            .clicked()
+                        {
+                            if let Some(ep) = discover_kreate() {
+                                state.kreate_endpoint = Some(ep.clone());
+                                match push_heatsink_to_kreate(&ep, &state.heatsink_params) {
+                                    Ok(_) => {
+                                        state.status_toast =
+                                            "Kreate에 파라메트릭 방열판을 생성했습니다!".into();
+                                    }
+                                    Err(e) => state.status_toast = e,
+                                }
+                            } else {
+                                state.status_toast =
+                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                            }
+                        }
+                    });
+                });
+
+                // Generator B: EV Battery Module + Liquid Cold-Plate
+                egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+                    ui.strong(lang.pick(
+                        "⚡ EV 배터리 + 수냉 콜드플레이트",
+                        "⚡ EV Battery + Liquid Cold-Plate",
+                    ));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut state.battery_spec.rows)
+                                .range(1..=6)
+                                .prefix("행="),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut state.battery_spec.cols)
+                                .range(1..=6)
+                                .prefix("열="),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut state.battery_spec.heat_per_cell_w)
+                                .range(1.0..=50.0)
+                                .suffix("W/셀"),
+                        );
+                    });
+                    let mut cool_c = state.battery_spec.coolant_temp_k - 273.15;
+                    if ui
+                        .add(Slider::new(&mut cool_c, 5.0..=45.0).text(lang.pick("냉각수 °C", "Coolant °C")))
+                        .changed()
+                    {
+                        state.battery_spec.coolant_temp_k = cool_c + 273.15;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(lang.pick("▶ 3D 해석", "▶ Solve 3D")).clicked() {
+                            state.scene_3d =
+                                ThermalScene3D::from_battery_coldplate(&state.battery_spec);
+                            let (mn, mx) = state.scene_3d.bounds();
+                            state.camera.fit_bounds(mn, mx);
+                            state.run_3d_solver();
+                            state.tab = WorkspaceTab::Thermal3D;
+                        }
+                        if ui
+                            .button(lang.pick("🚀 Kreate에 생성", "🚀 Push to Kreate"))
+                            .clicked()
+                        {
+                            if let Some(ep) = discover_kreate() {
+                                state.kreate_endpoint = Some(ep.clone());
+                                match push_battery_coldplate_to_kreate(&ep, &state.battery_spec) {
+                                    Ok(_) => {
+                                        state.status_toast = format!(
+                                            "Kreate에 {}×{} 배터리 팩 + 수냉 콜드플레이트·매니폴드를 생성했습니다!",
+                                            state.battery_spec.rows, state.battery_spec.cols
+                                        );
+                                    }
+                                    Err(e) => state.status_toast = e,
+                                }
+                            } else {
+                                state.status_toast =
+                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                            }
+                        }
+                    });
+                });
+
+                // Generator C: Shell-and-Tube Heat Exchanger
+                egui::Frame::group(cols[2].style()).show(&mut cols[2], |ui| {
+                    ui.strong(lang.pick(
+                        "🔄 다관식 열교환기 (Shell & Tube)",
+                        "🔄 Shell-and-Tube Heat Exchanger",
+                    ));
+                    ui.monospace(format!(
+                        "Q={:.1} kW | A={:.1} m² | ε={:.0}%",
+                        state.hx_result.q_dot_w * 1e-3,
+                        state.hx_spec.area_m2,
+                        state.hx_result.effectiveness * 100.0
+                    ));
+                    ui.monospace(format!(
+                        "LMTD={:.1}K | Hot {:.0}°C→{:.0}°C",
+                        state.hx_result.lmtd_k,
+                        state.hx_spec.t_hot_in_k - 273.15,
+                        state.hx_result.t_hot_out_k - 273.15
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(lang.pick("📐 설계 탭 열기", "📐 Edit HX Spec"))
+                            .clicked()
+                        {
+                            state.tab = WorkspaceTab::PropsAndHx;
+                        }
+                        if ui
+                            .button(lang.pick("🚀 Kreate에 생성", "🚀 Push to Kreate"))
+                            .clicked()
+                        {
+                            if let Some(ep) = discover_kreate() {
+                                state.kreate_endpoint = Some(ep.clone());
+                                match push_heat_exchanger_to_kreate(
+                                    &ep,
+                                    &state.hx_spec,
+                                    &state.hx_result,
+                                ) {
+                                    Ok(_) => {
+                                        state.status_toast = format!(
+                                            "Kreate에 {:.1} kW 다관식 열교환기(쉘+7튜브+4노즐)를 생성했습니다!",
+                                            state.hx_result.q_dot_w * 1e-3
+                                        );
+                                    }
+                                    Err(e) => state.status_toast = e,
+                                }
+                            } else {
+                                state.status_toast =
+                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Card 3: 1-Click AI Assistant MCP Registration
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.subheading_or_strong(lang.pick(
+                "3. AI 코딩·설계 어시스턴트 MCP 서버 원클릭 등록 (kreate-mcp와 동시 사용 가능)",
+                "3. 1-Click MCP Server Registration (Works side-by-side with kreate-mcp)",
             ));
             let mcp_path = locate_sibling_mcp_binary()
                 .unwrap_or_else(|| PathBuf::from("kthermo-mcp"));
@@ -2706,8 +3275,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
 
             ui.add_space(6.0);
             ui.label(lang.pick(
-                "제공되는 14개 MCP 도구: fluid_state, estimate_convection, solve_cycle (9종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, pull_kreate_and_solve, push_heatsink_to_kreate, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
-                "14 MCP Tools: fluid_state, estimate_convection, solve_cycle (9 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, pull_kreate_and_solve, push_heatsink_to_kreate, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
+                "제공되는 19개 MCP 도구: fluid_state, estimate_convection, solve_cycle (9종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
+                "19 MCP Tools: fluid_state, estimate_convection, solve_cycle (9 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
             ));
         });
     });

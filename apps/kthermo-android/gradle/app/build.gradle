@@ -10,8 +10,8 @@ android {
         applicationId "com.knoxxr.kthermo"
         minSdk 26
         targetSdk 34
-        versionCode((System.getenv("KTHERMO_VERSION_CODE") ?: "3") as int)
-        versionName(System.getenv("KTHERMO_VERSION_NAME") ?: "0.3.0")
+        versionCode((System.getenv("KTHERMO_VERSION_CODE") ?: "4") as int)
+        versionName(System.getenv("KTHERMO_VERSION_NAME") ?: "0.4.0")
     }
 
     buildTypes {
