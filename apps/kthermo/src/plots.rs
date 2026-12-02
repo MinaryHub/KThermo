@@ -7,9 +7,11 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use kthermo_core::cycles::{CycleResult, CycleSweepResult};
+use kthermo_core::doe::DoeMatrixResult;
 use kthermo_core::fluids::FluidState;
+use kthermo_core::jedec::JedecThermalMetrics;
 use kthermo_core::psychrometrics::{psychro_rh_curve, HvacCoilResult};
-use kthermo_core::solver3d::{LineProfilePoint, TransientStepRecord};
+use kthermo_core::solver3d::{AuditVerdict, LineProfilePoint, TransientStepRecord};
 use kthermo_core::ColormapKind;
 
 use crate::i18n::Lang;
@@ -887,4 +889,179 @@ pub fn draw_line_profile_chart(
         FontId::monospace(9.5),
         Color32::from_rgb(148, 163, 184),
     );
+}
+
+/// Renders the JEDEC JESD51-12 Thermal Derating Curve `P_max(T_A)` with the current operating point marker.
+pub fn draw_jedec_derating_chart(ui: &mut Ui, jm: &JedecThermalMetrics, lang: Lang) {
+    if jm.derating_curve.len() < 2 {
+        return;
+    }
+    let desired = Vec2::new(ui.available_width().max(200.0), 135.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 6.0, Color32::from_rgb(14, 18, 28));
+    p.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgb(42, 52, 72)),
+        egui::StrokeKind::Inside,
+    );
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 42.0, rect.top() + 20.0),
+        Pos2::new(rect.right() - 12.0, rect.bottom() - 22.0),
+    );
+
+    let x_min = jm.derating_curve.first().unwrap().t_ambient_c;
+    let x_max = jm
+        .derating_curve
+        .last()
+        .unwrap()
+        .t_ambient_c
+        .max(x_min + 10.0);
+    let y_max = jm
+        .derating_curve
+        .iter()
+        .map(|q| q.p_max_w)
+        .fold(jm.power_w, f64::max)
+        .max(1.0)
+        * 1.12;
+    let map = |x: f64, y: f64| -> Pos2 {
+        let fx = ((x - x_min) / (x_max - x_min)).clamp(0.0, 1.0) as f32;
+        let fy = (y / y_max).clamp(0.0, 1.0) as f32;
+        Pos2::new(
+            plot.left() + fx * plot.width(),
+            plot.bottom() - fy * plot.height(),
+        )
+    };
+
+    for i in 0..=3 {
+        let f = i as f32 / 3.0;
+        let gy = plot.bottom() - f * plot.height();
+        p.line_segment(
+            [Pos2::new(plot.left(), gy), Pos2::new(plot.right(), gy)],
+            Stroke::new(1.0, Color32::from_rgb(26, 33, 48)),
+        );
+        p.text(
+            Pos2::new(plot.left() - 4.0, gy),
+            Align2::RIGHT_CENTER,
+            format!("{:.0}W", f as f64 * y_max),
+            FontId::monospace(8.8),
+            Color32::from_rgb(148, 163, 184),
+        );
+    }
+
+    let line: Vec<Pos2> = jm
+        .derating_curve
+        .iter()
+        .map(|q| map(q.t_ambient_c, q.p_max_w))
+        .collect();
+    p.add(egui::Shape::line(
+        line,
+        Stroke::new(2.2, Color32::from_rgb(56, 189, 248)),
+    ));
+
+    // Current operating point (T_A, P)
+    let op = map(jm.t_ambient_c, jm.power_w);
+    let op_col = if jm.power_w <= jm.p_max_at_ambient_w {
+        Color32::from_rgb(74, 222, 128)
+    } else {
+        Color32::from_rgb(248, 113, 113)
+    };
+    p.circle_filled(op, 4.5, op_col);
+    p.text(
+        Pos2::new(
+            (op.x + 6.0).min(plot.right() - 56.0),
+            (op.y - 8.0).max(plot.top() + 8.0),
+        ),
+        Align2::LEFT_CENTER,
+        format!("{:.0}W@{:.0}°C", jm.power_w, jm.t_ambient_c),
+        FontId::monospace(9.0),
+        op_col,
+    );
+
+    p.text(
+        Pos2::new(plot.left(), rect.top() + 9.0),
+        Align2::LEFT_CENTER,
+        lang.pick(
+            "JEDEC JESD51-12 전력 디레이팅 P_max(T_A)",
+            "JEDEC JESD51-12 Power Derating P_max(T_A)",
+        ),
+        FontId::proportional(10.2),
+        Color32::from_rgb(205, 218, 238),
+    );
+    p.text(
+        Pos2::new(plot.center().x, rect.bottom() - 8.0),
+        Align2::CENTER_CENTER,
+        format!("T_A: {:.0}°C → T_J,max {:.0}°C", x_min, x_max),
+        FontId::monospace(9.0),
+        Color32::from_rgb(148, 163, 184),
+    );
+}
+
+/// Renders a compact horizontal trade-off bar chart comparing Peak `T_max` across DOE scenarios.
+pub fn draw_doe_comparison_chart(ui: &mut Ui, doe: &DoeMatrixResult, lang: Lang) {
+    if doe.rows.is_empty() {
+        return;
+    }
+    let row_h = 20.0;
+    let h = 24.0 + doe.rows.len() as f32 * row_h + 8.0;
+    let desired = Vec2::new(ui.available_width().max(210.0), h);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 6.0, Color32::from_rgb(14, 18, 28));
+    p.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgb(42, 52, 72)),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        Pos2::new(rect.left() + 8.0, rect.top() + 10.0),
+        Align2::LEFT_CENTER,
+        lang.pick(
+            "DOE 시나리오별 최고온도 비교 (★=파레토 최적)",
+            "DOE Peak Temperature Comparison (★=Pareto)",
+        ),
+        FontId::proportional(10.2),
+        Color32::from_rgb(205, 218, 238),
+    );
+
+    let t_cap = doe.rows.iter().map(|r| r.t_max_c).fold(40.0_f64, f64::max) * 1.12;
+    let label_w = 108.0_f32;
+    let bar_x0 = rect.left() + label_w;
+    let max_bar_w = (rect.right() - bar_x0 - 54.0).max(40.0);
+
+    for (i, r) in doe.rows.iter().enumerate() {
+        let y0 = rect.top() + 22.0 + i as f32 * row_h;
+        let short_name: String = r.name.chars().take(15).collect();
+        p.text(
+            Pos2::new(rect.left() + 6.0, y0 + 8.0),
+            Align2::LEFT_CENTER,
+            short_name,
+            FontId::monospace(8.8),
+            Color32::from_rgb(190, 204, 224),
+        );
+        let frac = (r.t_max_c / t_cap.max(1.0)).clamp(0.05, 1.0) as f32;
+        let fill = match r.verdict {
+            AuditVerdict::Pass => Color32::from_rgb(34, 197, 94),
+            AuditVerdict::Marginal => Color32::from_rgb(245, 158, 11),
+            AuditVerdict::Fail => Color32::from_rgb(239, 68, 68),
+        };
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(bar_x0, y0 + 2.0),
+            Vec2::new(frac * max_bar_w, 13.0),
+        );
+        p.rect_filled(bar_rect, 3.0, fill);
+        p.text(
+            Pos2::new(bar_rect.right() + 4.0, y0 + 8.5),
+            Align2::LEFT_CENTER,
+            format!(
+                "{:.1}°C{}",
+                r.t_max_c,
+                if r.is_pareto_optimal { " ★" } else { "" }
+            ),
+            FontId::monospace(8.8),
+            Color32::from_rgb(230, 240, 252),
+        );
+    }
 }

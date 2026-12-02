@@ -13,6 +13,11 @@ use kthermo_core::cycles::{
     solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleResult, CycleSweepParam,
     CycleSweepResult,
 };
+use kthermo_core::doe::{
+    build_doe_template_scenarios, run_doe_matrix, DoeMatrixResult, DoeTemplate,
+};
+#[cfg(not(target_os = "android"))]
+use kthermo_core::doe::{export_doe_csv, export_doe_html};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind, FluidState,
 };
@@ -20,11 +25,13 @@ use kthermo_core::hx::{
     optimize_heatsink, solve_heat_exchanger, HeatExchangerResult, HeatExchangerSpec,
     HeatsinkParams, HxFlowArrangement,
 };
+#[cfg(not(target_os = "android"))]
+use kthermo_core::jedec::export_jedec_csv;
 use kthermo_core::materials::{SolidMaterial, SolidMaterialId};
 #[cfg(not(target_os = "android"))]
 use kthermo_core::mesh3d::export_thermal_glb;
 use kthermo_core::mesh3d::{
-    import_cad_mesh_with_unit, BatteryColdplateSpec, BodyPart, CadLengthUnit, FaceBoundaryKind,
+    import_cad_assembly_with_unit, BatteryColdplateSpec, BodyPart, CadLengthUnit, FaceBoundaryKind,
     FaceBoundaryPatch, FaceSide, HeatLoadProfile, ThermalPreset3D, ThermalProbe, ThermalScene3D,
     VolumeShape,
 };
@@ -50,8 +57,9 @@ use kthermo_kreate::bridge_client::{
 
 use crate::i18n::{CoolingEnvironmentPreset, Lang, UxLevel, WorkspaceTab};
 use crate::plots::{
-    draw_colorbar_overlay, draw_cycle_diagram, draw_exergy_bars, draw_line_profile_chart,
-    draw_parametric_sweep_chart, draw_psychrometric_chart, draw_transient_curve, DiagramKind,
+    draw_colorbar_overlay, draw_cycle_diagram, draw_doe_comparison_chart, draw_exergy_bars,
+    draw_jedec_derating_chart, draw_line_profile_chart, draw_parametric_sweep_chart,
+    draw_psychrometric_chart, draw_transient_curve, DiagramKind,
 };
 use crate::renderer3d::{FieldMode3D, OrbitCamera, SliceAxis};
 
@@ -100,13 +108,15 @@ pub struct AppState {
     pub new_bc_value: f64,
     pub new_bc_body_idx: usize,
 
-    // v0.5.0 Industrial Production UI state
+    // v0.5.0 / v0.6.0 Industrial Production UI state
     pub cad_import_unit: CadLengthUnit,
     pub transient_profile_idx: usize,
     pub line_profile_axis: usize,
     pub new_probe_name: String,
     pub new_probe_mm: [f32; 3],
     pub convergence_study: Option<MeshConvergenceStudy>,
+    pub doe_template: DoeTemplate,
+    pub doe_result: Option<DoeMatrixResult>,
 
     // Multi-touch tracking for Android / touchscreens
     pub active_touches: HashMap<u64, egui::Pos2>,
@@ -219,6 +229,8 @@ impl Default for AppState {
             new_probe_name: "TC_User".into(),
             new_probe_mm: [0.0, 0.0, 5.0],
             convergence_study: None,
+            doe_template: DoeTemplate::MaterialVsAirflow,
+            doe_result: None,
             active_touches: HashMap::new(),
             prev_pinch_dist: None,
             prev_pinch_center: None,
@@ -305,46 +317,71 @@ impl AppState {
     }
 
     pub fn load_mesh_file(&mut self, path: &std::path::Path) {
-        match import_cad_mesh_with_unit(path, self.cad_import_unit) {
-            Ok(imp) => {
-                let name = path
+        match import_cad_assembly_with_unit(path, self.cad_import_unit) {
+            Ok(asm) => {
+                let title = path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("ImportedMesh")
+                    .unwrap_or("ImportedCAD")
                     .to_string();
-                let (mn, mx) = imp.mesh.bounds();
-                let center = [
-                    0.5 * (mn[0] + mx[0]),
-                    0.5 * (mn[1] + mx[1]),
-                    0.5 * (mn[2] + mx[2]),
-                ];
+                let solid_count = asm.solids.len();
+                let mut bodies: Vec<BodyPart> = asm
+                    .solids
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let mat = infer_material_from_name(&s.name)
+                            .unwrap_or(SolidMaterialId::Aluminum6063);
+                        let is_die = s.name.to_ascii_lowercase().contains("die")
+                            || s.name.to_ascii_lowercase().contains("cpu")
+                            || s.name.to_ascii_lowercase().contains("chip")
+                            || s.name.to_ascii_lowercase().contains("cell");
+                        BodyPart {
+                            name: s.name,
+                            material: mat,
+                            mesh: s.mesh,
+                            shape: VolumeShape::CustomMesh,
+                            heat_power_w: if is_die || (solid_count == 1 && idx == 0) {
+                                45.0
+                            } else {
+                                0.0
+                            },
+                            fixed_temperature_k: None,
+                            custom_material: None,
+                            load_profile: HeatLoadProfile::Constant,
+                        }
+                    })
+                    .collect();
+                if bodies.iter().all(|b| b.heat_power_w <= 0.0) {
+                    if let Some(first) = bodies.first_mut() {
+                        first.heat_power_w = 45.0;
+                    }
+                }
                 self.scene_3d = ThermalScene3D {
-                    title: name.clone(),
-                    bodies: vec![BodyPart {
-                        name,
-                        material: SolidMaterialId::Aluminum6063,
-                        mesh: imp.mesh,
-                        shape: VolumeShape::CustomMesh,
-                        heat_power_w: 45.0,
-                        fixed_temperature_k: None,
-                        custom_material: None,
-                        load_profile: HeatLoadProfile::Constant,
-                    }],
-                    probes: vec![ThermalProbe {
-                        name: "TC1_Center".into(),
-                        pos_m: center,
-                    }],
+                    title,
+                    bodies,
                     ..ThermalScene3D::default()
                 };
-                self.convergence_study = None;
                 let (mn, mx) = self.scene_3d.bounds();
+                self.scene_3d.probes = vec![ThermalProbe {
+                    name: "TC1_Center".into(),
+                    pos_m: [
+                        0.5 * (mn[0] + mx[0]),
+                        0.5 * (mn[1] + mx[1]),
+                        0.5 * (mn[2] + mx[2]),
+                    ],
+                }];
+                self.convergence_study = None;
+                self.doe_result = None;
                 self.camera.fit_bounds(mn, mx);
                 self.run_3d_solver();
                 self.status_toast = format!(
-                    "CAD 메쉬 불러오기 완료 (적용 단위: {}, 스케일 ×{:.4}, 원본 최대치수 {:.1})",
-                    imp.applied_unit.label_ko(),
-                    imp.scale_factor,
-                    imp.raw_max_dim
+                    "{} 불러오기 완료 ({}개 솔리드 | 단위: {}, ×{:.4}, 원본 최대 {:.1})",
+                    asm.format.label(),
+                    solid_count,
+                    asm.applied_unit.label_ko(),
+                    asm.scale_factor,
+                    asm.raw_max_dim
                 );
             }
             Err(e) => self.status_toast = format!("{e}"),
@@ -964,6 +1001,7 @@ fn draw_thermal_3d_tab(
                                     let (mn, mx) = state.scene_3d.bounds();
                                     state.camera.fit_bounds(mn, mx);
                                     state.convergence_study = None;
+                                    state.doe_result = None;
                                     state.run_3d_solver();
                                 }
                             }
@@ -983,11 +1021,15 @@ fn draw_thermal_3d_tab(
 
                         #[cfg(not(target_os = "android"))]
                         if ui
-                            .button(lang.pick("📂 STL/OBJ 열기", "📂 Import STL/OBJ"))
+                            .button(lang.pick("📂 STEP/IGES/STL 열기", "📂 Import CAD/Mesh"))
+                            .on_hover_text(lang.pick(
+                                "ISO 10303 STEP(.step/.stp), IGES(.iges/.igs), STL, OBJ 3D 어셈블리를 직접 불러옵니다",
+                                "Imports ISO 10303 STEP (.step/.stp), IGES (.iges/.igs), STL, or OBJ assemblies",
+                            ))
                             .clicked()
                         {
                             if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("3D Mesh", &["stl", "obj"])
+                                .add_filter("CAD / 3D Mesh", &["step", "stp", "iges", "igs", "stl", "obj"])
                                 .pick_file()
                             {
                                 state.load_mesh_file(&path);
@@ -996,7 +1038,7 @@ fn draw_thermal_3d_tab(
 
                         #[cfg(target_os = "android")]
                         if ui
-                            .button(lang.pick("📂 STL/OBJ 열기", "📂 Import STL/OBJ"))
+                            .button(lang.pick("📂 STEP/IGES/STL 열기", "📂 Import CAD/Mesh"))
                             .clicked()
                         {
                             if !crate::android_bridge::request_open_mesh_file() {
@@ -2150,6 +2192,232 @@ fn draw_thermal_3d_tab(
                                     });
                             });
                         }
+
+                        // v0.6.0 IEC 60747-15 / JEDEC JESD51 Thermal Resistance & Psi_JT Report Card
+                        if let Some(ref jm) = sol.jedec_metrics {
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new(lang.pick(
+                                "◈ IEC/JEDEC JESD51 열저항 규격 (θ_JA · θ_JC · Ψ_JT)",
+                                "◈ IEC/JEDEC JESD51 Thermal Metrics (θ_JA · Ψ_JT)",
+                            ))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} | {}",
+                                        jm.environment_std, jm.qualified_grade
+                                    ))
+                                    .size(10.8)
+                                    .color(Color32::from_rgb(147, 197, 253)),
+                                );
+                                egui::Grid::new("jedec_metrics_grid")
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong("θ_JA");
+                                        ui.monospace(format!("{:.3} K/W", jm.theta_ja_k_w));
+                                        ui.strong("Ψ_JT");
+                                        ui.label(
+                                            RichText::new(format!("{:.3} K/W", jm.psi_jt_k_w))
+                                                .strong()
+                                                .color(Color32::from_rgb(252, 165, 110)),
+                                        );
+                                        ui.end_row();
+                                        ui.strong("θ_JC,top");
+                                        ui.monospace(format!("{:.3} K/W", jm.theta_jc_top_k_w));
+                                        ui.strong("Ψ_JB");
+                                        ui.monospace(format!("{:.3} K/W", jm.psi_jb_k_w));
+                                        ui.end_row();
+                                        ui.strong("θ_JB");
+                                        ui.monospace(format!("{:.3} K/W", jm.theta_jb_k_w));
+                                        ui.strong("P_max");
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.1} W ({:+.0}%)",
+                                                jm.p_max_at_ambient_w, jm.power_headroom_pct
+                                            ))
+                                            .strong()
+                                            .color(if jm.power_headroom_pct >= 0.0 {
+                                                Color32::from_rgb(110, 231, 183)
+                                            } else {
+                                                Color32::from_rgb(248, 113, 113)
+                                            }),
+                                        );
+                                        ui.end_row();
+                                    });
+                                ui.monospace(format!(
+                                    "T_J={:.1}°C | T_C,top={:.1}°C | T_B={:.1}°C",
+                                    jm.t_junction_c, jm.t_case_top_c, jm.t_board_c
+                                ));
+                                draw_jedec_derating_chart(ui, jm, lang);
+                                #[cfg(not(target_os = "android"))]
+                                if ui
+                                    .small_button(lang.pick(
+                                        "💾 JEDEC JESD51 CSV 저장",
+                                        "💾 Export JEDEC CSV",
+                                    ))
+                                    .clicked()
+                                {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_file_name("kthermo_jedec_jesd51.csv")
+                                        .add_filter("CSV", &["csv"])
+                                        .save_file()
+                                    {
+                                        match export_jedec_csv(&path, &state.scene_3d, jm) {
+                                            Ok(_) => {
+                                                state.status_toast = format!(
+                                                    "JEDEC JESD51 CSV 저장 완료: {}",
+                                                    path.display()
+                                                );
+                                            }
+                                            Err(e) => state.status_toast = format!("{e}"),
+                                        }
+                                    }
+                                }
+                            });
+                        }
+
+                        // v0.6.0 Multi-Scenario DOE Comparison Matrix (Parallel Rayon Solver)
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(lang.pick(
+                            "▤ 다중 시나리오 DOE 비교 매트릭스 (파레토 분석)",
+                            "▤ Multi-Scenario DOE Matrix (Pareto Trade-Off)",
+                        ))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                egui::ComboBox::from_id_salt("doe_template_combo")
+                                    .width(185.0)
+                                    .selected_text(lang.pick(
+                                        state.doe_template.label_ko(),
+                                        state.doe_template.label_en(),
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for t in DoeTemplate::ALL {
+                                            ui.selectable_value(
+                                                &mut state.doe_template,
+                                                t,
+                                                lang.pick(t.label_ko(), t.label_en()),
+                                            );
+                                        }
+                                    });
+                                if ui
+                                    .button(lang.pick("▶ DOE 실행", "▶ Run DOE"))
+                                    .clicked()
+                                {
+                                    let scenarios = build_doe_template_scenarios(
+                                        &state.scene_3d,
+                                        state.doe_template,
+                                    );
+                                    match run_doe_matrix(
+                                        &state.scene_3d,
+                                        state.doe_template.label_en(),
+                                        &scenarios,
+                                        22,
+                                    ) {
+                                        Ok(res) => {
+                                            state.status_toast = lang
+                                                .pick(&res.summary_ko, &res.summary_en)
+                                                .to_string();
+                                            state.doe_result = Some(res);
+                                        }
+                                        Err(e) => {
+                                            state.status_toast = format!("DOE 실행 오류: {e}");
+                                        }
+                                    }
+                                }
+                            });
+                            if let Some(ref doe) = state.doe_result.clone() {
+                                ui.label(
+                                    RichText::new(lang.pick(&doe.summary_ko, &doe.summary_en))
+                                        .size(10.8)
+                                        .strong()
+                                        .color(Color32::from_rgb(147, 197, 253)),
+                                );
+                                draw_doe_comparison_chart(ui, doe, lang);
+                                egui::Grid::new("doe_matrix_grid")
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong(lang.pick("시나리오", "Case"));
+                                        ui.strong("T_max");
+                                        ui.strong("θ_JA");
+                                        ui.strong(lang.pick("판정", "Audit"));
+                                        ui.end_row();
+                                        for r in &doe.rows {
+                                            ui.monospace(format!(
+                                                "{}{}",
+                                                r.name,
+                                                if r.is_pareto_optimal { " ★" } else { "" }
+                                            ));
+                                            ui.monospace(format!("{:.1}°C", r.t_max_c));
+                                            ui.monospace(
+                                                r.r_theta_ja_k_w
+                                                    .map(|v| format!("{v:.2}"))
+                                                    .unwrap_or_else(|| "-".into()),
+                                            );
+                                            let v_col = match r.verdict {
+                                                AuditVerdict::Pass => {
+                                                    Color32::from_rgb(74, 222, 128)
+                                                }
+                                                AuditVerdict::Marginal => {
+                                                    Color32::from_rgb(250, 204, 21)
+                                                }
+                                                AuditVerdict::Fail => {
+                                                    Color32::from_rgb(248, 113, 113)
+                                                }
+                                            };
+                                            ui.label(
+                                                RichText::new(r.verdict.label_en())
+                                                    .strong()
+                                                    .color(v_col),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                                #[cfg(not(target_os = "android"))]
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .small_button(lang.pick("💾 DOE HTML 보고서", "💾 DOE HTML"))
+                                        .clicked()
+                                    {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_file_name("kthermo_doe_report.html")
+                                            .add_filter("HTML", &["html"])
+                                            .save_file()
+                                        {
+                                            match export_doe_html(&path, doe) {
+                                                Ok(_) => {
+                                                    state.status_toast = format!(
+                                                        "DOE HTML 보고서 저장: {}",
+                                                        path.display()
+                                                    );
+                                                }
+                                                Err(e) => state.status_toast = format!("{e}"),
+                                            }
+                                        }
+                                    }
+                                    if ui
+                                        .small_button(lang.pick("💾 DOE CSV 저장", "💾 DOE CSV"))
+                                        .clicked()
+                                    {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_file_name("kthermo_doe_matrix.csv")
+                                            .add_filter("CSV", &["csv"])
+                                            .save_file()
+                                        {
+                                            match export_doe_csv(&path, doe) {
+                                                Ok(_) => {
+                                                    state.status_toast = format!(
+                                                        "DOE CSV 저장: {}",
+                                                        path.display()
+                                                    );
+                                                }
+                                                Err(e) => state.status_toast = format!("{e}"),
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        });
 
                         if state.ux_level == UxLevel::Expert {
                             ui.add_space(4.0);
@@ -3670,8 +3938,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
 
             ui.add_space(6.0);
             ui.label(lang.pick(
-                "제공되는 22개 MCP 도구: fluid_state, estimate_convection, solve_cycle (9종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
-                "22 MCP Tools: fluid_state, estimate_convection, solve_cycle (9 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
+                "제공되는 25개 MCP 도구: fluid_state, estimate_convection, solve_cycle (9종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, import_cad_inspect (STEP/IGES/STL/OBJ), run_doe_matrix, jedec_thermal_report (JESD51), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
+                "25 MCP Tools: fluid_state, estimate_convection, solve_cycle (9 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, import_cad_inspect (STEP/IGES/STL/OBJ), run_doe_matrix, jedec_thermal_report (JESD51), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
             ));
         });
     });

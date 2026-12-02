@@ -6,12 +6,17 @@ use std::path::Path;
 use serde_json::json;
 
 use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind};
+use kthermo_core::doe::{
+    build_doe_template_scenarios, export_doe_csv, export_doe_html, run_doe_matrix, DoeTemplate,
+};
 use kthermo_core::fluids::{state_pt, FluidKind};
 use kthermo_core::hx::{
     optimize_heatsink, solve_heat_exchanger, HeatExchangerSpec, HeatsinkParams,
 };
+use kthermo_core::jedec::export_jedec_csv;
 use kthermo_core::mesh3d::{
-    export_thermal_glb, BatteryColdplateSpec, ThermalPreset3D, ThermalScene3D,
+    export_thermal_glb, import_cad_assembly_with_unit, BatteryColdplateSpec, CadLengthUnit,
+    ThermalPreset3D, ThermalScene3D,
 };
 use kthermo_core::psychrometrics::{psychro_from_tdb_rh, solve_hvac_coil};
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
@@ -37,6 +42,12 @@ fn print_help() {
                         [--contact-r 2.5e-5] [--html report.html] [--csv report.csv]
                                                   3D 유한체적 열전달·CFD 해석 및 GLB/HTML/CSV 내보내기
   kthermo-cli convergence [Cpu|Battery|Pipe|Pcb]  ASME V&V 20 다중 격자 수렴성 검증(GCI & 리처드슨 외삽)
+  kthermo-cli doe [Cpu|Battery|Pipe|Pcb] [MaterialAirflow|Tim|Power|Ambient] [--html out.html] [--csv out.csv]
+                                                  다중 시나리오 DOE 병렬 비교 매트릭스 및 파레토 최적화
+  kthermo-cli jedec [Cpu|Battery|Pcb] [--csv jedec.csv]
+                                                  IEC 60747-15 / JEDEC JESD51 열저항(θ_JA, θ_JC, θ_JB, Ψ_JT, Ψ_JB)
+  kthermo-cli cad-inspect <file.step|stp|iges|igs|stl|obj>
+                                                  STEP/IGES/STL/OBJ CAD 어셈블리 단위·솔리드·삼각형 검사
   kthermo-cli kreate-heatsink [W_watts]           실행 중인 Kreate에 최적 방열판 3D 모델 생성
   kthermo-cli kreate-battery [rows] [cols] [W]    실행 중인 Kreate에 EV 배터리+수냉 콜드플레이트 생성
   kthermo-cli kreate-hx                           실행 중인 Kreate에 다관식 열교환기 3D 어셈블리 생성
@@ -359,6 +370,116 @@ fn main() -> anyhow::Result<()> {
             let scene = ThermalScene3D::from_preset(preset);
             let study = run_mesh_convergence_study(&scene, &[20, 30, 42])?;
             println!("{}", serde_json::to_string_pretty(&study)?);
+        }
+        "doe" => {
+            let preset = match args
+                .get(1)
+                .filter(|s| !s.starts_with("--"))
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+                .unwrap_or("cpu")
+            {
+                "battery" => ThermalPreset3D::BatteryPackCooling,
+                "pipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "pcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let tpl_str = args
+                .get(2)
+                .filter(|s| !s.starts_with("--"))
+                .map(String::as_str)
+                .unwrap_or("MaterialAirflow");
+            let tpl = DoeTemplate::from_name(tpl_str);
+            let scene = ThermalScene3D::from_preset(preset);
+            let scenarios = build_doe_template_scenarios(&scene, tpl);
+            let doe = run_doe_matrix(&scene, tpl.label_en(), &scenarios, 22)?;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--html" => {
+                        if let Some(p) = args.get(i + 1) {
+                            export_doe_html(Path::new(p), &doe)?;
+                            i += 1;
+                        }
+                    }
+                    "--csv" => {
+                        if let Some(p) = args.get(i + 1) {
+                            export_doe_csv(Path::new(p), &doe)?;
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            println!("{}", serde_json::to_string_pretty(&doe)?);
+        }
+        "jedec" => {
+            let preset = match args
+                .get(1)
+                .filter(|s| !s.starts_with("--"))
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+                .unwrap_or("cpu")
+            {
+                "battery" => ThermalPreset3D::BatteryPackCooling,
+                "pcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let scene = ThermalScene3D::from_preset(preset);
+            let sol = solve_thermal_3d(&scene)?;
+            let Some(jm) = sol.jedec_metrics.as_ref() else {
+                anyhow::bail!("발열체가 없어 JEDEC JESD51 열저항을 산출할 수 없습니다");
+            };
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--csv" {
+                    if let Some(p) = args.get(i + 1) {
+                        export_jedec_csv(Path::new(p), &scene, jm)?;
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            println!("{}", serde_json::to_string_pretty(jm)?);
+        }
+        "cad-inspect" => {
+            let Some(path_str) = args.get(1) else {
+                anyhow::bail!(
+                    "검사할 CAD 파일 경로를 지정하세요 (.step/.stp/.iges/.igs/.stl/.obj)"
+                );
+            };
+            let asm =
+                import_cad_assembly_with_unit(Path::new(path_str), CadLengthUnit::AutoDetect)?;
+            let solids_info: Vec<_> = asm
+                .solids
+                .iter()
+                .map(|s| {
+                    let (mn, mx) = s.mesh.bounds();
+                    json!({
+                        "name": s.name,
+                        "vertices": s.mesh.positions.len(),
+                        "triangles": s.mesh.indices.len(),
+                        "size_mm": [
+                            (mx[0] - mn[0]) * 1e3,
+                            (mx[1] - mn[1]) * 1e3,
+                            (mx[2] - mn[2]) * 1e3
+                        ]
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "format": asm.format.label(),
+                    "applied_unit": asm.applied_unit.label_en(),
+                    "scale_factor": asm.scale_factor,
+                    "raw_max_dim": asm.raw_max_dim,
+                    "entity_count": asm.entity_count,
+                    "solid_count": asm.solids.len(),
+                    "solids": solids_info
+                }))?
+            );
         }
         _ => print_help(),
     }

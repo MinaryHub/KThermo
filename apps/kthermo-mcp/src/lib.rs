@@ -1,4 +1,4 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 //! `kthermo-mcp`: Model Context Protocol (MCP) server for KThermo + Kreate bidirectional thermal engineering.
 //!
 //! Works in **two seamless modes**:
@@ -15,6 +15,9 @@ use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::cycles::{
     solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleSweepParam,
 };
+use kthermo_core::doe::{
+    build_doe_template_scenarios, export_doe_csv, export_doe_html, run_doe_matrix, DoeTemplate,
+};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind,
 };
@@ -22,9 +25,10 @@ use kthermo_core::hx::{
     evaluate_heatsink, optimize_heatsink, solve_heat_exchanger, HeatExchangerSpec, HeatsinkParams,
     HxFlowArrangement,
 };
+use kthermo_core::jedec::export_jedec_csv;
 use kthermo_core::materials::{SolidMaterial, SolidMaterialId};
 use kthermo_core::mesh3d::{
-    export_thermal_glb, export_thermal_obj, import_cad_mesh_with_unit, BatteryColdplateSpec,
+    export_thermal_glb, export_thermal_obj, import_cad_assembly_with_unit, BatteryColdplateSpec,
     BodyPart, CadLengthUnit, FaceBoundaryKind, FaceBoundaryPatch, FaceSide, HeatLoadProfile,
     ThermalPreset3D, ThermalProbe, ThermalScene3D, VolumeShape,
 };
@@ -38,6 +42,7 @@ use kthermo_core::solver3d::{
     solve_thermal_3d,
 };
 use kthermo_core::ColormapKind;
+use kthermo_kreate::bridge_client::infer_material_from_name;
 use kthermo_kreate::bridge_client::{
     capture_kreate_viewport, contacts_to_thermal_interfaces, detect_kreate_contacts,
     discover_kreate, pull_bodies_from_kreate, push_battery_coldplate_to_kreate,
@@ -447,6 +452,64 @@ pub fn tools() -> Value {
                     "enable_cfd": { "type": "boolean", "default": false },
                     "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
                     "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "default": 32 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "import_cad_inspect",
+            "description": "Parses an ISO-10303 STEP (.step/.stp), IGES (.iges/.igs), STL, or OBJ CAD file, auto-detects embedded length units & multi-body solids, reports triangle counts/bounding dimensions, and optionally runs a 3D thermal solve.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to .step/.stp/.iges/.igs/.stl/.obj file" },
+                    "cad_unit": { "type": "string", "enum": ["AutoDetect", "mm", "m", "in"], "default": "AutoDetect" },
+                    "solve_thermal": { "type": "boolean", "default": false },
+                    "heat_power_w": { "type": "number", "default": 45.0 },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "default": 28 }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "run_doe_matrix",
+            "description": "Runs a parallel Multi-Scenario Design-of-Experiments (DOE) comparison matrix (MaterialVsAirflow, TimSensitivity, PowerLoadSweep, or AmbientMarginSweep), flags Pareto-optimal designs, and optionally exports CSV & HTML trade-off reports.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"],
+                        "default": "CpuFinnedHeatsink"
+                    },
+                    "template": {
+                        "type": "string",
+                        "enum": ["MaterialVsAirflow", "TimSensitivity", "PowerLoadSweep", "AmbientMarginSweep"],
+                        "default": "MaterialVsAirflow"
+                    },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 44, "default": 22 },
+                    "csv_path": { "type": "string", "description": "Optional output path for DOE comparison CSV" },
+                    "html_path": { "type": "string", "description": "Optional output path for DOE SVG HTML report" }
+                }
+            }
+        },
+        {
+            "name": "jedec_thermal_report",
+            "description": "Extracts IEC 60747-15 / JEDEC JESD51 semiconductor thermal metrics (theta_JA, theta_JC_top, theta_JB, Psi_JT, Psi_JB, P_max, AEC-Q100 grade, and thermal derating curve P_max(T_A)) and optionally exports a compliance CSV.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "MultiChipPcb"],
+                        "default": "CpuFinnedHeatsink"
+                    },
+                    "heat_power_w": { "type": "number", "description": "Optional die power override [W]" },
+                    "t_ambient_c": { "type": "number", "description": "Optional ambient temperature override [°C]" },
+                    "enable_cfd": { "type": "boolean", "default": false },
+                    "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "default": 32 },
+                    "csv_path": { "type": "string", "description": "Optional output path for JEDEC compliance CSV" }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -1176,9 +1239,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     "in" | "inch" | "Inches" => CadLengthUnit::Inches,
                     _ => CadLengthUnit::AutoDetect,
                 };
-                let imp = import_cad_mesh_with_unit(Path::new(path_str), cad_unit)
+                let asm = import_cad_assembly_with_unit(Path::new(path_str), cad_unit)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
-                let mat = args
+                let default_mat = args
                     .get("material")
                     .and_then(Value::as_str)
                     .and_then(SolidMaterialId::from_name)
@@ -1187,18 +1250,37 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     .get("heat_power_w")
                     .and_then(Value::as_f64)
                     .unwrap_or(45.0);
+                let mut bodies: Vec<BodyPart> = asm
+                    .solids
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let mat = if idx == 0 {
+                            default_mat
+                        } else {
+                            infer_material_from_name(&s.name).unwrap_or(default_mat)
+                        };
+                        BodyPart {
+                            name: s.name,
+                            material: mat,
+                            mesh: s.mesh,
+                            shape: VolumeShape::CustomMesh,
+                            heat_power_w: if idx == 0 { q } else { 0.0 },
+                            fixed_temperature_k: None,
+                            custom_material: None,
+                            load_profile: HeatLoadProfile::Constant,
+                        }
+                    })
+                    .collect();
+                if bodies.is_empty() {
+                    return fail("CAD 파일에 유효한 솔리드가 없습니다".into());
+                }
+                if bodies.iter().all(|b| b.heat_power_w <= 0.0) {
+                    bodies[0].heat_power_w = q;
+                }
                 ThermalScene3D {
                     title: path_str.to_string(),
-                    bodies: vec![BodyPart {
-                        name: "Imported_CAD_Part".into(),
-                        material: mat,
-                        mesh: imp.mesh,
-                        shape: VolumeShape::CustomMesh,
-                        heat_power_w: q,
-                        fixed_temperature_k: None,
-                        custom_material: None,
-                        load_profile: HeatLoadProfile::Constant,
-                    }],
+                    bodies,
                     ..ThermalScene3D::default()
                 }
             } else {
@@ -1334,6 +1416,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "bodies": sol.body_summaries,
                 "probe_readings": sol.probe_readings,
                 "spec_audit": sol.spec_audit,
+                "jedec_metrics": sol.jedec_metrics,
                 "transient_frame_count": sol.transient_frames.len(),
                 "cfd_result": sol.cfd_result.as_ref().map(|c| json!({
                     "fluid": c.fluid.label_en(),
@@ -1962,6 +2045,170 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "diagnosis_en": sol.diagnosis_en
             }))
         }
+        "import_cad_inspect" => {
+            let Some(path_str) = args.get("path").and_then(Value::as_str) else {
+                return fail("missing required parameter `path`".into());
+            };
+            let cad_unit = match args
+                .get("cad_unit")
+                .and_then(Value::as_str)
+                .unwrap_or("AutoDetect")
+            {
+                "mm" | "Millimeters" => CadLengthUnit::Millimeters,
+                "m" | "Meters" => CadLengthUnit::Meters,
+                "in" | "inch" | "Inches" => CadLengthUnit::Inches,
+                _ => CadLengthUnit::AutoDetect,
+            };
+            let asm = import_cad_assembly_with_unit(Path::new(path_str), cad_unit)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let solids_meta: Vec<Value> = asm
+                .solids
+                .iter()
+                .map(|s| {
+                    let (mn, mx) = s.mesh.bounds();
+                    json!({
+                        "name": s.name,
+                        "vertices": s.mesh.positions.len(),
+                        "triangles": s.mesh.indices.len(),
+                        "size_mm": [
+                            (mx[0] - mn[0]) * 1e3,
+                            (mx[1] - mn[1]) * 1e3,
+                            (mx[2] - mn[2]) * 1e3
+                        ]
+                    })
+                })
+                .collect();
+            let solve_now = args
+                .get("solve_thermal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let thermal_summary = if solve_now {
+                let q = args
+                    .get("heat_power_w")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(45.0);
+                let res = args
+                    .get("grid_resolution")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(28) as usize;
+                let bodies: Vec<BodyPart> = asm
+                    .solids
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, s)| BodyPart {
+                        material: infer_material_from_name(&s.name)
+                            .unwrap_or(SolidMaterialId::Aluminum6063),
+                        name: s.name,
+                        mesh: s.mesh,
+                        shape: VolumeShape::CustomMesh,
+                        heat_power_w: if i == 0 { q } else { 0.0 },
+                        fixed_temperature_k: None,
+                        custom_material: None,
+                        load_profile: HeatLoadProfile::Constant,
+                    })
+                    .collect();
+                let scene = ThermalScene3D {
+                    title: path_str.to_string(),
+                    bodies,
+                    grid_resolution: res.clamp(16, 64),
+                    ..ThermalScene3D::default()
+                };
+                let sol = solve_thermal_3d(&scene)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+                Some(json!({
+                    "t_max_celsius": sol.t_max_k - 273.15,
+                    "r_theta_ja_k_w": sol.r_theta_ja_k_w,
+                    "spec_audit": sol.spec_audit,
+                    "jedec_metrics": sol.jedec_metrics
+                }))
+            } else {
+                None
+            };
+            text_ok(json!({
+                "format": asm.format.label(),
+                "applied_unit": asm.applied_unit.label_en(),
+                "scale_factor": asm.scale_factor,
+                "raw_max_dim": asm.raw_max_dim,
+                "entity_count": asm.entity_count,
+                "solid_count": solids_meta.len(),
+                "solids": solids_meta,
+                "thermal_result": thermal_summary
+            }))
+        }
+        "run_doe_matrix" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let tpl = DoeTemplate::from_name(
+                args.get("template")
+                    .and_then(Value::as_str)
+                    .unwrap_or("MaterialVsAirflow"),
+            );
+            let res = args
+                .get("grid_resolution")
+                .and_then(Value::as_u64)
+                .unwrap_or(22) as usize;
+            let scene = ThermalScene3D::from_preset(preset);
+            let scenarios = build_doe_template_scenarios(&scene, tpl);
+            let doe = run_doe_matrix(&scene, tpl.label_en(), &scenarios, res)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            if let Some(p) = args.get("csv_path").and_then(Value::as_str) {
+                export_doe_csv(Path::new(p), &doe)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            }
+            if let Some(p) = args.get("html_path").and_then(Value::as_str) {
+                export_doe_html(Path::new(p), &doe)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            }
+            text_ok(serde_json::to_value(&doe).unwrap_or_default())
+        }
+        "jedec_thermal_report" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let mut scene = ThermalScene3D::from_preset(preset);
+            if let Some(res) = args.get("grid_resolution").and_then(Value::as_u64) {
+                scene.grid_resolution = (res as usize).clamp(16, 64);
+            }
+            if let Some(q) = args.get("heat_power_w").and_then(Value::as_f64) {
+                if let Some(src) = scene.bodies.iter_mut().find(|b| b.heat_power_w > 0.0) {
+                    src.heat_power_w = q.max(0.1);
+                }
+            }
+            if let Some(ta) = args.get("t_ambient_c").and_then(Value::as_f64) {
+                scene.t_ambient_k = ta + 273.15;
+                scene.cfd.t_inlet_k = scene.t_ambient_k;
+            }
+            if let Some(v) = args.get("enable_cfd").and_then(Value::as_bool) {
+                scene.cfd.enabled = v;
+            }
+            if let Some(v) = args.get("cfd_velocity_m_s").and_then(Value::as_f64) {
+                scene.cfd.inlet_velocity_m_s = v;
+            }
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let Some(jm) = sol.jedec_metrics.as_ref() else {
+                return fail("발열 부품이 없어 JEDEC 열저항을 계산할 수 없습니다".into());
+            };
+            if let Some(p) = args.get("csv_path").and_then(Value::as_str) {
+                export_jedec_csv(Path::new(p), &scene, jm)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            }
+            text_ok(serde_json::to_value(jm).unwrap_or_default())
+        }
         unknown => Err(ProtocolOrToolErr::UnknownTool(unknown.to_string())),
     }
 }
@@ -1987,7 +2234,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 22);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -2011,6 +2258,7 @@ mod tests {
         assert!(txt.contains("pressure_drop_pa"));
         assert!(txt.contains("spec_audit"));
         assert!(txt.contains("probe_readings"));
+        assert!(txt.contains("jedec_metrics"));
 
         let psy = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -2104,5 +2352,41 @@ mod tests {
         let audit_txt = audit["result"]["content"][0]["text"].as_str().unwrap();
         assert!(audit_txt.contains("spec_audit"));
         assert!(audit_txt.contains("min_stress_fos"));
+
+        let doe = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "run_doe_matrix",
+                "arguments": {
+                    "preset": "CpuFinnedHeatsink",
+                    "template": "TimSensitivity",
+                    "grid_resolution": 18
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(doe["result"]["isError"], false);
+        let doe_txt = doe["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(doe_txt.contains("is_pareto_optimal"));
+
+        let jedec = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "jedec_thermal_report",
+                "arguments": {
+                    "preset": "MultiChipPcb",
+                    "grid_resolution": 20
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(jedec["result"]["isError"], false);
+        let jedec_txt = jedec["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(jedec_txt.contains("psi_jt_k_w"));
+        assert!(jedec_txt.contains("derating_curve"));
     }
 }

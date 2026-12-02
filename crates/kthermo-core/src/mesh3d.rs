@@ -1093,62 +1093,129 @@ impl ThermalScene3D {
     }
 }
 
-/// Parses Wavefront `.obj` or ASCII/Binary `.stl` with explicit or auto-detected CAD length unit scaling.
-pub fn import_cad_mesh_with_unit(
+/// Multi-body CAD assembly import result (supports `.stl`, `.obj`, `.step`/`.stp`, `.iges`/`.igs`).
+#[derive(Clone, Debug)]
+pub struct CadAssemblyImportResult {
+    pub format: crate::cad_step_iges::CadFormat,
+    pub solids: Vec<crate::cad_step_iges::ImportedCadSolid>,
+    pub applied_unit: CadLengthUnit,
+    pub scale_factor: f32,
+    pub raw_max_dim: f32,
+    pub entity_count: usize,
+}
+
+/// Parses `.obj`, ASCII/Binary `.stl`, ISO-10303 `.step`/`.stp`, or `.iges`/`.igs` into one or more
+/// named solid meshes, applying either explicit or auto-detected (metadata + bounding-box) length units.
+pub fn import_cad_assembly_with_unit(
     path: &Path,
     unit: CadLengthUnit,
-) -> anyhow::Result<CadImportResult> {
+) -> anyhow::Result<CadAssemblyImportResult> {
     let bytes = std::fs::read(path)?;
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let mut mesh = match ext.as_str() {
-        "obj" => parse_obj(&String::from_utf8_lossy(&bytes))?,
-        "stl" => parse_stl(&bytes)?,
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ImportedPart")
+        .to_string();
+
+    let mut parsed = match ext.as_str() {
+        "obj" => crate::cad_step_iges::ParsedCadAssembly {
+            format: crate::cad_step_iges::CadFormat::Obj,
+            detected_unit: None,
+            solids: vec![crate::cad_step_iges::ImportedCadSolid {
+                name: stem,
+                mesh: parse_obj(&String::from_utf8_lossy(&bytes))?,
+            }],
+            entity_count: 1,
+        },
+        "stl" => crate::cad_step_iges::ParsedCadAssembly {
+            format: crate::cad_step_iges::CadFormat::Stl,
+            detected_unit: None,
+            solids: vec![crate::cad_step_iges::ImportedCadSolid {
+                name: stem,
+                mesh: parse_stl(&bytes)?,
+            }],
+            entity_count: 1,
+        },
+        "step" | "stp" => crate::cad_step_iges::parse_step(&String::from_utf8_lossy(&bytes))?,
+        "iges" | "igs" => crate::cad_step_iges::parse_iges(&String::from_utf8_lossy(&bytes))?,
         _ => anyhow::bail!(
-            "지원하지 않는 메쉬 포맷입니다 (.obj 또는 .stl 지원): {}",
+            "지원하지 않는 CAD/메쉬 포맷입니다 (.stl, .obj, .step/.stp, .iges/.igs 지원): {}",
             path.display()
         ),
     };
-    let (mn, mx) = mesh.bounds();
-    let raw_max_dim = (mx[0] - mn[0])
-        .max(mx[1] - mn[1])
-        .max(mx[2] - mn[2])
-        .max(0.0);
+
+    let mut mn = Vec3::splat(f32::INFINITY);
+    let mut mx = Vec3::splat(f32::NEG_INFINITY);
+    for s in &parsed.solids {
+        let (b0, b1) = s.mesh.bounds();
+        mn = mn.min(Vec3::from_array(b0));
+        mx = mx.max(Vec3::from_array(b1));
+    }
+    let raw_max_dim = (mx.x - mn.x).max(mx.y - mn.y).max(mx.z - mn.z).max(0.0);
 
     let (applied_unit, scale_factor) = match unit {
         CadLengthUnit::Meters => (CadLengthUnit::Meters, 1.0_f32),
         CadLengthUnit::Millimeters => (CadLengthUnit::Millimeters, 0.001_f32),
         CadLengthUnit::Inches => (CadLengthUnit::Inches, 0.0254_f32),
-        CadLengthUnit::AutoDetect => {
-            if raw_max_dim > 5.0 {
-                // Most mechanical CAD tools export STL/OBJ in millimetres (e.g. 80 mm heatsink -> 80.0)
-                (CadLengthUnit::Millimeters, 0.001_f32)
-            } else {
-                (CadLengthUnit::Meters, 1.0_f32)
+        CadLengthUnit::AutoDetect => match parsed.detected_unit {
+            Some(CadLengthUnit::Millimeters) => (CadLengthUnit::Millimeters, 0.001_f32),
+            Some(CadLengthUnit::Inches) => (CadLengthUnit::Inches, 0.0254_f32),
+            Some(CadLengthUnit::Meters) => (CadLengthUnit::Meters, 1.0_f32),
+            _ => {
+                if raw_max_dim > 5.0 {
+                    // Most mechanical CAD tools export in millimetres (e.g. 80 mm heatsink -> 80.0)
+                    (CadLengthUnit::Millimeters, 0.001_f32)
+                } else {
+                    (CadLengthUnit::Meters, 1.0_f32)
+                }
             }
-        }
+        },
     };
 
     if (scale_factor - 1.0).abs() > 1e-6 {
-        for p in &mut mesh.positions {
-            p[0] *= scale_factor;
-            p[1] *= scale_factor;
-            p[2] *= scale_factor;
+        for s in &mut parsed.solids {
+            for p in &mut s.mesh.positions {
+                p[0] *= scale_factor;
+                p[1] *= scale_factor;
+                p[2] *= scale_factor;
+            }
         }
     }
 
-    Ok(CadImportResult {
-        mesh,
+    Ok(CadAssemblyImportResult {
+        format: parsed.format,
+        solids: parsed.solids,
         applied_unit,
         scale_factor,
         raw_max_dim,
+        entity_count: parsed.entity_count,
     })
 }
 
-/// Parses Wavefront `.obj` or ASCII/Binary `.stl` from bytes (auto-detecting mm vs m units).
+/// Parses `.obj`, `.stl`, `.step`/`.stp`, or `.iges`/`.igs` into a combined `TriMesh` with unit scaling.
+pub fn import_cad_mesh_with_unit(
+    path: &Path,
+    unit: CadLengthUnit,
+) -> anyhow::Result<CadImportResult> {
+    let asm = import_cad_assembly_with_unit(path, unit)?;
+    let mut combined = TriMesh::new();
+    for s in &asm.solids {
+        combined.append(&s.mesh);
+    }
+    Ok(CadImportResult {
+        mesh: combined,
+        applied_unit: asm.applied_unit,
+        scale_factor: asm.scale_factor,
+        raw_max_dim: asm.raw_max_dim,
+    })
+}
+
+/// Parses `.obj`, `.stl`, `.step`/`.stp`, or `.iges`/`.igs` (auto-detecting embedded CAD unit or mm vs m).
 pub fn import_cad_mesh(path: &Path) -> anyhow::Result<TriMesh> {
     Ok(import_cad_mesh_with_unit(path, CadLengthUnit::AutoDetect)?.mesh)
 }

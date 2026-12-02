@@ -180,6 +180,37 @@ pub fn generate_thermal_csv(scene: &ThermalScene3D, sol: &ThermalSolution3D) -> 
         );
     }
 
+    if let Some(ref jm) = sol.jedec_metrics {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "JEDEC_Standard,Metric,Value,Unit");
+        let _ = writeln!(
+            out,
+            "JESD51-1,SourceDie,{},",
+            escape_csv(&jm.source_body_name)
+        );
+        let _ = writeln!(
+            out,
+            "JESD51-2A,Environment,{},",
+            escape_csv(&jm.environment_std)
+        );
+        let _ = writeln!(
+            out,
+            "AEC-Q100,QualifiedGrade,{},",
+            escape_csv(&jm.qualified_grade)
+        );
+        let _ = writeln!(out, "JESD51-2A,Theta_JA,{:.4},K/W", jm.theta_ja_k_w);
+        let _ = writeln!(out, "JESD51-14,Theta_JC_top,{:.4},K/W", jm.theta_jc_top_k_w);
+        let _ = writeln!(out, "JESD51-8,Theta_JB,{:.4},K/W", jm.theta_jb_k_w);
+        let _ = writeln!(out, "JESD51-2A,Psi_JT,{:.4},K/W", jm.psi_jt_k_w);
+        let _ = writeln!(out, "JESD51-6,Psi_JB,{:.4},K/W", jm.psi_jb_k_w);
+        let _ = writeln!(out, "JESD51-12,P_max_at_TA,{:.3},W", jm.p_max_at_ambient_w);
+        let _ = writeln!(
+            out,
+            "JESD51-12,PowerHeadroom,{:.2},%",
+            jm.power_headroom_pct
+        );
+    }
+
     out
 }
 
@@ -600,6 +631,53 @@ pub fn generate_thermal_html(
             );
         }
         let _ = writeln!(html, "</tbody></table></div>");
+    }
+
+    // IEC 60747-15 / JEDEC JESD51 Thermal Resistance & Characterization Metrics
+    if let Some(ref jm) = sol.jedec_metrics {
+        let derating_pts: Vec<(f64, f64)> = jm
+            .derating_curve
+            .iter()
+            .map(|p| (p.t_ambient_c, p.p_max_w))
+            .collect();
+        let derating_svg = render_svg_line_chart(
+            "JEDEC JESD51-12 Thermal Derating Curve P_max(T_A)",
+            "Ambient T_A [°C]",
+            "P_max [W]",
+            &[("P_max [W]", "#38bdf8", derating_pts)],
+        );
+        let _ = writeln!(
+            html,
+            r#"<div class="section"><h2>IEC 60747-15 / JEDEC JESD51 반도체 열저항 규격 리포트 ({})</h2>
+<p style="color:#94a3b8;font-size:13px;margin:4px 0 12px 0">환경 규격: <b>{}</b> · 온도 등급 판정: <b>{}</b> · 상부 방열 분배율: {:.0}%</p>
+<table><thead><tr><th>규격</th><th>지표</th><th>측정값</th><th>산출 근거 / 용도</th></tr></thead><tbody>
+<tr><td>JESD51-1</td><td>T_J / T_C,top / T_B / T_A</td><td><b>{:.2}</b> / {:.2} / {:.2} / {:.2} °C</td><td>접합부·패키지 상면·기판 기준온도</td></tr>
+<tr><td>JESD51-2A</td><td>θ_JA (Junction-to-Ambient)</td><td><b>{:.4} K/W</b></td><td>(T_J − T_A) / P ({:.2} W)</td></tr>
+<tr><td>JESD51-14</td><td>θ_JC,top (Junction-to-Case)</td><td><b>{:.4} K/W</b></td><td>(T_J − T_C,top) / P_top</td></tr>
+<tr><td>JESD51-8</td><td>θ_JB (Junction-to-Board)</td><td><b>{:.4} K/W</b></td><td>(T_J − T_B) / P_board</td></tr>
+<tr><td>JESD51-2A</td><td><b>Ψ_JT</b> (Junction-to-Top Char.)</td><td><b>{:.4} K/W</b></td><td>실험실 상면 열전대 계측 보정 (T_J = T_C,top + Ψ_JT·P)</td></tr>
+<tr><td>JESD51-6</td><td><b>Ψ_JB</b> (Junction-to-Board Char.)</td><td><b>{:.4} K/W</b></td><td>기판 열전대 계측 보정 (T_J = T_B + Ψ_JB·P)</td></tr>
+<tr><td>JESD51-12</td><td>최대 허용 전력 P_max (T_A 기준)</td><td><b>{:.2} W</b> (여유 {:+.1}%)</td><td>(T_J,max {:.1}°C − T_A) / θ_JA</td></tr>
+</tbody></table>
+<div style="margin-top:12px">{derating_svg}</div></div>"#,
+            escape_html(&jm.source_body_name),
+            escape_html(&jm.environment_std),
+            escape_html(&jm.qualified_grade),
+            jm.top_heat_fraction * 100.0,
+            jm.t_junction_c,
+            jm.t_case_top_c,
+            jm.t_board_c,
+            jm.t_ambient_c,
+            jm.theta_ja_k_w,
+            jm.power_w,
+            jm.theta_jc_top_k_w,
+            jm.theta_jb_k_w,
+            jm.psi_jt_k_w,
+            jm.psi_jb_k_w,
+            jm.p_max_at_ambient_w,
+            jm.power_headroom_pct,
+            jm.t_j_max_limit_c,
+        );
     }
 
     // Boundary Conditions & Contact Interfaces

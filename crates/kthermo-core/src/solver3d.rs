@@ -168,6 +168,9 @@ pub struct ThermalSolution3D {
     pub probe_readings: Vec<ThermalProbeReading>,
     /// Automated industrial design criteria audit (PASS / MARGINAL / FAIL).
     pub spec_audit: ThermalSpecAudit,
+    /// IEC 60747-15 / JEDEC JESD51 thermal resistance & Psi_JT characterization metrics.
+    #[serde(default)]
+    pub jedec_metrics: Option<crate::jedec::JedecThermalMetrics>,
     pub diagnosis_ko: String,
     pub diagnosis_en: String,
 }
@@ -1670,7 +1673,7 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         checks,
     };
 
-    Ok(ThermalSolution3D {
+    let mut sol = ThermalSolution3D {
         dims: [nx, ny, nz],
         grid_min: b_min,
         grid_max: b_max,
@@ -1700,9 +1703,12 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         cfd_result,
         probe_readings,
         spec_audit,
+        jedec_metrics: None,
         diagnosis_ko,
         diagnosis_en,
-    })
+    };
+    sol.jedec_metrics = crate::jedec::compute_jedec_metrics(scene, &sol);
+    Ok(sol)
 }
 
 /// Samples the solved 3D temperature field `[K]` at any arbitrary world coordinate `pos_m` [m]
