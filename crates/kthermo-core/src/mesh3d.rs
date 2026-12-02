@@ -249,6 +249,59 @@ pub enum VolumeShape {
     CustomMesh,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub enum HeatLoadProfile {
+    /// Constant steady heat load `Q(t) = Q_0`.
+    #[default]
+    Constant,
+    /// Step pulse (e.g. CPU turbo boost or peak charge): full power during `[t_on_s, t_off_s]`,
+    /// otherwise `off_fraction * Q_0`.
+    StepPulse {
+        t_on_s: f64,
+        t_off_s: f64,
+        off_fraction: f64,
+    },
+    /// Periodic PWM / drive-cycle heat load with period `period_s` and duty cycle `0..=1`.
+    PeriodicPwm {
+        period_s: f64,
+        duty_cycle: f64,
+        low_fraction: f64,
+    },
+}
+
+impl HeatLoadProfile {
+    /// Instantaneous heat load multiplier `0.0..=1.0` at time `time_s` [s].
+    pub fn scale_at(&self, time_s: f64) -> f64 {
+        match *self {
+            Self::Constant => 1.0,
+            Self::StepPulse {
+                t_on_s,
+                t_off_s,
+                off_fraction,
+            } => {
+                if time_s >= t_on_s && time_s <= t_off_s {
+                    1.0
+                } else {
+                    off_fraction.clamp(0.0, 1.0)
+                }
+            }
+            Self::PeriodicPwm {
+                period_s,
+                duty_cycle,
+                low_fraction,
+            } => {
+                let p = period_s.max(0.1);
+                let phase = (time_s.max(0.0) % p) / p;
+                if phase <= duty_cycle.clamp(0.0, 1.0) {
+                    1.0
+                } else {
+                    low_fraction.clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BodyPart {
     pub name: String,
@@ -259,6 +312,20 @@ pub struct BodyPart {
     pub heat_power_w: f64,
     /// Optional fixed Dirichlet temperature [K] on this body (e.g. constant-T steam core or cold plate).
     pub fixed_temperature_k: Option<f64>,
+    /// Optional custom material override (`k_xy`, `k_z`, `rho`, `cp`, `emissivity`, `max_service_t_k`).
+    #[serde(default)]
+    pub custom_material: Option<crate::materials::SolidMaterial>,
+    /// Optional time-varying transient heat load schedule (Constant / StepPulse / PeriodicPwm).
+    #[serde(default)]
+    pub load_profile: HeatLoadProfile,
+}
+
+impl BodyPart {
+    pub fn effective_material(&self) -> crate::materials::SolidMaterial {
+        self.custom_material
+            .clone()
+            .unwrap_or_else(|| crate::materials::SolidMaterial::preset(self.material))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +467,85 @@ impl Default for BatteryColdplateSpec {
     }
 }
 
+/// Named 3D virtual thermocouple probe at world coordinate `pos_m` [m].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThermalProbe {
+    pub name: String,
+    pub pos_m: [f32; 3],
+}
+
+/// Production engineering design acceptance criteria for automated PASS / MARGINAL / FAIL audit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EngineeringCriteria {
+    /// Target allowable peak temperature [°C] (if `None`, uses each body's material `max_service_t_k`).
+    pub target_max_temp_c: Option<f64>,
+    /// Minimum required thermal safety margin below limit [°C] (`>= 10 °C` recommended).
+    pub min_temp_margin_c: f64,
+    /// Minimum required thermo-elastic stress Factor of Safety `FoS = yield / sigma_th` (`>= 1.5`).
+    pub min_stress_fos: f64,
+    /// Optional maximum allowable CFD pressure drop [Pa].
+    pub max_pressure_drop_pa: Option<f64>,
+    /// Maximum acceptable global FVM energy balance relative error (default `0.02` = 2%).
+    pub max_energy_error: f64,
+}
+
+impl Default for EngineeringCriteria {
+    fn default() -> Self {
+        Self {
+            target_max_temp_c: None,
+            min_temp_margin_c: 10.0,
+            min_stress_fos: 1.5,
+            max_pressure_drop_pa: None,
+            max_energy_error: 0.02,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CadLengthUnit {
+    /// Automatically detects mm vs m from bounding-box diagonal (`> 5.0` -> converts mm to m).
+    #[default]
+    AutoDetect,
+    Millimeters,
+    Meters,
+    Inches,
+}
+
+impl CadLengthUnit {
+    pub const ALL: [Self; 4] = [
+        Self::AutoDetect,
+        Self::Millimeters,
+        Self::Meters,
+        Self::Inches,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::AutoDetect => "자동 감지 (Auto)",
+            Self::Millimeters => "밀리미터 (mm → m)",
+            Self::Meters => "미터 (m)",
+            Self::Inches => "인치 (inch → m)",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::AutoDetect => "Auto-Detect",
+            Self::Millimeters => "Millimeters (mm)",
+            Self::Meters => "Meters (m)",
+            Self::Inches => "Inches (in)",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CadImportResult {
+    pub mesh: TriMesh,
+    pub applied_unit: CadLengthUnit,
+    pub scale_factor: f32,
+    pub raw_max_dim: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThermalScene3D {
     pub title: String,
@@ -432,6 +578,12 @@ pub struct ThermalScene3D {
     /// Conjugate 1D/3D channel flow CFD & pressure-drop coupling settings.
     #[serde(default)]
     pub cfd: crate::cfd_channel::ChannelCfdConfig,
+    /// Named virtual thermocouple probes sampled from the solved 3D temperature field.
+    #[serde(default)]
+    pub probes: Vec<ThermalProbe>,
+    /// Engineering acceptance criteria for PASS / MARGINAL / FAIL design audit.
+    #[serde(default)]
+    pub criteria: EngineeringCriteria,
 }
 
 impl Default for ThermalScene3D {
@@ -473,6 +625,8 @@ impl ThermalScene3D {
             },
             heat_power_w: hp.heat_load_w,
             fixed_temperature_k: None,
+            custom_material: None,
+            load_profile: HeatLoadProfile::Constant,
         });
 
         // 2. Thermal Interface Paste (TIM) layer
@@ -488,6 +642,8 @@ impl ThermalScene3D {
             },
             heat_power_w: 0.0,
             fixed_temperature_k: None,
+            custom_material: None,
+            load_profile: HeatLoadProfile::Constant,
         });
 
         // 3. Heatsink Base + Extruded Fins merged or separate
@@ -503,6 +659,8 @@ impl ThermalScene3D {
             },
             heat_power_w: 0.0,
             fixed_temperature_k: None,
+            custom_material: None,
+            load_profile: HeatLoadProfile::Constant,
         });
 
         let n = hp.fin_count.max(2);
@@ -526,6 +684,8 @@ impl ThermalScene3D {
                 },
                 heat_power_w: 0.0,
                 fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             });
         }
 
@@ -552,6 +712,21 @@ impl ThermalScene3D {
                 t_inlet_k: hp.t_ambient_k,
                 ..Default::default()
             },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_Die_Center".into(),
+                    pos_m: [0.0, 0.0, -0.0014],
+                },
+                ThermalProbe {
+                    name: "TC2_Base_Center".into(),
+                    pos_m: [0.0, 0.0, 0.5 * bt],
+                },
+                ThermalProbe {
+                    name: "TC3_Fin_Tip".into(),
+                    pos_m: [0.0, 0.0, bt + 0.9 * fh],
+                },
+            ],
+            criteria: EngineeringCriteria::default(),
         }
     }
 
@@ -581,6 +756,8 @@ impl ThermalScene3D {
             },
             heat_power_w: 0.0,
             fixed_temperature_k: Some(spec.coolant_temp_k),
+            custom_material: None,
+            load_profile: HeatLoadProfile::Constant,
         });
 
         let x0 = -0.5 * (cols as f32 - 1.0) * pitch;
@@ -602,7 +779,7 @@ impl ThermalScene3D {
                 };
                 bodies.push(BodyPart {
                     name,
-                    material: SolidMaterialId::Aluminum6063,
+                    material: SolidMaterialId::LithiumIonCell,
                     mesh: TriMesh::cylinder_z([cx, cy], 0.0, h_cell, 0.0, r_cell, 20),
                     shape: VolumeShape::CylinderZ {
                         center_xy: [cx, cy],
@@ -613,6 +790,8 @@ impl ThermalScene3D {
                     },
                     heat_power_w: q,
                     fixed_temperature_k: None,
+                    custom_material: None,
+                    load_profile: HeatLoadProfile::Constant,
                 });
             }
         }
@@ -635,6 +814,20 @@ impl ThermalScene3D {
                 t_inlet_k: spec.coolant_temp_k,
                 ..Default::default()
             },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_HotCell_Top".into(),
+                    pos_m: [x0, y0, 0.9 * h_cell],
+                },
+                ThermalProbe {
+                    name: "TC2_HotCell_Base".into(),
+                    pos_m: [x0, y0, 0.005],
+                },
+            ],
+            criteria: EngineeringCriteria {
+                target_max_temp_c: Some(60.0),
+                ..Default::default()
+            },
         }
     }
 
@@ -653,19 +846,21 @@ impl ThermalScene3D {
             },
             heat_power_w: 0.0,
             fixed_temperature_k: Some(295.15),
+            custom_material: None,
+            load_profile: HeatLoadProfile::Constant,
         });
 
-        // 4 x 21700 Cylindrical cells (Cell #1 experiencing high fast-charge load 28W, others 9W)
+        // 4 x 21700 Cylindrical Li-Ion jellyroll cells (Cell #1 fast-charge load 18W, others 7W)
         let offsets = [
-            ([-0.013, -0.013], 28.0, "Cell_1_HotSpot"),
-            ([0.013, -0.013], 9.0, "Cell_2"),
-            ([-0.013, 0.013], 9.0, "Cell_3"),
-            ([0.013, 0.013], 9.0, "Cell_4"),
+            ([-0.013, -0.013], 18.0, "Cell_1_HotSpot"),
+            ([0.013, -0.013], 7.0, "Cell_2"),
+            ([-0.013, 0.013], 7.0, "Cell_3"),
+            ([0.013, 0.013], 7.0, "Cell_4"),
         ];
         for (xy, q, name) in offsets {
             bodies.push(BodyPart {
                 name: name.into(),
-                material: SolidMaterialId::Aluminum6063,
+                material: SolidMaterialId::LithiumIonCell,
                 mesh: TriMesh::cylinder_z(xy, 0.0, 0.070, 0.0, 0.0105, 24),
                 shape: VolumeShape::CylinderZ {
                     center_xy: xy,
@@ -676,6 +871,8 @@ impl ThermalScene3D {
                 },
                 heat_power_w: q,
                 fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             });
         }
 
@@ -697,6 +894,20 @@ impl ThermalScene3D {
                 t_inlet_k: 303.15,
                 ..Default::default()
             },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_Cell1_Top".into(),
+                    pos_m: [-0.013, -0.013, 0.065],
+                },
+                ThermalProbe {
+                    name: "TC2_Cell2_Top".into(),
+                    pos_m: [0.013, -0.013, 0.065],
+                },
+            ],
+            criteria: EngineeringCriteria {
+                target_max_temp_c: Some(60.0),
+                ..Default::default()
+            },
         }
     }
 
@@ -716,6 +927,8 @@ impl ThermalScene3D {
                 },
                 heat_power_w: 0.0,
                 fixed_temperature_k: Some(458.15), // 185 °C steam wall
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             },
             // Outer Mineral Wool Insulation Jacket
             BodyPart {
@@ -731,6 +944,8 @@ impl ThermalScene3D {
                 },
                 heat_power_w: 0.0,
                 fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             },
         ];
 
@@ -753,14 +968,19 @@ impl ThermalScene3D {
                 axis: crate::cfd_channel::CfdFlowAxis::PosX,
                 ..Default::default()
             },
+            probes: vec![ThermalProbe {
+                name: "TC1_Jacket_Outer".into(),
+                pos_m: [0.050, 0.0, 0.0],
+            }],
+            criteria: EngineeringCriteria::default(),
         }
     }
 
     pub fn multichip_pcb_scene() -> Self {
         let bodies = vec![
             BodyPart {
-                name: "FR4_Motherboard".into(),
-                material: SolidMaterialId::Fr4Pcb,
+                name: "MultiLayer_Cu_PCB".into(),
+                material: SolidMaterialId::PcbMultiLayerCu,
                 mesh: TriMesh::box_solid([-0.055, -0.045, 0.0], [0.055, 0.045, 0.0024]),
                 shape: VolumeShape::Box {
                     min: [-0.055, -0.045, 0.0],
@@ -768,6 +988,8 @@ impl ThermalScene3D {
                 },
                 heat_power_w: 1.5,
                 fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             },
             BodyPart {
                 name: "Main_SoC_Die".into(),
@@ -779,6 +1001,8 @@ impl ThermalScene3D {
                 },
                 heat_power_w: 18.0,
                 fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             },
             BodyPart {
                 name: "Copper_Heat_Spreader".into(),
@@ -790,10 +1014,12 @@ impl ThermalScene3D {
                 },
                 heat_power_w: 0.0,
                 fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             },
             BodyPart {
                 name: "VRM_MOSFET_Bank".into(),
-                material: SolidMaterialId::SiliconDie,
+                material: SolidMaterialId::SiliconCarbide,
                 mesh: TriMesh::box_solid([-0.045, -0.028, 0.0024], [-0.032, 0.028, 0.0055]),
                 shape: VolumeShape::Box {
                     min: [-0.045, -0.028, 0.0024],
@@ -801,6 +1027,8 @@ impl ThermalScene3D {
                 },
                 heat_power_w: 8.5,
                 fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             },
             BodyPart {
                 name: "DRAM_Package".into(),
@@ -812,11 +1040,13 @@ impl ThermalScene3D {
                 },
                 heat_power_w: 3.2,
                 fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
             },
         ];
 
         Self {
-            title: "Multi-Chip FR-4 PCB".into(),
+            title: "Multi-Chip 4-Layer PCB".into(),
             bodies,
             t_ambient_k: 298.15,
             h_conv_w_m2_k: 22.0,
@@ -834,6 +1064,17 @@ impl ThermalScene3D {
                 axis: crate::cfd_channel::CfdFlowAxis::PosX,
                 ..Default::default()
             },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_SoC_Center".into(),
+                    pos_m: [0.0, 0.0, 0.0038],
+                },
+                ThermalProbe {
+                    name: "TC2_VRM_Bank".into(),
+                    pos_m: [-0.038, 0.0, 0.004],
+                },
+            ],
+            criteria: EngineeringCriteria::default(),
         }
     }
 
@@ -852,22 +1093,64 @@ impl ThermalScene3D {
     }
 }
 
-/// Parses Wavefront `.obj` or ASCII/Binary `.stl` from bytes based on filename extension.
-pub fn import_cad_mesh(path: &Path) -> anyhow::Result<TriMesh> {
+/// Parses Wavefront `.obj` or ASCII/Binary `.stl` with explicit or auto-detected CAD length unit scaling.
+pub fn import_cad_mesh_with_unit(
+    path: &Path,
+    unit: CadLengthUnit,
+) -> anyhow::Result<CadImportResult> {
     let bytes = std::fs::read(path)?;
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    match ext.as_str() {
-        "obj" => parse_obj(&String::from_utf8_lossy(&bytes)),
-        "stl" => parse_stl(&bytes),
+    let mut mesh = match ext.as_str() {
+        "obj" => parse_obj(&String::from_utf8_lossy(&bytes))?,
+        "stl" => parse_stl(&bytes)?,
         _ => anyhow::bail!(
             "지원하지 않는 메쉬 포맷입니다 (.obj 또는 .stl 지원): {}",
             path.display()
         ),
+    };
+    let (mn, mx) = mesh.bounds();
+    let raw_max_dim = (mx[0] - mn[0])
+        .max(mx[1] - mn[1])
+        .max(mx[2] - mn[2])
+        .max(0.0);
+
+    let (applied_unit, scale_factor) = match unit {
+        CadLengthUnit::Meters => (CadLengthUnit::Meters, 1.0_f32),
+        CadLengthUnit::Millimeters => (CadLengthUnit::Millimeters, 0.001_f32),
+        CadLengthUnit::Inches => (CadLengthUnit::Inches, 0.0254_f32),
+        CadLengthUnit::AutoDetect => {
+            if raw_max_dim > 5.0 {
+                // Most mechanical CAD tools export STL/OBJ in millimetres (e.g. 80 mm heatsink -> 80.0)
+                (CadLengthUnit::Millimeters, 0.001_f32)
+            } else {
+                (CadLengthUnit::Meters, 1.0_f32)
+            }
+        }
+    };
+
+    if (scale_factor - 1.0).abs() > 1e-6 {
+        for p in &mut mesh.positions {
+            p[0] *= scale_factor;
+            p[1] *= scale_factor;
+            p[2] *= scale_factor;
+        }
     }
+
+    Ok(CadImportResult {
+        mesh,
+        applied_unit,
+        scale_factor,
+        raw_max_dim,
+    })
+}
+
+/// Parses Wavefront `.obj` or ASCII/Binary `.stl` from bytes (auto-detecting mm vs m units).
+pub fn import_cad_mesh(path: &Path) -> anyhow::Result<TriMesh> {
+    Ok(import_cad_mesh_with_unit(path, CadLengthUnit::AutoDetect)?.mesh)
 }
 
 pub fn parse_obj(text: &str) -> anyhow::Result<TriMesh> {

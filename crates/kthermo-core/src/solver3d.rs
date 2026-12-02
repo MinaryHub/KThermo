@@ -32,11 +32,96 @@ pub struct BodyThermalSummary {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThermalProbeReading {
+    pub name: String,
+    pub pos_m: [f32; 3],
+    pub t_k: f64,
+    pub t_c: f64,
+    pub heat_flux_w_m2: f64,
+    pub thermal_stress_mpa: f64,
+    pub body_name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuditVerdict {
+    Pass,
+    Marginal,
+    Fail,
+}
+
+impl AuditVerdict {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS (설계 기준 충족)",
+            Self::Marginal => "MARGINAL (안전 마진 부족)",
+            Self::Fail => "FAIL (설계 한계 초과)",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Marginal => "MARGINAL",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditCheckItem {
+    pub name_ko: String,
+    pub name_en: String,
+    pub measured: String,
+    pub requirement: String,
+    pub verdict: AuditVerdict,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThermalSpecAudit {
+    pub overall: AuditVerdict,
+    pub min_temp_margin_c: f64,
+    pub min_stress_fos: f64,
+    pub checks: Vec<AuditCheckItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LineProfilePoint {
+    pub coord_mm: f64,
+    pub t_c: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshConvergencePoint {
+    pub grid_resolution: usize,
+    pub active_dofs: usize,
+    pub t_max_c: f64,
+    pub t_min_c: f64,
+    pub r_theta_ja_k_w: Option<f64>,
+    pub energy_balance_err_pct: f64,
+    pub solve_time_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshConvergenceStudy {
+    pub points: Vec<MeshConvergencePoint>,
+    /// Richardson-extrapolated asymptotic `T_max` [°C] (grid spacing `h -> 0`).
+    pub richardson_t_max_c: f64,
+    /// ASME V&V 20 Fine-Grid Convergence Index (GCI_fine) [%].
+    pub gci_fine_pct: f64,
+    pub converged: bool,
+    pub summary_ko: String,
+    pub summary_en: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransientStepRecord {
     pub time_s: f64,
     pub t_min_k: f64,
     pub t_mean_k: f64,
     pub t_max_k: f64,
+    /// Instantaneous total heat input [W] at this time step (reflects pulsed / PWM schedules).
+    #[serde(default)]
+    pub heat_in_w: f64,
     /// Combined scene vertex temperatures [K] at this frame for timeline playback.
     pub vertex_temps_k: Vec<f32>,
 }
@@ -78,6 +163,11 @@ pub struct ThermalSolution3D {
     pub transient_frames: Vec<TransientStepRecord>,
     /// Conjugate channel CFD result when `scene.cfd.enabled` is true.
     pub cfd_result: Option<ChannelCfdResult>,
+    /// Virtual thermocouple probe readings sampled from the 3D field.
+    #[serde(default)]
+    pub probe_readings: Vec<ThermalProbeReading>,
+    /// Automated industrial design criteria audit (PASS / MARGINAL / FAIL).
+    pub spec_audit: ThermalSpecAudit,
     pub diagnosis_ko: String,
     pub diagnosis_en: String,
 }
@@ -309,7 +399,7 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
     let materials: Vec<SolidMaterial> = scene
         .bodies
         .iter()
-        .map(|b| SolidMaterial::preset(b.material))
+        .map(BodyPart::effective_material)
         .collect();
 
     // Classify every grid cell into `Option<body_idx>` in parallel (later body wins on overlap so Die/Pipe overrides)
@@ -517,7 +607,8 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
 
     let assemble_system = |t_cur: &[f64],
                            dt_inv_theta: Option<(f64, &[f64])>,
-                           cfd_field: Option<(&[f64], &[f64])>|
+                           cfd_field: Option<(&[f64], &[f64])>,
+                           q_scales: &[f64]|
      -> (CsrMatrix, Vec<f64>) {
         let mut row_ptr = Vec::with_capacity(n_dof + 1);
         let mut col_idx = Vec::with_capacity(n_dof * 7);
@@ -546,10 +637,12 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             let iz = g_idx / (nx * ny);
             let mat_p = &materials[bi];
             let tp = t_cur[dof].clamp(40.0, 4000.0);
-            let kp = mat_p.conductivity_at(tp);
+            let kp_xy = mat_p.conductivity_at(tp);
+            let kp_z = mat_p.conductivity_z_at(tp);
 
             let mut diag = 0.0;
-            let mut b_val = body_q_vol[bi] * dv;
+            let q_mult = q_scales.get(bi).copied().unwrap_or(1.0);
+            let mut b_val = body_q_vol[bi] * q_mult * dv;
             let mut off_entries: Vec<(usize, f64)> = Vec::with_capacity(6);
 
             let neighbors: [(Option<usize>, f64, f64, usize); 6] = [
@@ -596,12 +689,17 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             ];
 
             for (nb_opt, face_area, dist, side_idx) in neighbors {
+                let kp = if side_idx >= 4 { kp_z } else { kp_xy };
                 if let Some(nb_g) = nb_opt {
                     let nb_dof = grid_to_dof[nb_g];
                     if nb_dof != usize::MAX {
                         let nb_bi = cell_body[nb_g].unwrap();
-                        let kn =
-                            materials[nb_bi].conductivity_at(t_cur[nb_dof].clamp(40.0, 4000.0));
+                        let tn = t_cur[nb_dof].clamp(40.0, 4000.0);
+                        let kn = if side_idx >= 4 {
+                            materials[nb_bi].conductivity_z_at(tn)
+                        } else {
+                            materials[nb_bi].conductivity_at(tn)
+                        };
                         let g_cond = pair_conductance(bi, nb_bi, kp, kn, face_area, dist);
                         if let Some((_inv_dt, t_old)) = dt_inv_theta {
                             diag += theta * g_cond;
@@ -883,6 +981,7 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         q_sl
     };
 
+    let unit_scales = vec![1.0_f64; n_bodies];
     if scene.transient_duration_s > 1e-4 {
         let dt = scene.transient_dt_s.max(0.05);
         let n_steps = ((scene.transient_duration_s / dt).ceil() as usize).clamp(2, 120);
@@ -900,23 +999,36 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         let init_min = t_dof.iter().cloned().fold(f64::INFINITY, f64::min);
         let init_max = t_dof.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let init_mean = t_dof.iter().sum::<f64>() / n_dof as f64;
+        let q0_total: f64 = scene
+            .bodies
+            .iter()
+            .filter(|b| b.fixed_temperature_k.is_none())
+            .map(|b| b.heat_power_w * b.load_profile.scale_at(0.0))
+            .sum();
         transient_frames.push(TransientStepRecord {
             time_s: 0.0,
             t_min_k: init_min,
             t_mean_k: init_mean,
             t_max_k: init_max,
+            heat_in_w: q0_total,
             vertex_temps_k: v0,
         });
 
         let stride = (n_steps / 30).max(1);
         for step in 1..=n_steps {
             let t_prev = t_dof.clone();
+            let t_mid = ((step as f64 - 0.35) * dt).min(scene.transient_duration_s);
+            let q_scales: Vec<f64> = scene
+                .bodies
+                .iter()
+                .map(|b| b.load_profile.scale_at(t_mid))
+                .collect();
             let cfd_arg = if cfd_geom.is_some() {
                 Some((cfd_h_slices.as_slice(), cfd_t_slices.as_slice()))
             } else {
                 None
             };
-            let (mat, rhs) = assemble_system(&t_prev, Some((inv_dt, &t_prev)), cfd_arg);
+            let (mat, rhs) = assemble_system(&t_prev, Some((inv_dt, &t_prev)), cfd_arg, &q_scales);
             let (it, res, _) = solve_pcg(&mat, &rhs, &mut t_dof, 1e-8, 600);
             total_lin_iters += it;
             final_res = res;
@@ -942,6 +1054,13 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             }
 
             if step % stride == 0 || step == n_steps {
+                let t_now = (step as f64 * dt).min(scene.transient_duration_s);
+                let q_now: f64 = scene
+                    .bodies
+                    .iter()
+                    .filter(|b| b.fixed_temperature_k.is_none())
+                    .map(|b| b.heat_power_w * b.load_profile.scale_at(t_now))
+                    .sum();
                 let vt: Vec<f32> = combined_mesh
                     .positions
                     .iter()
@@ -954,10 +1073,11 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
                 let t_mx = t_dof.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                 let t_av = t_dof.iter().sum::<f64>() / n_dof as f64;
                 transient_frames.push(TransientStepRecord {
-                    time_s: (step as f64 * dt).min(scene.transient_duration_s),
+                    time_s: t_now,
                     t_min_k: t_mn,
                     t_mean_k: t_av,
                     t_max_k: t_mx,
+                    heat_in_w: q_now,
                     vertex_temps_k: vt,
                 });
             }
@@ -977,7 +1097,7 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             } else {
                 None
             };
-            let (mat, rhs) = assemble_system(&t_prev, None, cfd_arg);
+            let (mat, rhs) = assemble_system(&t_prev, None, cfd_arg, &unit_scales);
             let (it, res, hist) = solve_pcg(&mat, &rhs, &mut t_dof, 1e-9, 1500);
             total_lin_iters += it;
             final_res = res;
@@ -1081,13 +1201,14 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         let iz = g / (nx * ny);
         let tp = t_dof[dof];
         let mat_p = &materials[bi];
-        let kp = mat_p.conductivity_at(tp);
+        let kp_xy = mat_p.conductivity_at(tp);
+        let kp_z = mat_p.conductivity_z_at(tp);
 
         if scene.bodies[bi].fixed_temperature_k.is_none() {
             q_in_total += body_q_vol[bi] * dv;
         }
 
-        // Central-difference heat flux q'' = -k grad(T)
+        // Central-difference heat flux q'' = -k grad(T) (orthotropic k_xy / k_z)
         let tx_m = if ix > 0 && grid_to_dof[g - 1] != usize::MAX {
             t_dof[grid_to_dof[g - 1]]
         } else {
@@ -1119,9 +1240,9 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             tp
         };
 
-        let qx = -kp * (tx_p - tx_m) / (2.0 * dx as f64);
-        let qy = -kp * (ty_p - ty_m) / (2.0 * dy as f64);
-        let qz = -kp * (tz_p - tz_m) / (2.0 * dz as f64);
+        let qx = -kp_xy * (tx_p - tx_m) / (2.0 * dx as f64);
+        let qy = -kp_xy * (ty_p - ty_m) / (2.0 * dy as f64);
+        let qz = -kp_z * (tz_p - tz_m) / (2.0 * dz as f64);
         let q_mag = (qx * qx + qy * qy + qz * qz).sqrt();
         cell_flux_mag[dof] = q_mag as f32;
 
@@ -1182,13 +1303,18 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         ];
 
         for (nb_opt, face_area, dist, side_idx) in neighbors {
+            let kp = if side_idx >= 4 { kp_z } else { kp_xy };
             if let Some(nb_g) = nb_opt {
                 let nb_dof = grid_to_dof[nb_g];
                 if nb_dof != usize::MAX {
                     if scene.bodies[bi].fixed_temperature_k.is_some() {
                         let nb_bi = cell_body[nb_g].unwrap();
                         if scene.bodies[nb_bi].fixed_temperature_k.is_none() {
-                            let kn = materials[nb_bi].conductivity_at(t_dof[nb_dof]);
+                            let kn = if side_idx >= 4 {
+                                materials[nb_bi].conductivity_z_at(t_dof[nb_dof])
+                            } else {
+                                materials[nb_bi].conductivity_at(t_dof[nb_dof])
+                            };
                             let g_cond = pair_conductance(bi, nb_bi, kp, kn, face_area, dist);
                             q_dirichlet_net += g_cond * (tp - t_dof[nb_dof]);
                         }
@@ -1368,6 +1494,182 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         n_dof
     );
 
+    // Evaluate named virtual thermocouple probes (or auto-probe at Hotspot if none configured)
+    let mut probe_readings = Vec::new();
+    let eval_probe = |name: String, pos: [f32; 3]| -> ThermalProbeReading {
+        let pt = Vec3::from_array(pos);
+        let ix = (((pt.x - b_min[0]) / dx).floor() as isize).clamp(0, nx as isize - 1) as usize;
+        let iy = (((pt.y - b_min[1]) / dy).floor() as isize).clamp(0, ny as isize - 1) as usize;
+        let iz = (((pt.z - b_min[2]) / dz).floor() as isize).clamp(0, nz as isize - 1) as usize;
+        let g = ix + iy * nx + iz * nx * ny;
+        let (bi_hit, dof_hit) = if let Some(bi) = cell_body[g] {
+            (bi, grid_to_dof[g])
+        } else {
+            // Find nearest solid cell within 4 voxels
+            let mut best = (0usize, 0usize, usize::MAX);
+            for kk in iz.saturating_sub(4)..=(iz + 4).min(nz - 1) {
+                for jj in iy.saturating_sub(4)..=(iy + 4).min(ny - 1) {
+                    for ii in ix.saturating_sub(4)..=(ix + 4).min(nx - 1) {
+                        let gg = ii + jj * nx + kk * nx * ny;
+                        if let Some(bi) = cell_body[gg] {
+                            let d2 = ii.abs_diff(ix).pow(2)
+                                + jj.abs_diff(iy).pow(2)
+                                + kk.abs_diff(iz).pow(2);
+                            if d2 < best.2 {
+                                best = (bi, grid_to_dof[gg], d2);
+                            }
+                        }
+                    }
+                }
+            }
+            (best.0, best.1)
+        };
+        let tk = sample_grid_temp(pt, &t_dof, bi_hit);
+        let qm = if dof_hit < cell_flux_mag.len() {
+            cell_flux_mag[dof_hit] as f64
+        } else {
+            0.0
+        };
+        let mat = &materials[bi_hit];
+        let sigma = (mat.youngs_gpa * 1e3) * mat.cte_1_k * (tk - t_amb).abs() * 0.35
+            / (1.0 - mat.poisson).max(0.2);
+        ThermalProbeReading {
+            name,
+            pos_m: pos,
+            t_k: tk,
+            t_c: tk - 273.15,
+            heat_flux_w_m2: qm,
+            thermal_stress_mpa: sigma,
+            body_name: scene.bodies[bi_hit].name.clone(),
+        }
+    };
+    if scene.probes.is_empty() {
+        probe_readings.push(eval_probe("Hotspot_Peak".into(), hotspot_pos));
+    } else {
+        for pr in &scene.probes {
+            probe_readings.push(eval_probe(pr.name.clone(), pr.pos_m));
+        }
+    }
+
+    // Automated Engineering Design Specification Audit (PASS / MARGINAL / FAIL)
+    let mut checks = Vec::new();
+    let mut min_temp_margin_c = f64::INFINITY;
+    let mut worst_temp_body = String::new();
+    for bs in &body_summaries {
+        let limit_c = scene
+            .criteria
+            .target_max_temp_c
+            .map(|tgt| tgt.min(bs.max_service_t_k - 273.15))
+            .unwrap_or(bs.max_service_t_k - 273.15);
+        let margin = limit_c - (bs.t_max_k - 273.15);
+        if margin < min_temp_margin_c {
+            min_temp_margin_c = margin;
+            worst_temp_body = bs.name.clone();
+        }
+    }
+    if !min_temp_margin_c.is_finite() {
+        min_temp_margin_c = 100.0;
+    }
+    let temp_verdict = if min_temp_margin_c < 0.0 {
+        AuditVerdict::Fail
+    } else if min_temp_margin_c < scene.criteria.min_temp_margin_c {
+        AuditVerdict::Marginal
+    } else {
+        AuditVerdict::Pass
+    };
+    checks.push(AuditCheckItem {
+        name_ko: format!("온도 한계 & 안전 마진 ({worst_temp_body})"),
+        name_en: format!("Peak Temp & Margin ({worst_temp_body})"),
+        measured: format!(
+            "T_max={:.1}°C (여유 {:+.1}°C)",
+            t_max - 273.15,
+            min_temp_margin_c
+        ),
+        requirement: format!("여유 ≥ {:.1}°C", scene.criteria.min_temp_margin_c),
+        verdict: temp_verdict,
+    });
+
+    let mut min_stress_fos = f64::INFINITY;
+    let mut worst_stress_body = String::new();
+    for bs in &body_summaries {
+        if bs.max_thermal_stress_mpa > 1e-3 && bs.yield_mpa > 1e-3 {
+            let fos = bs.yield_mpa / bs.max_thermal_stress_mpa;
+            if fos < min_stress_fos {
+                min_stress_fos = fos;
+                worst_stress_body = bs.name.clone();
+            }
+        }
+    }
+    if !min_stress_fos.is_finite() {
+        min_stress_fos = 99.9;
+    }
+    let stress_verdict = if min_stress_fos < 1.0 {
+        AuditVerdict::Fail
+    } else if min_stress_fos < scene.criteria.min_stress_fos {
+        AuditVerdict::Marginal
+    } else {
+        AuditVerdict::Pass
+    };
+    checks.push(AuditCheckItem {
+        name_ko: format!("열응력 안전율 FoS ({worst_stress_body})"),
+        name_en: format!("Thermal Stress FoS ({worst_stress_body})"),
+        measured: format!(
+            "FoS={:.2} (σ_max={:.1} MPa)",
+            min_stress_fos.min(99.9),
+            max_thermal_stress_mpa
+        ),
+        requirement: format!("FoS ≥ {:.2}", scene.criteria.min_stress_fos),
+        verdict: stress_verdict,
+    });
+
+    if let (Some(max_dp), Some(ref cfd)) = (scene.criteria.max_pressure_drop_pa, &cfd_result) {
+        let dp_verdict = if cfd.pressure_drop_pa > max_dp {
+            AuditVerdict::Fail
+        } else if cfd.pressure_drop_pa > max_dp * 0.85 {
+            AuditVerdict::Marginal
+        } else {
+            AuditVerdict::Pass
+        };
+        checks.push(AuditCheckItem {
+            name_ko: "CFD 압력강하 상한".into(),
+            name_en: "CFD Pressure Drop Limit".into(),
+            measured: format!("{:.1} Pa", cfd.pressure_drop_pa),
+            requirement: format!("≤ {:.1} Pa", max_dp),
+            verdict: dp_verdict,
+        });
+    }
+
+    if scene.transient_duration_s <= 1e-4 {
+        let e_verdict = if energy_err > scene.criteria.max_energy_error {
+            AuditVerdict::Fail
+        } else if energy_err > scene.criteria.max_energy_error * 0.5 {
+            AuditVerdict::Marginal
+        } else {
+            AuditVerdict::Pass
+        };
+        checks.push(AuditCheckItem {
+            name_ko: "전역 에너지 보존 정밀도".into(),
+            name_en: "Global Energy Conservation".into(),
+            measured: format!("{:.3}%", energy_err * 100.0),
+            requirement: format!("≤ {:.1}%", scene.criteria.max_energy_error * 100.0),
+            verdict: e_verdict,
+        });
+    }
+
+    let overall = if checks.iter().any(|c| c.verdict == AuditVerdict::Fail) {
+        AuditVerdict::Fail
+    } else if checks.iter().any(|c| c.verdict == AuditVerdict::Marginal) {
+        AuditVerdict::Marginal
+    } else {
+        AuditVerdict::Pass
+    };
+    let spec_audit = ThermalSpecAudit {
+        overall,
+        min_temp_margin_c,
+        min_stress_fos: min_stress_fos.min(99.9),
+        checks,
+    };
+
     Ok(ThermalSolution3D {
         dims: [nx, ny, nz],
         grid_min: b_min,
@@ -1396,8 +1698,190 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         body_summaries,
         transient_frames,
         cfd_result,
+        probe_readings,
+        spec_audit,
         diagnosis_ko,
         diagnosis_en,
+    })
+}
+
+/// Samples the solved 3D temperature field `[K]` at any arbitrary world coordinate `pos_m` [m]
+/// using trilinear interpolation over valid solid cells (`None` if point is in air/outside domain).
+pub fn sample_solution_at_point(sol: &ThermalSolution3D, pos_m: [f32; 3]) -> Option<f64> {
+    let [nx, ny, nz] = sol.dims;
+    let [dx, dy, dz] = sol.cell_size;
+    let fx = (pos_m[0] - sol.grid_min[0]) / dx - 0.5;
+    let fy = (pos_m[1] - sol.grid_min[1]) / dy - 0.5;
+    let fz = (pos_m[2] - sol.grid_min[2]) / dz - 0.5;
+    if fx < -0.6
+        || fx > (nx as f32 - 0.4)
+        || fy < -0.6
+        || fy > (ny as f32 - 0.4)
+        || fz < -0.6
+        || fz > (nz as f32 - 0.4)
+    {
+        return None;
+    }
+    let i0 = (fx.floor().max(0.0) as usize).min(nx - 1);
+    let j0 = (fy.floor().max(0.0) as usize).min(ny - 1);
+    let k0 = (fz.floor().max(0.0) as usize).min(nz - 1);
+    let i1 = (i0 + 1).min(nx - 1);
+    let j1 = (j0 + 1).min(ny - 1);
+    let k1 = (k0 + 1).min(nz - 1);
+    let wx = (fx - i0 as f32).clamp(0.0, 1.0) as f64;
+    let wy = (fy - j0 as f32).clamp(0.0, 1.0) as f64;
+    let wz = (fz - k0 as f32).clamp(0.0, 1.0) as f64;
+
+    let mut w_sum = 0.0;
+    let mut t_sum = 0.0;
+    for (ii, w_x) in [(i0, 1.0 - wx), (i1, wx)] {
+        for (jj, w_y) in [(j0, 1.0 - wy), (j1, wy)] {
+            for (kk, w_z) in [(k0, 1.0 - wz), (k1, wz)] {
+                let g = ii + jj * nx + kk * nx * ny;
+                let tk = sol.grid_temps_k[g];
+                if tk.is_finite() {
+                    let w = (w_x * w_y * w_z).max(1e-4);
+                    w_sum += w;
+                    t_sum += w * tk as f64;
+                }
+            }
+        }
+    }
+    if w_sum > 0.0 {
+        Some(t_sum / w_sum)
+    } else {
+        None
+    }
+}
+
+/// Samples a 1D spatial temperature profile `T(coord)` along axis `0=X, 1=Y, 2=Z` passing through
+/// normalized transverse coordinates `(frac_u, frac_v)` in `0.0..=1.0` (e.g. `(0.5, 0.5)` = centerline).
+pub fn sample_line_profile(
+    sol: &ThermalSolution3D,
+    axis: usize,
+    frac_u: f32,
+    frac_v: f32,
+    n_samples: usize,
+) -> Vec<LineProfilePoint> {
+    let n = n_samples.clamp(8, 120);
+    let ax = axis.min(2);
+    let fu = frac_u.clamp(0.0, 1.0);
+    let fv = frac_v.clamp(0.0, 1.0);
+    let mut pts = Vec::with_capacity(n);
+
+    for k in 0..n {
+        let f = k as f32 / (n - 1) as f32;
+        let pos = match ax {
+            0 => [
+                sol.grid_min[0] + f * (sol.grid_max[0] - sol.grid_min[0]),
+                sol.grid_min[1] + fu * (sol.grid_max[1] - sol.grid_min[1]),
+                sol.grid_min[2] + fv * (sol.grid_max[2] - sol.grid_min[2]),
+            ],
+            1 => [
+                sol.grid_min[0] + fu * (sol.grid_max[0] - sol.grid_min[0]),
+                sol.grid_min[1] + f * (sol.grid_max[1] - sol.grid_min[1]),
+                sol.grid_min[2] + fv * (sol.grid_max[2] - sol.grid_min[2]),
+            ],
+            _ => [
+                sol.grid_min[0] + fu * (sol.grid_max[0] - sol.grid_min[0]),
+                sol.grid_min[1] + fv * (sol.grid_max[1] - sol.grid_min[1]),
+                sol.grid_min[2] + f * (sol.grid_max[2] - sol.grid_min[2]),
+            ],
+        };
+        if let Some(tk) = sample_solution_at_point(sol, pos) {
+            pts.push(LineProfilePoint {
+                coord_mm: pos[ax] as f64 * 1e3,
+                t_c: tk - 273.15,
+            });
+        }
+    }
+    pts
+}
+
+/// Runs an ASME V&V 20 Multi-Grid Mesh Convergence Study (Coarse -> Medium -> Fine) and computes
+/// Richardson-extrapolated asymptotic `T_max` and Fine-Grid Convergence Index (`GCI_fine %`).
+pub fn run_mesh_convergence_study(
+    base_scene: &ThermalScene3D,
+    resolutions: &[usize],
+) -> anyhow::Result<MeshConvergenceStudy> {
+    let mut res_list: Vec<usize> = if resolutions.is_empty() {
+        vec![20, 30, 42]
+    } else {
+        resolutions.to_vec()
+    };
+    res_list.sort_unstable();
+    res_list.dedup();
+    if res_list.len() < 2 {
+        res_list = vec![20, 30, 42];
+    }
+
+    let mut points = Vec::with_capacity(res_list.len());
+    for &res in &res_list {
+        let mut sc = base_scene.clone();
+        sc.grid_resolution = res.clamp(14, 72);
+        sc.transient_duration_s = 0.0; // steady-state GCI audit
+        let t0 = std::time::Instant::now();
+        let sol = solve_thermal_3d(&sc)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let active_dofs = sol.grid_temps_k.iter().filter(|t| t.is_finite()).count();
+        points.push(MeshConvergencePoint {
+            grid_resolution: sc.grid_resolution,
+            active_dofs,
+            t_max_c: sol.t_max_k - 273.15,
+            t_min_c: sol.t_min_k - 273.15,
+            r_theta_ja_k_w: sol.r_theta_ja_k_w,
+            energy_balance_err_pct: sol.energy_balance_rel_err * 100.0,
+            solve_time_ms: elapsed_ms,
+        });
+    }
+
+    let fine = points.last().unwrap();
+    let med = &points[points.len() - 2];
+    let r_ref = (fine.grid_resolution as f64 / med.grid_resolution.max(1) as f64).max(1.1);
+    // Conservative 2nd-order formal convergence (p = 1.5 effective for immersed FVM boundaries)
+    let p_eff = 1.5_f64;
+    let denom = (r_ref.powf(p_eff) - 1.0).max(0.2);
+    let diff = fine.t_max_c - med.t_max_c;
+    let richardson_t_max_c = fine.t_max_c + diff / denom;
+    let dt_span = (fine.t_max_c - (base_scene.t_ambient_k - 273.15))
+        .abs()
+        .max(5.0);
+    // ASME V&V 20 safety factor Fs = 1.25
+    let gci_fine_pct = (1.25 * (diff.abs() / dt_span) / denom * 100.0).clamp(0.0, 99.9);
+    let converged = gci_fine_pct <= 3.0;
+
+    let summary_ko = format!(
+        "격자 수렴성 검증 ({}→{}): GCI={:.2}% | 리처드슨 외삽 T_max,∞={:.2}°C ({})",
+        points.first().unwrap().grid_resolution,
+        fine.grid_resolution,
+        gci_fine_pct,
+        richardson_t_max_c,
+        if converged {
+            "격자 독립성 확보 ✓"
+        } else {
+            "해상도 추가 상향 권장"
+        }
+    );
+    let summary_en = format!(
+        "Mesh Convergence ({}->{}) | GCI_fine={:.2}% | Richardson T_max={:.2}°C ({})",
+        points.first().unwrap().grid_resolution,
+        fine.grid_resolution,
+        gci_fine_pct,
+        richardson_t_max_c,
+        if converged {
+            "Converged"
+        } else {
+            "Refine further"
+        }
+    );
+
+    Ok(MeshConvergenceStudy {
+        points,
+        richardson_t_max_c,
+        gci_fine_pct,
+        converged,
+        summary_ko,
+        summary_en,
     })
 }
 
@@ -1592,7 +2076,7 @@ mod tests {
             kind: FaceBoundaryKind::HeatFlux { q_w_m2: 8_000.0 },
         });
         scene.face_bcs.push(FaceBoundaryPatch {
-            body_name: Some("FR4_Motherboard".into()),
+            body_name: Some("MultiLayer_Cu_PCB".into()),
             side: FaceSide::NegZ,
             kind: FaceBoundaryKind::FixedTemp { t_k: 295.15 },
         });
@@ -1623,5 +2107,54 @@ mod tests {
         let html = crate::report::generate_thermal_html(&scene, &sol, None);
         assert!(html.contains("KThermo 3D 열전달·유동 엔지니어링 보고서"));
         assert!(html.contains("<svg"));
+    }
+
+    #[test]
+    fn pulsed_transient_heats_then_cools_after_cutoff() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        scene.grid_resolution = 20;
+        scene.transient_duration_s = 40.0;
+        scene.transient_dt_s = 2.0;
+        scene.bodies[0].load_profile = crate::mesh3d::HeatLoadProfile::StepPulse {
+            t_on_s: 0.0,
+            t_off_s: 14.0,
+            off_fraction: 0.0,
+        };
+        let sol = solve_thermal_3d(&scene).expect("pulsed transient solve");
+        let peak_mid = sol
+            .transient_frames
+            .iter()
+            .filter(|f| f.time_s >= 10.0 && f.time_s <= 18.0)
+            .map(|f| f.t_max_k)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let t_end = sol.transient_frames.last().unwrap().t_max_k;
+        assert!(
+            peak_mid > t_end + 1.0,
+            "expected cooldown after pulse cutoff: peak_mid={peak_mid:.2}, t_end={t_end:.2}"
+        );
+    }
+
+    #[test]
+    fn probes_line_profile_audit_and_gci_convergence_work() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        scene.grid_resolution = 24;
+        scene.criteria.target_max_temp_c = Some(105.0);
+        let sol = solve_thermal_3d(&scene).expect("solve with probes");
+        assert_eq!(sol.probe_readings.len(), 3);
+        // Die center probe must be hotter than fin tip probe
+        assert!(
+            sol.probe_readings[0].t_c > sol.probe_readings[2].t_c + 2.0,
+            "die={}C fin_tip={}C",
+            sol.probe_readings[0].t_c,
+            sol.probe_readings[2].t_c
+        );
+        let line_z = sample_line_profile(&sol, 2, 0.5, 0.5, 24);
+        assert!(line_z.len() >= 8);
+        assert_eq!(sol.spec_audit.overall, AuditVerdict::Pass);
+
+        let gci = run_mesh_convergence_study(&scene, &[18, 26]).expect("GCI study");
+        assert_eq!(gci.points.len(), 2);
+        assert!(gci.richardson_t_max_c.is_finite());
+        assert!(gci.gci_fine_pct >= 0.0);
     }
 }

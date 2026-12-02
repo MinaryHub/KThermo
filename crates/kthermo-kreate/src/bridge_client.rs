@@ -408,6 +408,8 @@ pub fn pull_bodies_with_assignments(
             shape: VolumeShape::CustomMesh,
             heat_power_w: power,
             fixed_temperature_k: fixed_t,
+            custom_material: None,
+            load_profile: kthermo_core::mesh3d::HeatLoadProfile::Constant,
         });
     }
     Ok(bodies)

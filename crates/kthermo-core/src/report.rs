@@ -145,6 +145,41 @@ pub fn generate_thermal_csv(scene: &ThermalScene3D, sol: &ThermalSolution3D) -> 
         }
     }
 
+    if !sol.probe_readings.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Probe,Body,X_mm,Y_mm,Z_mm,Temp_C,HeatFlux_W_m2,ThermalStress_MPa"
+        );
+        for p in &sol.probe_readings {
+            let _ = writeln!(
+                out,
+                "{},{},{:.2},{:.2},{:.2},{:.3},{:.1},{:.3}",
+                escape_csv(&p.name),
+                escape_csv(&p.body_name),
+                p.pos_m[0] * 1e3,
+                p.pos_m[1] * 1e3,
+                p.pos_m[2] * 1e3,
+                p.t_c,
+                p.heat_flux_w_m2,
+                p.thermal_stress_mpa
+            );
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "AuditCheck,Measured,Requirement,Verdict");
+    for chk in &sol.spec_audit.checks {
+        let _ = writeln!(
+            out,
+            "{},{},{},{}",
+            escape_csv(&chk.name_en),
+            escape_csv(&chk.measured),
+            escape_csv(&chk.requirement),
+            chk.verdict.label_en()
+        );
+    }
+
     out
 }
 
@@ -519,6 +554,53 @@ pub fn generate_thermal_html(
         );
     }
     let _ = writeln!(html, "</tbody></table></div>");
+
+    // Design Spec Audit Table
+    let _ = writeln!(
+        html,
+        r#"<div class="section"><h2>실무 설계 기준 적합성 검토 (Overall: {})</h2>
+<table><thead><tr><th>검토 항목</th><th>해석 측정값</th><th>설계 요구 기준</th><th>판정</th></tr></thead><tbody>"#,
+        escape_html(sol.spec_audit.overall.label_ko())
+    );
+    for chk in &sol.spec_audit.checks {
+        let cls = match chk.verdict {
+            crate::solver3d::AuditVerdict::Pass => "pass",
+            crate::solver3d::AuditVerdict::Marginal | crate::solver3d::AuditVerdict::Fail => "warn",
+        };
+        let _ = writeln!(
+            html,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"badge {cls}\">{}</span></td></tr>",
+            escape_html(&chk.name_ko),
+            escape_html(&chk.measured),
+            escape_html(&chk.requirement),
+            chk.verdict.label_en()
+        );
+    }
+    let _ = writeln!(html, "</tbody></table></div>");
+
+    // Virtual Thermocouple Probes Table
+    if !sol.probe_readings.is_empty() {
+        let _ = writeln!(
+            html,
+            r#"<div class="section"><h2>가상 열전대 프로브 측정값 (Virtual Thermocouples)</h2>
+<table><thead><tr><th>프로브명</th><th>부품</th><th>좌표 (X, Y, Z) [mm]</th><th>온도 [°C]</th><th>열유속 [W/m²]</th><th>열응력 [MPa]</th></tr></thead><tbody>"#
+        );
+        for p in &sol.probe_readings {
+            let _ = writeln!(
+                html,
+                "<tr><td>{}</td><td>{}</td><td>({:.1}, {:.1}, {:.1})</td><td><b>{:.2}</b></td><td>{:.0}</td><td>{:.2}</td></tr>",
+                escape_html(&p.name),
+                escape_html(&p.body_name),
+                p.pos_m[0] * 1e3,
+                p.pos_m[1] * 1e3,
+                p.pos_m[2] * 1e3,
+                p.t_c,
+                p.heat_flux_w_m2,
+                p.thermal_stress_mpa
+            );
+        }
+        let _ = writeln!(html, "</tbody></table></div>");
+    }
 
     // Boundary Conditions & Contact Interfaces
     let _ = writeln!(

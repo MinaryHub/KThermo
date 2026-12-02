@@ -15,7 +15,7 @@ use kthermo_core::mesh3d::{
 };
 use kthermo_core::psychrometrics::{psychro_from_tdb_rh, solve_hvac_coil};
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
-use kthermo_core::solver3d::solve_thermal_3d;
+use kthermo_core::solver3d::{run_mesh_convergence_study, solve_thermal_3d};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::{
     detect_kreate_contacts, discover_kreate, push_battery_coldplate_to_kreate,
@@ -36,6 +36,7 @@ fn print_help() {
   kthermo-cli thermal3d [Cpu|Battery|Pipe|Pcb] [out.glb] [--cfd] [--velocity 3.5] [--transient 60]
                         [--contact-r 2.5e-5] [--html report.html] [--csv report.csv]
                                                   3D 유한체적 열전달·CFD 해석 및 GLB/HTML/CSV 내보내기
+  kthermo-cli convergence [Cpu|Battery|Pipe|Pcb]  ASME V&V 20 다중 격자 수렴성 검증(GCI & 리처드슨 외삽)
   kthermo-cli kreate-heatsink [W_watts]           실행 중인 Kreate에 최적 방열판 3D 모델 생성
   kthermo-cli kreate-battery [rows] [cols] [W]    실행 중인 Kreate에 EV 배터리+수냉 콜드플레이트 생성
   kthermo-cli kreate-hx                           실행 중인 Kreate에 다관식 열교환기 3D 어셈블리 생성
@@ -342,6 +343,22 @@ fn main() -> anyhow::Result<()> {
                     "hotspot_pins_reply": pins
                 }))?
             );
+        }
+        "convergence" => {
+            let preset = match args
+                .get(1)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+                .unwrap_or("cpu")
+            {
+                "battery" => ThermalPreset3D::BatteryPackCooling,
+                "pipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "pcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let scene = ThermalScene3D::from_preset(preset);
+            let study = run_mesh_convergence_study(&scene, &[20, 30, 42])?;
+            println!("{}", serde_json::to_string_pretty(&study)?);
         }
         _ => print_help(),
     }

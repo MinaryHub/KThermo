@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! `kthermo-mcp`: Model Context Protocol (MCP) server for KThermo + Kreate bidirectional thermal engineering.
 //!
 //! Works in **two seamless modes**:
@@ -23,15 +24,19 @@ use kthermo_core::hx::{
 };
 use kthermo_core::materials::{SolidMaterial, SolidMaterialId};
 use kthermo_core::mesh3d::{
-    export_thermal_glb, export_thermal_obj, import_cad_mesh, BatteryColdplateSpec, BodyPart,
-    FaceBoundaryKind, FaceBoundaryPatch, FaceSide, ThermalPreset3D, ThermalScene3D, VolumeShape,
+    export_thermal_glb, export_thermal_obj, import_cad_mesh_with_unit, BatteryColdplateSpec,
+    BodyPart, CadLengthUnit, FaceBoundaryKind, FaceBoundaryPatch, FaceSide, HeatLoadProfile,
+    ThermalPreset3D, ThermalProbe, ThermalScene3D, VolumeShape,
 };
 use kthermo_core::psychrometrics::{
     psychro_from_tdb_rh, psychro_from_tdb_twb, psychro_from_tdb_w, solve_hvac_adiabatic_mixing,
     solve_hvac_coil,
 };
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
-use kthermo_core::solver3d::{closed_loop_heatsink_optimize, solve_thermal_3d};
+use kthermo_core::solver3d::{
+    closed_loop_heatsink_optimize, run_mesh_convergence_study, sample_line_profile,
+    solve_thermal_3d,
+};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::{
     capture_kreate_viewport, contacts_to_thermal_interfaces, detect_kreate_contacts,
@@ -220,6 +225,12 @@ pub fn tools() -> Value {
                     "cfd_fluid": { "type": "string", "default": "Air", "description": "Air or Water" },
                     "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
                     "cfd_axis": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY"], "default": "PosY" },
+                    "cad_unit": {
+                        "type": "string",
+                        "enum": ["AutoDetect", "mm", "m", "in"],
+                        "default": "AutoDetect",
+                        "description": "CAD length unit when loading mesh_path (.stl/.obj); AutoDetect converts >5.0 bounds from mm to m"
+                    },
                     "face_bcs": {
                         "type": "array",
                         "description": "Optional per-face boundary conditions: [{side:'PosZ', kind:'HeatFlux'|'FixedTemp'|'Convection'|'Adiabatic', value:5000, body_name:'*'}]",
@@ -364,6 +375,78 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Optional absolute path to also save the PNG" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "mesh_convergence_study",
+            "description": "Runs an ASME V&V 20 multi-grid mesh convergence study (Coarse -> Medium -> Fine) on a 3D thermal preset and computes Richardson-extrapolated asymptotic T_max and Fine-Grid Convergence Index (GCI_fine %).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"],
+                        "default": "CpuFinnedHeatsink"
+                    },
+                    "resolutions": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 14, "maximum": 72 },
+                        "default": [20, 30, 42],
+                        "description": "Ascending grid resolutions along longest axis"
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "sample_thermal_probes",
+            "description": "Evaluates named 3D virtual thermocouple probes via trilinear interpolation and extracts a 1D centerline temperature profile T(x/y/z) [mm -> °C].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"],
+                        "default": "CpuFinnedHeatsink"
+                    },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "default": 32 },
+                    "probes": {
+                        "type": "array",
+                        "description": "Optional custom thermocouple locations: [{name:'TC_Custom', pos_mm:[x,y,z]}]",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "pos_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                            }
+                        }
+                    },
+                    "line_axis": { "type": "string", "enum": ["X", "Y", "Z"], "default": "X" },
+                    "n_samples": { "type": "integer", "minimum": 8, "maximum": 100, "default": 32 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "audit_thermal_design",
+            "description": "Performs a production PASS / MARGINAL / FAIL engineering design audit checking peak temperature limit & safety margin, thermo-elastic stress Factor of Safety (FoS), optional CFD pressure-drop ceiling, and FVM energy conservation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"],
+                        "default": "CpuFinnedHeatsink"
+                    },
+                    "target_max_temp_c": { "type": "number", "description": "Optional explicit maximum allowable temperature [°C] (overrides material limits)" },
+                    "min_temp_margin_c": { "type": "number", "default": 10.0 },
+                    "min_stress_fos": { "type": "number", "default": 1.5 },
+                    "max_pressure_drop_pa": { "type": "number", "description": "Optional maximum allowable CFD pressure drop [Pa]" },
+                    "enable_cfd": { "type": "boolean", "default": false },
+                    "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "default": 32 }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -1083,7 +1166,17 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
         }
         "solve_3d_thermal" => {
             let mut scene = if let Some(path_str) = args.get("mesh_path").and_then(Value::as_str) {
-                let mesh = import_cad_mesh(Path::new(path_str))
+                let cad_unit = match args
+                    .get("cad_unit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("AutoDetect")
+                {
+                    "mm" | "Millimeters" => CadLengthUnit::Millimeters,
+                    "m" | "Meters" => CadLengthUnit::Meters,
+                    "in" | "inch" | "Inches" => CadLengthUnit::Inches,
+                    _ => CadLengthUnit::AutoDetect,
+                };
+                let imp = import_cad_mesh_with_unit(Path::new(path_str), cad_unit)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
                 let mat = args
                     .get("material")
@@ -1099,10 +1192,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     bodies: vec![BodyPart {
                         name: "Imported_CAD_Part".into(),
                         material: mat,
-                        mesh,
+                        mesh: imp.mesh,
                         shape: VolumeShape::CustomMesh,
                         heat_power_w: q,
                         fixed_temperature_k: None,
+                        custom_material: None,
+                        load_profile: HeatLoadProfile::Constant,
                     }],
                     ..ThermalScene3D::default()
                 }
@@ -1237,6 +1332,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "nonlinear_iterations": sol.nonlinear_iterations,
                 "final_residual": sol.final_residual,
                 "bodies": sol.body_summaries,
+                "probe_readings": sol.probe_readings,
+                "spec_audit": sol.spec_audit,
                 "transient_frame_count": sol.transient_frames.len(),
                 "cfd_result": sol.cfd_result.as_ref().map(|c| json!({
                     "fluid": c.fluid.label_en(),
@@ -1737,6 +1834,134 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 fail("KThermo 데스크톱 창이 열려 있지 않아 실시간 뷰포트 캡처를 건너뛰었습니다. (솔버 계산 도구는 창 없이도 모두 작동합니다)".into())
             }
         }
+        "mesh_convergence_study" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let resolutions: Vec<usize> = args
+                .get("resolutions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|v| v as usize)
+                        .collect()
+                })
+                .filter(|v: &Vec<usize>| v.len() >= 2)
+                .unwrap_or_else(|| vec![20, 30, 42]);
+            let scene = ThermalScene3D::from_preset(preset);
+            let study = run_mesh_convergence_study(&scene, &resolutions)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            text_ok(serde_json::to_value(&study).unwrap_or_default())
+        }
+        "sample_thermal_probes" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let mut scene = ThermalScene3D::from_preset(preset);
+            if let Some(res) = args.get("grid_resolution").and_then(Value::as_u64) {
+                scene.grid_resolution = (res as usize).clamp(16, 72);
+            }
+            if let Some(arr) = args.get("probes").and_then(Value::as_array) {
+                for item in arr {
+                    let pname = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("TC_Custom")
+                        .to_string();
+                    if let Some(p) = item.get("pos_mm").and_then(Value::as_array) {
+                        if p.len() == 3 {
+                            let x = p[0].as_f64().unwrap_or(0.0) as f32 * 1e-3;
+                            let y = p[1].as_f64().unwrap_or(0.0) as f32 * 1e-3;
+                            let z = p[2].as_f64().unwrap_or(0.0) as f32 * 1e-3;
+                            scene.probes.push(ThermalProbe {
+                                name: pname,
+                                pos_m: [x, y, z],
+                            });
+                        }
+                    }
+                }
+            }
+            let axis_str = args.get("line_axis").and_then(Value::as_str).unwrap_or("X");
+            let axis_idx = match axis_str {
+                "Y" | "y" => 1,
+                "Z" | "z" => 2,
+                _ => 0,
+            };
+            let n_samples = args.get("n_samples").and_then(Value::as_u64).unwrap_or(32) as usize;
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let line = sample_line_profile(&sol, axis_idx, 0.5, 0.5, n_samples);
+            text_ok(json!({
+                "title": scene.title,
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "probe_readings": sol.probe_readings,
+                "line_axis": axis_str,
+                "line_profile": line
+            }))
+        }
+        "audit_thermal_design" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let mut scene = ThermalScene3D::from_preset(preset);
+            if let Some(res) = args.get("grid_resolution").and_then(Value::as_u64) {
+                scene.grid_resolution = (res as usize).clamp(16, 72);
+            }
+            if let Some(tlim) = args.get("target_max_temp_c").and_then(Value::as_f64) {
+                scene.criteria.target_max_temp_c = Some(tlim);
+            }
+            if let Some(m) = args.get("min_temp_margin_c").and_then(Value::as_f64) {
+                scene.criteria.min_temp_margin_c = m.max(0.0);
+            }
+            if let Some(fos) = args.get("min_stress_fos").and_then(Value::as_f64) {
+                scene.criteria.min_stress_fos = fos.max(1.0);
+            }
+            if let Some(dp) = args.get("max_pressure_drop_pa").and_then(Value::as_f64) {
+                scene.criteria.max_pressure_drop_pa = Some(dp.max(1.0));
+            }
+            if let Some(v) = args.get("enable_cfd").and_then(Value::as_bool) {
+                scene.cfd.enabled = v;
+                scene.cfd.t_inlet_k = scene.t_ambient_k;
+            }
+            if let Some(v) = args.get("cfd_velocity_m_s").and_then(Value::as_f64) {
+                scene.cfd.inlet_velocity_m_s = v;
+            }
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            text_ok(json!({
+                "title": scene.title,
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "max_thermal_stress_mpa": sol.max_thermal_stress_mpa,
+                "r_theta_ja_k_w": sol.r_theta_ja_k_w,
+                "pressure_drop_pa": sol.cfd_result.as_ref().map(|c| c.pressure_drop_pa),
+                "spec_audit": sol.spec_audit,
+                "probe_readings": sol.probe_readings,
+                "diagnosis_ko": sol.diagnosis_ko,
+                "diagnosis_en": sol.diagnosis_en
+            }))
+        }
         unknown => Err(ProtocolOrToolErr::UnknownTool(unknown.to_string())),
     }
 }
@@ -1762,7 +1987,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 19);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 22);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -1784,6 +2009,8 @@ mod tests {
         let txt = solve["result"]["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("t_max_celsius"));
         assert!(txt.contains("pressure_drop_pa"));
+        assert!(txt.contains("spec_audit"));
+        assert!(txt.contains("probe_readings"));
 
         let psy = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -1840,5 +2067,42 @@ mod tests {
         let bat_txt = bat["result"]["content"][0]["text"].as_str().unwrap();
         assert!(bat_txt.contains("KThermo_Battery_ColdPlate"));
         assert!(bat_txt.contains("t_max_celsius"));
+
+        let conv = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "mesh_convergence_study",
+                "arguments": {
+                    "preset": "CpuFinnedHeatsink",
+                    "resolutions": [16, 22, 30]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(conv["result"]["isError"], false);
+        let conv_txt = conv["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(conv_txt.contains("gci_fine_pct"));
+        assert!(conv_txt.contains("richardson_t_max_c"));
+
+        let audit = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "audit_thermal_design",
+                "arguments": {
+                    "preset": "MultiChipPcb",
+                    "target_max_temp_c": 100.0,
+                    "grid_resolution": 20
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(audit["result"]["isError"], false);
+        let audit_txt = audit["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(audit_txt.contains("spec_audit"));
+        assert!(audit_txt.contains("min_stress_fos"));
     }
 }

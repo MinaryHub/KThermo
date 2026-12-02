@@ -9,7 +9,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use kthermo_core::cycles::{CycleResult, CycleSweepResult};
 use kthermo_core::fluids::FluidState;
 use kthermo_core::psychrometrics::{psychro_rh_curve, HvacCoilResult};
-use kthermo_core::solver3d::TransientStepRecord;
+use kthermo_core::solver3d::{LineProfilePoint, TransientStepRecord};
 use kthermo_core::ColormapKind;
 
 use crate::i18n::Lang;
@@ -800,5 +800,91 @@ pub fn draw_psychrometric_chart(ui: &mut Ui, coil: &HvacCoilResult, lang: Lang) 
         "W [g/kg]",
         FontId::monospace(9.5),
         Color32::from_rgb(175, 190, 215),
+    );
+}
+
+/// Renders a 1D spatial temperature profile `T(coord_mm)` along X, Y, or Z centerline.
+pub fn draw_line_profile_chart(
+    ui: &mut Ui,
+    pts: &[LineProfilePoint],
+    axis_label: &str,
+    lang: Lang,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let desired = Vec2::new(ui.available_width().max(200.0), 145.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 6.0, Color32::from_rgb(14, 18, 28));
+    p.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgb(42, 52, 72)),
+        egui::StrokeKind::Inside,
+    );
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 42.0, rect.top() + 20.0),
+        Pos2::new(rect.right() - 12.0, rect.bottom() - 24.0),
+    );
+    let x_min = pts.first().map(|q| q.coord_mm).unwrap_or(0.0);
+    let x_max = pts
+        .last()
+        .map(|q| q.coord_mm)
+        .unwrap_or(1.0)
+        .max(x_min + 0.1);
+    let mut y_min = pts.iter().map(|q| q.t_c).fold(f64::INFINITY, f64::min);
+    let mut y_max = pts.iter().map(|q| q.t_c).fold(f64::NEG_INFINITY, f64::max);
+    let y_span = (y_max - y_min).max(1.0);
+    y_min -= 0.08 * y_span;
+    y_max += 0.10 * y_span;
+
+    let map = |x: f64, y: f64| -> Pos2 {
+        let fx = ((x - x_min) / (x_max - x_min)).clamp(0.0, 1.0) as f32;
+        let fy = ((y - y_min) / (y_max - y_min).max(1e-6)).clamp(0.0, 1.0) as f32;
+        Pos2::new(
+            plot.left() + fx * plot.width(),
+            plot.bottom() - fy * plot.height(),
+        )
+    };
+    for i in 0..=3 {
+        let f = i as f32 / 3.0;
+        let gy = plot.bottom() - f * plot.height();
+        p.line_segment(
+            [Pos2::new(plot.left(), gy), Pos2::new(plot.right(), gy)],
+            Stroke::new(1.0, Color32::from_rgb(26, 33, 48)),
+        );
+        let yv = y_min + f as f64 * (y_max - y_min);
+        p.text(
+            Pos2::new(plot.left() - 4.0, gy),
+            Align2::RIGHT_CENTER,
+            format!("{yv:.0}°"),
+            FontId::monospace(9.2),
+            Color32::from_rgb(148, 163, 184),
+        );
+    }
+    let line: Vec<Pos2> = pts.iter().map(|q| map(q.coord_mm, q.t_c)).collect();
+    p.add(egui::Shape::line(
+        line,
+        Stroke::new(2.2, Color32::from_rgb(56, 189, 248)),
+    ));
+    p.text(
+        Pos2::new(plot.left(), rect.top() + 9.0),
+        Align2::LEFT_CENTER,
+        format!(
+            "{} ({axis_label}: {:.1}→{:.1} mm)",
+            lang.pick("1D 중심선 온도 분포", "1D Centerline Profile"),
+            x_min,
+            x_max
+        ),
+        FontId::proportional(10.5),
+        Color32::from_rgb(205, 218, 238),
+    );
+    p.text(
+        Pos2::new(plot.center().x, rect.bottom() - 8.0),
+        Align2::CENTER_CENTER,
+        format!("{axis_label} [mm]"),
+        FontId::monospace(9.5),
+        Color32::from_rgb(148, 163, 184),
     );
 }
