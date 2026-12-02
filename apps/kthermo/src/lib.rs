@@ -113,9 +113,21 @@ impl KThermoApp {
         };
         if self.state.mesh_dirty_gpu {
             if let Some(ref sol) = self.state.solution_3d {
-                g.thermal_renderer.upload_solution(
+                let warped = if self.state.warpage_scale > 0.5 {
+                    let (m, um) = kthermo_core::solver3d::build_warped_mesh(
+                        &self.state.scene_3d,
+                        sol,
+                        self.state.warpage_scale,
+                    );
+                    self.state.last_warpage_um = um;
+                    Some(m)
+                } else {
+                    None
+                };
+                g.thermal_renderer.upload_solution_with_mesh(
                     &g.device,
                     sol,
+                    warped.as_ref(),
                     self.state.colormap,
                     self.state.field_mode,
                     self.state.transient_frame_idx,
@@ -184,9 +196,21 @@ impl KThermoApp {
 
         if self.state.mesh_dirty_gpu {
             if let Some(ref sol) = self.state.solution_3d {
-                g.thermal_renderer.upload_solution(
+                let warped = if self.state.warpage_scale > 0.5 {
+                    let (m, um) = kthermo_core::solver3d::build_warped_mesh(
+                        &self.state.scene_3d,
+                        sol,
+                        self.state.warpage_scale,
+                    );
+                    self.state.last_warpage_um = um;
+                    Some(m)
+                } else {
+                    None
+                };
+                g.thermal_renderer.upload_solution_with_mesh(
                     &g.device,
                     sol,
+                    warped.as_ref(),
                     self.state.colormap,
                     self.state.field_mode,
                     self.state.transient_frame_idx,
@@ -226,9 +250,21 @@ impl KThermoApp {
         }
         if self.state.mesh_dirty_gpu {
             if let Some(ref sol) = self.state.solution_3d {
-                g.thermal_renderer.upload_solution(
+                let warped = if self.state.warpage_scale > 0.5 {
+                    let (m, um) = kthermo_core::solver3d::build_warped_mesh(
+                        &self.state.scene_3d,
+                        sol,
+                        self.state.warpage_scale,
+                    );
+                    self.state.last_warpage_um = um;
+                    Some(m)
+                } else {
+                    None
+                };
+                g.thermal_renderer.upload_solution_with_mesh(
                     &g.device,
                     sol,
+                    warped.as_ref(),
                     self.state.colormap,
                     self.state.field_mode,
                     self.state.transient_frame_idx,

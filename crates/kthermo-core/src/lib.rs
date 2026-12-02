@@ -1,9 +1,11 @@
 //! `kthermo-core`: Expert-grade pure-Rust thermodynamics, heat-exchanger, and 3D thermal FEA/FVM solver.
 
+pub mod benchmarks;
 pub mod cad_step_iges;
 pub mod cfd_channel;
 pub mod cycles;
 pub mod doe;
+pub mod flow_network;
 pub mod fluids;
 pub mod hx;
 pub mod jedec;
@@ -11,6 +13,7 @@ pub mod materials;
 pub mod mesh3d;
 pub mod project;
 pub mod psychrometrics;
+pub mod reliability;
 pub mod report;
 pub mod solver3d;
 

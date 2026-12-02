@@ -8,6 +8,9 @@ use std::time::Instant;
 use egui::{Color32, RichText, ScrollArea, Sense, Slider, Stroke, Ui, Vec2};
 use glam::Vec3;
 
+#[cfg(not(target_os = "android"))]
+use kthermo_core::benchmarks::export_vv_certificate_html;
+use kthermo_core::benchmarks::{run_vv_benchmarks, BenchmarkSuiteResult};
 use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::cycles::{
     solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleResult, CycleSweepParam,
@@ -18,6 +21,9 @@ use kthermo_core::doe::{
 };
 #[cfg(not(target_os = "android"))]
 use kthermo_core::doe::{export_doe_csv, export_doe_html};
+use kthermo_core::flow_network::{
+    default_ev_manifold_branches, solve_parallel_flow_network, ParallelFlowNetworkResult,
+};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind, FluidState,
 };
@@ -40,6 +46,12 @@ use kthermo_core::project::{load_project, save_project};
 use kthermo_core::project::{KThermoProject, KreateThermalAssignment, PROJECT_SCHEMA_VERSION};
 use kthermo_core::psychrometrics::{psychro_from_tdb_rh, solve_hvac_coil, HvacCoilResult};
 #[cfg(not(target_os = "android"))]
+use kthermo_core::reliability::export_spice_netlist;
+use kthermo_core::reliability::{
+    extract_rc_thermal_network, solve_fan_operating_point, FanCurvePreset, FanOperatingPointResult,
+    ThermalRcNetwork,
+};
+#[cfg(not(target_os = "android"))]
 use kthermo_core::report::export_thermal_csv;
 use kthermo_core::solver3d::{
     closed_loop_heatsink_optimize, run_mesh_convergence_study, sample_line_profile,
@@ -52,7 +64,7 @@ use kthermo_kreate::bridge_client::{
     infer_material_from_name, kreate_redo, kreate_undo, pull_bodies_with_assignments,
     push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_heatsink_to_kreate,
     push_hotspot_markers_to_kreate, push_thermal_colors_to_kreate, push_thermal_glb_to_kreate,
-    KreateContactPair, KreateEndpoint, KreateObjectSummary,
+    push_warped_glb_to_kreate, KreateContactPair, KreateEndpoint, KreateObjectSummary,
 };
 
 use crate::i18n::{CoolingEnvironmentPreset, Lang, UxLevel, WorkspaceTab};
@@ -61,7 +73,9 @@ use crate::plots::{
     draw_jedec_derating_chart, draw_line_profile_chart, draw_parametric_sweep_chart,
     draw_psychrometric_chart, draw_transient_curve, DiagramKind,
 };
-use crate::renderer3d::{FieldMode3D, OrbitCamera, SliceAxis};
+use crate::renderer3d::{
+    pick_surface_point, FieldMode3D, OrbitCamera, PickedSurfacePoint, SliceAxis,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlashPairUi {
@@ -108,7 +122,7 @@ pub struct AppState {
     pub new_bc_value: f64,
     pub new_bc_body_idx: usize,
 
-    // v0.5.0 / v0.6.0 Industrial Production UI state
+    // v0.5.0 / v0.6.0 / v0.7.0 Industrial Production UI state
     pub cad_import_unit: CadLengthUnit,
     pub transient_profile_idx: usize,
     pub line_profile_axis: usize,
@@ -117,6 +131,14 @@ pub struct AppState {
     pub convergence_study: Option<MeshConvergenceStudy>,
     pub doe_template: DoeTemplate,
     pub doe_result: Option<DoeMatrixResult>,
+    pub warpage_scale: f32,
+    pub last_warpage_um: f64,
+    pub picked_point: Option<PickedSurfacePoint>,
+    pub rc_network: Option<ThermalRcNetwork>,
+    pub fan_preset: FanCurvePreset,
+    pub fan_op: Option<FanOperatingPointResult>,
+    pub flow_network: Option<ParallelFlowNetworkResult>,
+    pub vv_benchmarks: Option<BenchmarkSuiteResult>,
 
     // Multi-touch tracking for Android / touchscreens
     pub active_touches: HashMap<u64, egui::Pos2>,
@@ -231,6 +253,14 @@ impl Default for AppState {
             convergence_study: None,
             doe_template: DoeTemplate::MaterialVsAirflow,
             doe_result: None,
+            warpage_scale: 0.0,
+            last_warpage_um: 0.0,
+            picked_point: None,
+            rc_network: None,
+            fan_preset: FanCurvePreset::Server80mmHighStatic,
+            fan_op: None,
+            flow_network: None,
+            vv_benchmarks: None,
             active_touches: HashMap::new(),
             prev_pinch_dist: None,
             prev_pinch_center: None,
@@ -2419,6 +2449,260 @@ fn draw_thermal_3d_tab(
                             }
                         });
 
+                        // v0.7.0 Reliability (Foster/Cauer RC + SPICE), Fan P-Q & Parallel Flow Network
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(lang.pick(
+                            "⚡ RC 열회로망(SPICE) · 팬 P-Q · 병렬 유로",
+                            "⚡ RC Network (SPICE) · Fan P-Q · Flow Net",
+                        ))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(lang.pick("⚡ Foster/Cauer RC 추출", "⚡ Extract RC"))
+                                    .clicked()
+                                {
+                                    match extract_rc_thermal_network(&state.scene_3d, Some(sol), 4) {
+                                        Ok(rc) => {
+                                            state.status_toast =
+                                                lang.pick(&rc.summary_ko, &rc.summary_en).to_string();
+                                            state.rc_network = Some(rc);
+                                        }
+                                        Err(e) => state.status_toast = format!("{e}"),
+                                    }
+                                }
+                                #[cfg(not(target_os = "android"))]
+                                if let Some(ref rc) = state.rc_network.clone() {
+                                    if ui
+                                        .small_button(lang.pick("💾 SPICE .cir 저장", "💾 Save SPICE"))
+                                        .clicked()
+                                    {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_file_name("kthermo_rc_network.cir")
+                                            .add_filter("SPICE Netlist", &["cir", "sp", "lib"])
+                                            .save_file()
+                                        {
+                                            match export_spice_netlist(&path, rc) {
+                                                Ok(_) => {
+                                                    state.status_toast = format!(
+                                                        "SPICE 넷리스트 저장: {}",
+                                                        path.display()
+                                                    );
+                                                }
+                                                Err(e) => state.status_toast = format!("{e}"),
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            if let Some(ref rc) = state.rc_network {
+                                ui.label(
+                                    RichText::new(lang.pick(&rc.summary_ko, &rc.summary_en))
+                                        .size(10.6)
+                                        .color(Color32::from_rgb(134, 239, 172)),
+                                );
+                                egui::Grid::new("rc_foster_grid")
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong("Stage");
+                                        ui.strong("R [K/W]");
+                                        ui.strong("C [J/K]");
+                                        ui.strong("τ [s]");
+                                        ui.end_row();
+                                        for st in &rc.foster_stages {
+                                            ui.monospace(format!("F{}", st.stage));
+                                            ui.monospace(format!("{:.4}", st.r_k_w));
+                                            ui.monospace(format!("{:.2}", st.c_j_k));
+                                            ui.monospace(format!("{:.2}", st.tau_s));
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                egui::ComboBox::from_id_salt("fan_pq_combo")
+                                    .width(170.0)
+                                    .selected_text(lang.pick(
+                                        state.fan_preset.label_ko(),
+                                        state.fan_preset.label_en(),
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for fp in FanCurvePreset::ALL {
+                                            ui.selectable_value(
+                                                &mut state.fan_preset,
+                                                fp,
+                                                lang.pick(fp.label_ko(), fp.label_en()),
+                                            );
+                                        }
+                                    });
+                                if ui
+                                    .small_button(lang.pick("⟳ 팬 운전점", "⟳ Match Fan"))
+                                    .clicked()
+                                {
+                                    let op =
+                                        solve_fan_operating_point(&state.scene_3d, state.fan_preset);
+                                    state.status_toast =
+                                        lang.pick(&op.summary_ko, &op.summary_en).to_string();
+                                    state.fan_op = Some(op);
+                                }
+                                if let Some(ref op) = state.fan_op.clone() {
+                                    if ui
+                                        .small_button(lang.pick("CFD 유속 적용", "Apply to CFD"))
+                                        .clicked()
+                                    {
+                                        state.scene_3d.cfd.enabled = true;
+                                        state.scene_3d.cfd.inlet_velocity_m_s =
+                                            op.operating_velocity_m_s;
+                                        state.run_3d_solver();
+                                    }
+                                }
+                            });
+                            if let Some(ref op) = state.fan_op {
+                                ui.monospace(format!(
+                                    "Q={:.1} CFM | v={:.2} m/s | ΔP={:.1} Pa | W_elec={:.1}W",
+                                    op.operating_flow_cfm,
+                                    op.operating_velocity_m_s,
+                                    op.operating_dp_pa,
+                                    op.fan_electric_power_w
+                                ));
+                            }
+
+                            ui.separator();
+                            if ui
+                                .small_button(lang.pick(
+                                    "🌊 병렬 냉각수 매니폴드 유로 해석 (4분기)",
+                                    "🌊 Solve Parallel Manifold Network (4-Br)",
+                                ))
+                                .clicked()
+                            {
+                                let branches = default_ev_manifold_branches();
+                                match solve_parallel_flow_network(
+                                    FluidKind::Water,
+                                    295.15,
+                                    0.08,
+                                    &branches,
+                                ) {
+                                    Ok(net) => {
+                                        state.status_toast =
+                                            lang.pick(&net.summary_ko, &net.summary_en).to_string();
+                                        state.flow_network = Some(net);
+                                    }
+                                    Err(e) => state.status_toast = format!("{e}"),
+                                }
+                            }
+                            if let Some(ref net) = state.flow_network {
+                                ui.label(
+                                    RichText::new(lang.pick(&net.summary_ko, &net.summary_en))
+                                        .size(10.6)
+                                        .color(Color32::from_rgb(125, 211, 252)),
+                                );
+                                egui::Grid::new("flow_net_grid")
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong("Branch");
+                                        ui.strong("LPM");
+                                        ui.strong("Re");
+                                        ui.strong("T_out");
+                                        ui.end_row();
+                                        for b in &net.branches {
+                                            ui.monospace(&b.name);
+                                            ui.monospace(format!("{:.2}", b.volume_flow_lpm));
+                                            ui.monospace(format!("{:.0}", b.reynolds));
+                                            ui.monospace(format!("{:.1}°C", b.t_outlet_c));
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        });
+
+                        // v0.7.0 NAFEMS / Closed-Form Analytical V&V Verification Suite
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(lang.pick(
+                            "✓ NAFEMS / 해석해 V&V 솔버 검증 인증",
+                            "✓ NAFEMS / Analytical V&V Benchmarks",
+                        ))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button(lang.pick("▶ 4종 V&V 검증 실행", "▶ Run 4 V&V Cases"))
+                                    .clicked()
+                                {
+                                    match run_vv_benchmarks() {
+                                        Ok(res) => {
+                                            state.status_toast = lang
+                                                .pick(&res.summary_ko, &res.summary_en)
+                                                .to_string();
+                                            state.vv_benchmarks = Some(res);
+                                        }
+                                        Err(e) => state.status_toast = format!("{e}"),
+                                    }
+                                }
+                                #[cfg(not(target_os = "android"))]
+                                if let Some(ref vv) = state.vv_benchmarks.clone() {
+                                    if ui
+                                        .small_button(lang.pick(
+                                            "💾 HTML 인증서 저장",
+                                            "💾 Export QA HTML",
+                                        ))
+                                        .clicked()
+                                    {
+                                        if let Some(path) = rfd::FileDialog::new()
+                                            .set_file_name("kthermo_vv_certificate.html")
+                                            .add_filter("HTML", &["html"])
+                                            .save_file()
+                                        {
+                                            match export_vv_certificate_html(&path, vv) {
+                                                Ok(_) => {
+                                                    state.status_toast = format!(
+                                                        "V&V 검증 인증서 저장: {}",
+                                                        path.display()
+                                                    );
+                                                }
+                                                Err(e) => state.status_toast = format!("{e}"),
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            if let Some(ref vv) = state.vv_benchmarks {
+                                ui.label(
+                                    RichText::new(lang.pick(&vv.summary_ko, &vv.summary_en))
+                                        .size(10.8)
+                                        .strong()
+                                        .color(if vv.all_passed {
+                                            Color32::from_rgb(74, 222, 128)
+                                        } else {
+                                            Color32::from_rgb(248, 113, 113)
+                                        }),
+                                );
+                                egui::Grid::new("vv_bench_grid")
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong("ID");
+                                        ui.strong("Exact");
+                                        ui.strong("FVM");
+                                        ui.strong("Err%");
+                                        ui.end_row();
+                                        for c in &vv.cases {
+                                            ui.monospace(&c.id);
+                                            ui.monospace(format!("{:.2}", c.analytical_value));
+                                            ui.monospace(format!("{:.2}", c.numerical_value));
+                                            ui.label(
+                                                RichText::new(format!("{:.2}%", c.rel_error_pct))
+                                                    .color(if c.passed {
+                                                        Color32::from_rgb(110, 231, 183)
+                                                    } else {
+                                                        Color32::from_rgb(248, 113, 113)
+                                                    }),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        });
+
                         if state.ux_level == UxLevel::Expert {
                             ui.add_space(4.0);
                             ui.monospace(format!(
@@ -2516,6 +2800,57 @@ fn draw_thermal_3d_tab(
                                 Slider::new(&mut state.slice_frac, 0.05..=0.98).show_value(false),
                             );
                         }
+                        ui.separator();
+                        ui.label(lang.pick("열변형:", "Warp:"));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut state.warpage_scale)
+                                    .range(0.0..=200.0)
+                                    .speed(2.0)
+                                    .suffix("×"),
+                            )
+                            .on_hover_text(lang.pick(
+                                "온도 분포와 열팽창계수(CTE)에 따른 3D 열변형 과장 배율 (0× = 원본 형상)",
+                                "Exaggerated 3D thermo-elastic warpage scale (0x = undeformed)",
+                            ))
+                            .changed()
+                        {
+                            state.mesh_dirty_gpu = true;
+                        }
+                        if state.warpage_scale > 0.5 {
+                            ui.label(
+                                RichText::new(format!("δ={:.1}µm", state.last_warpage_um))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(253, 224, 71)),
+                            );
+                            if ui
+                                .small_button(lang.pick("변형→Kreate", "Warp→Kreate"))
+                                .clicked()
+                            {
+                                if let Some(ref sol) = state.solution_3d.clone() {
+                                    if let Some(ep) = discover_kreate() {
+                                        match push_warped_glb_to_kreate(
+                                            &ep,
+                                            &state.scene_3d,
+                                            sol,
+                                            state.colormap,
+                                            state.warpage_scale,
+                                        ) {
+                                            Ok((_, um, _)) => {
+                                                state.status_toast = format!(
+                                                    "열변형 GLB(최대변위 {um:.1} µm, ×{:.0})를 Kreate에 전송했습니다!",
+                                                    state.warpage_scale
+                                                );
+                                            }
+                                            Err(e) => state.status_toast = e,
+                                        }
+                                    } else {
+                                        state.status_toast =
+                                            "실행 중인 Kreate를 찾을 수 없습니다.".into();
+                                    }
+                                }
+                            }
+                        }
                         if ui.button(lang.pick("시점 리셋", "Reset View")).clicked() {
                             let (mn, mx) = state.scene_3d.bounds();
                             state.camera.fit_bounds(mn, mx);
@@ -2610,6 +2945,24 @@ fn draw_thermal_3d_tab(
             // Multi-touch & mouse camera interaction
             handle_viewport_camera_input(&ctx, &resp, rect, state);
 
+            // v0.7.0 Interactive 3D Surface Ray-Picking on single click
+            if resp.clicked() {
+                if let (Some(pos), Some(ref sol)) = (resp.interact_pointer_pos(), &state.solution_3d)
+                {
+                    let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                    let aspect = rect.width().max(1.0) / rect.height().max(1.0);
+                    state.picked_point = pick_surface_point(
+                        &state.camera,
+                        aspect,
+                        nx,
+                        ny,
+                        sol,
+                        state.transient_frame_idx,
+                    );
+                }
+            }
+
             if let Some(tex_id) = viewport_tex {
                 ui.painter().image(
                     tex_id,
@@ -2632,6 +2985,52 @@ fn draw_thermal_3d_tab(
                 scalar_range.1,
                 unit,
             );
+
+            // Floating Live 3D Ray-Pick Readout & 1-Click Probe Pinning HUD
+            if let Some(pk) = state.picked_point.clone() {
+                let hud_pos = egui::pos2(rect.left() + 12.0, rect.bottom() - 62.0);
+                egui::Area::new(egui::Id::new("ray_pick_hud"))
+                    .fixed_pos(hud_pos)
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(14, 19, 30, 232))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "◎ ({:.1}, {:.1}, {:.1}) mm | T = {:.2} °C | |q''| = {:.0} W/m² | σ = {:.1} MPa",
+                                            pk.pos_m[0] * 1e3,
+                                            pk.pos_m[1] * 1e3,
+                                            pk.pos_m[2] * 1e3,
+                                            pk.temp_c,
+                                            pk.flux_w_m2,
+                                            pk.stress_mpa
+                                        ))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(224, 242, 254)),
+                                    );
+                                    if ui
+                                        .small_button(lang.pick("+ 프로브 고정", "+ Pin Probe"))
+                                        .clicked()
+                                    {
+                                        let idx = state.scene_3d.probes.len() + 1;
+                                        state.scene_3d.probes.push(ThermalProbe {
+                                            name: format!("TC_Pick_{idx}"),
+                                            pos_m: pk.pos_m,
+                                        });
+                                        state.run_3d_solver();
+                                    }
+                                    if ui.small_button("×").clicked() {
+                                        state.picked_point = None;
+                                    }
+                                });
+                            });
+                    });
+            }
         });
 
     vp_size_px
@@ -3938,8 +4337,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
 
             ui.add_space(6.0);
             ui.label(lang.pick(
-                "제공되는 25개 MCP 도구: fluid_state, estimate_convection, solve_cycle (9종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, import_cad_inspect (STEP/IGES/STL/OBJ), run_doe_matrix, jedec_thermal_report (JESD51), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
-                "25 MCP Tools: fluid_state, estimate_convection, solve_cycle (9 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, import_cad_inspect (STEP/IGES/STL/OBJ), run_doe_matrix, jedec_thermal_report (JESD51), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
+                "제공되는 29개 MCP 도구: fluid_state, estimate_convection, solve_cycle (9종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, import_cad_inspect (STEP/IGES/STL/OBJ), run_doe_matrix, jedec_thermal_report (JESD51), extract_rc_thermal_network (SPICE), calibrate_thermal_model, solve_fan_and_flow_network, run_vv_benchmarks (NAFEMS), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
+                "29 MCP Tools: fluid_state, estimate_convection, solve_cycle (9 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, import_cad_inspect (STEP/IGES/STL/OBJ), run_doe_matrix, jedec_thermal_report (JESD51), extract_rc_thermal_network (SPICE), calibrate_thermal_model, solve_fan_and_flow_network, run_vv_benchmarks (NAFEMS), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
             ));
         });
     });

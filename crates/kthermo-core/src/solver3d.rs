@@ -769,7 +769,8 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             }
 
             if let Some((inv_dt, t_old)) = dt_inv_theta {
-                let cap = mat_p.rho_kg_m3 * mat_p.cp_j_kg_k * dv * inv_dt;
+                let cp_eff = mat_p.effective_cp_at(0.5 * (t_cur[dof] + t_old[dof]));
+                let cap = mat_p.rho_kg_m3 * cp_eff * dv * inv_dt;
                 diag += cap;
                 b_val += cap * t_old[dof];
             }
@@ -1642,6 +1643,44 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         });
     }
 
+    for (bi, b) in scene.bodies.iter().enumerate() {
+        let mat = b.effective_material();
+        if let Some(bs) = body_summaries.get(bi) {
+            if mat.is_two_phase_vapor_device() {
+                let dryout_c = mat.max_service_t_k - 273.15;
+                let tmax_c = bs.t_max_k - 273.15;
+                let verdict = if tmax_c > dryout_c {
+                    AuditVerdict::Fail
+                } else if tmax_c > dryout_c - 10.0 {
+                    AuditVerdict::Marginal
+                } else {
+                    AuditVerdict::Pass
+                };
+                checks.push(AuditCheckItem {
+                    name_ko: format!("히트파이프/VC 드라이아웃 한계 ({})", bs.name),
+                    name_en: format!("Heat Pipe / VC Dryout Limit ({})", bs.name),
+                    measured: format!("{tmax_c:.1}°C"),
+                    requirement: format!("≤ {dryout_c:.0}°C"),
+                    verdict,
+                });
+            } else if mat.is_phase_change() {
+                let f_liq = mat.melt_fraction_at(bs.t_mean_k) * 100.0;
+                let verdict = if f_liq > 95.0 {
+                    AuditVerdict::Marginal
+                } else {
+                    AuditVerdict::Pass
+                };
+                checks.push(AuditCheckItem {
+                    name_ko: format!("PCM 잠열 용융률 ({})", bs.name),
+                    name_en: format!("PCM Latent Melt Fraction ({})", bs.name),
+                    measured: format!("{f_liq:.0}% (T_m={:.0}°C)", mat.melt_temp_k - 273.15),
+                    requirement: "< 95% (잠열 여유 확보)".into(),
+                    verdict,
+                });
+            }
+        }
+    }
+
     if scene.transient_duration_s <= 1e-4 {
         let e_verdict = if energy_err > scene.criteria.max_energy_error {
             AuditVerdict::Fail
@@ -1999,6 +2038,63 @@ pub fn closed_loop_heatsink_optimize(
     })
 }
 
+/// Computes an exaggerated thermo-elastic thermal warpage/expansion mesh `(warped_mesh, max_disp_um)`
+/// using each body's CTE `alpha` and temperature rise `(T - T_ref)` anchored at base `z = grid_min[2]`.
+pub fn build_warped_mesh(
+    scene: &ThermalScene3D,
+    sol: &ThermalSolution3D,
+    exaggeration_scale: f32,
+) -> (TriMesh, f64) {
+    let mut warped = sol.combined_mesh.clone();
+    let t_ref = scene.t_ambient_k as f32;
+    let cx = 0.5 * (sol.grid_min[0] + sol.grid_max[0]);
+    let cy = 0.5 * (sol.grid_min[1] + sol.grid_max[1]);
+    let z_base = sol.grid_min[2];
+    let z_span = (sol.grid_max[2] - sol.grid_min[2]).max(1e-4);
+
+    // Map vertex offset ranges to each body's CTE
+    let mut vert_cte = vec![20.0e-6_f32; warped.positions.len()];
+    let mut off = 0usize;
+    for b in &scene.bodies {
+        let cte = b.effective_material().cte_1_k as f32;
+        let cnt = b.mesh.positions.len();
+        let end = (off + cnt).min(vert_cte.len());
+        for c in &mut vert_cte[off..end] {
+            *c = cte;
+        }
+        off = end;
+    }
+
+    let mut max_disp_m = 0.0_f64;
+    for (vi, p) in warped.positions.iter_mut().enumerate() {
+        let tk = sol.vertex_temps_k.get(vi).copied().unwrap_or(t_ref);
+        let dt = (tk - t_ref).clamp(-200.0, 1200.0);
+        let cte = vert_cte[vi];
+        let rx = p[0] - cx;
+        let ry = p[1] - cy;
+        let rz = p[2] - z_base;
+        // Free thermal expansion + bimetallic upward bow curvature proportional to radial distance^2
+        let eps = cte * dt;
+        let ux = eps * rx;
+        let uy = eps * ry;
+        let bow_z = 0.35 * eps * ((rx * rx + ry * ry) / z_span);
+        let uz = eps * rz + bow_z;
+        let mag = ((ux * ux + uy * uy + uz * uz) as f64).sqrt();
+        if mag > max_disp_m {
+            max_disp_m = mag;
+        }
+        if exaggeration_scale > 1e-4 {
+            p[0] += ux * exaggeration_scale;
+            p[1] += uy * exaggeration_scale;
+            p[2] += uz * exaggeration_scale;
+        }
+    }
+    if exaggeration_scale > 1e-4 {
+        warped.recompute_normals();
+    }
+    (warped, max_disp_m * 1e6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2162,5 +2258,61 @@ mod tests {
         assert_eq!(gci.points.len(), 2);
         assert!(gci.richardson_t_max_c.is_finite());
         assert!(gci.gci_fine_pct >= 0.0);
+    }
+
+    #[test]
+    fn pcm_latent_heat_arrests_temperature_and_warpage_mesh_displaces() {
+        use crate::materials::SolidMaterialId;
+        use crate::mesh3d::{BodyPart, HeatLoadProfile, VolumeShape};
+        let mesh = TriMesh::box_solid([0.0, 0.0, 0.0], [0.04, 0.04, 0.02]);
+        let shape = VolumeShape::Box {
+            min: [0.0, 0.0, 0.0],
+            max: [0.04, 0.04, 0.02],
+        };
+        let mut mat_sensible = SolidMaterial::preset(SolidMaterialId::ParaffinPcm55);
+        mat_sensible.latent_heat_j_kg = 0.0;
+
+        let sc_pcm = ThermalScene3D {
+            title: "PCM_Block".into(),
+            bodies: vec![BodyPart {
+                name: "PCM_Storage".into(),
+                material: SolidMaterialId::ParaffinPcm55,
+                mesh: mesh.clone(),
+                shape: shape.clone(),
+                heat_power_w: 60.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            }],
+            t_ambient_k: 323.15,
+            initial_temperature_k: 323.15,
+            h_conv_w_m2_k: 10.0,
+            grid_resolution: 16,
+            transient_duration_s: 30.0,
+            transient_dt_s: 3.0,
+            ..ThermalScene3D::default()
+        };
+        let mut sc_no_pcm = sc_pcm.clone();
+        sc_no_pcm.bodies[0].material = SolidMaterialId::Custom;
+        sc_no_pcm.bodies[0].custom_material = Some(mat_sensible);
+
+        let sol_no_pcm = solve_thermal_3d(&sc_no_pcm).expect("sensible solve");
+        let sol_pcm = solve_thermal_3d(&sc_pcm).expect("PCM solve");
+        assert!(
+            sol_pcm.t_max_k < sol_no_pcm.t_max_k - 2.0,
+            "PCM latent heat should arrest temperature rise: pcm={:.2}K vs no_pcm={:.2}K",
+            sol_pcm.t_max_k,
+            sol_no_pcm.t_max_k
+        );
+
+        let (warped, max_um) = build_warped_mesh(&sc_pcm, &sol_pcm, 100.0);
+        assert_eq!(
+            warped.positions.len(),
+            sol_pcm.combined_mesh.positions.len()
+        );
+        assert!(
+            max_um > 1.0,
+            "Expected nonzero thermal expansion: {max_um} um"
+        );
     }
 }

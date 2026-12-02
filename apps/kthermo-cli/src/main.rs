@@ -5,10 +5,12 @@ use std::path::Path;
 
 use serde_json::json;
 
+use kthermo_core::benchmarks::{export_vv_certificate_html, run_vv_benchmarks};
 use kthermo_core::cycles::{solve_cycle, CycleConfig, CycleKind};
 use kthermo_core::doe::{
     build_doe_template_scenarios, export_doe_csv, export_doe_html, run_doe_matrix, DoeTemplate,
 };
+use kthermo_core::flow_network::{default_ev_manifold_branches, solve_parallel_flow_network};
 use kthermo_core::fluids::{state_pt, FluidKind};
 use kthermo_core::hx::{
     optimize_heatsink, solve_heat_exchanger, HeatExchangerSpec, HeatsinkParams,
@@ -19,6 +21,9 @@ use kthermo_core::mesh3d::{
     ThermalPreset3D, ThermalScene3D,
 };
 use kthermo_core::psychrometrics::{psychro_from_tdb_rh, solve_hvac_coil};
+use kthermo_core::reliability::{
+    export_spice_netlist, extract_rc_thermal_network, solve_fan_operating_point, FanCurvePreset,
+};
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
 use kthermo_core::solver3d::{run_mesh_convergence_study, solve_thermal_3d};
 use kthermo_core::ColormapKind;
@@ -46,6 +51,12 @@ fn print_help() {
                                                   다중 시나리오 DOE 병렬 비교 매트릭스 및 파레토 최적화
   kthermo-cli jedec [Cpu|Battery|Pcb] [--csv jedec.csv]
                                                   IEC 60747-15 / JEDEC JESD51 열저항(θ_JA, θ_JC, θ_JB, Ψ_JT, Ψ_JB)
+  kthermo-cli rc [Cpu|Battery|Pcb] [--spice net.cir]
+                                                  Foster/Cauer 동적 RC 열회로망 추출 & SPICE 넷리스트 내보내기
+  kthermo-cli fan-pq [Cpu|Battery|Pcb] [40mm|80mm|120mm|blower]
+                                                  팬 P-Q 곡선과 3D 채널 CFD 유동저항 운전점 매칭
+  kthermo-cli flow-net [total_kg_s]               병렬 냉각수 매니폴드 유량 분배·압력강하 네트워크 해석
+  kthermo-cli benchmark [--html vv_cert.html]     NAFEMS / 해석해 4종 V&V 표준 검증 스위트 및 인증서 출력
   kthermo-cli cad-inspect <file.step|stp|iges|igs|stl|obj>
                                                   STEP/IGES/STL/OBJ CAD 어셈블리 단위·솔리드·삼각형 검사
   kthermo-cli kreate-heatsink [W_watts]           실행 중인 Kreate에 최적 방열판 3D 모델 생성
@@ -480,6 +491,68 @@ fn main() -> anyhow::Result<()> {
                     "solids": solids_info
                 }))?
             );
+        }
+        "rc" => {
+            let preset = match args
+                .get(1)
+                .filter(|s| !s.starts_with("--"))
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+                .unwrap_or("cpu")
+            {
+                "battery" => ThermalPreset3D::BatteryPackCooling,
+                "pcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let scene = ThermalScene3D::from_preset(preset);
+            let rc = extract_rc_thermal_network(&scene, None, 4)?;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--spice" {
+                    if let Some(p) = args.get(i + 1) {
+                        export_spice_netlist(Path::new(p), &rc)?;
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            println!("{}", serde_json::to_string_pretty(&rc)?);
+        }
+        "fan-pq" => {
+            let preset = match args
+                .get(1)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+                .unwrap_or("cpu")
+            {
+                "battery" => ThermalPreset3D::BatteryPackCooling,
+                "pcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let fan = FanCurvePreset::from_name(args.get(2).map(String::as_str).unwrap_or("80mm"));
+            let scene = ThermalScene3D::from_preset(preset);
+            let op = solve_fan_operating_point(&scene, fan);
+            println!("{}", serde_json::to_string_pretty(&op)?);
+        }
+        "flow-net" => {
+            let m_total: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.08);
+            let branches = default_ev_manifold_branches();
+            let res = solve_parallel_flow_network(FluidKind::Water, 295.15, m_total, &branches)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        "benchmark" => {
+            let res = run_vv_benchmarks()?;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--html" {
+                    if let Some(p) = args.get(i + 1) {
+                        export_vv_certificate_html(Path::new(p), &res)?;
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
         _ => print_help(),
     }

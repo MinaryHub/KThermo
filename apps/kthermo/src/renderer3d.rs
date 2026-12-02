@@ -101,6 +101,99 @@ impl OrbitCamera {
         let proj = Mat4::perspective_rh(self.fov_y_rad, aspect.max(0.1), near, far);
         proj * view
     }
+
+    /// Computes a world-space pick ray `(origin, unit_dir)` from normalized screen coords `(nx, ny)` in `0..=1`.
+    pub fn screen_ray(&self, aspect: f32, nx: f32, ny: f32) -> (Vec3, Vec3) {
+        let ndc_x = nx * 2.0 - 1.0;
+        let ndc_y = 1.0 - ny * 2.0;
+        let inv_vp = self.view_proj(aspect).inverse();
+        let p_near = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let p_far = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near_w = p_near.truncate() / p_near.w.abs().max(1e-6) * p_near.w.signum();
+        let far_w = p_far.truncate() / p_far.w.abs().max(1e-6) * p_far.w.signum();
+        let dir = (far_w - near_w).normalize_or_zero();
+        (self.eye(), dir)
+    }
+}
+
+/// Interactive 3D surface ray-pick reading at the exact clicked triangle point.
+#[derive(Clone, Debug)]
+pub struct PickedSurfacePoint {
+    pub pos_m: [f32; 3],
+    pub temp_c: f32,
+    pub flux_w_m2: f32,
+    pub stress_mpa: f32,
+}
+
+/// Performs exact Möller–Trumbore ray-triangle intersection against `sol.combined_mesh`
+/// and barycentrically interpolates temperature, heat flux, and thermal stress at the hit point.
+pub fn pick_surface_point(
+    camera: &OrbitCamera,
+    aspect: f32,
+    nx: f32,
+    ny: f32,
+    sol: &ThermalSolution3D,
+    transient_frame: Option<usize>,
+) -> Option<PickedSurfacePoint> {
+    let (ray_o, ray_d) = camera.screen_ray(aspect, nx, ny);
+    let mesh = &sol.combined_mesh;
+    let temps: &[f32] = transient_frame
+        .and_then(|fi| sol.transient_frames.get(fi))
+        .map(|f| f.vertex_temps_k.as_slice())
+        .unwrap_or(sol.vertex_temps_k.as_slice());
+
+    let mut best_t = f32::INFINITY;
+    let mut best_hit: Option<PickedSurfacePoint> = None;
+
+    for &[i0, i1, i2] in &mesh.indices {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            mesh.positions.get(i0 as usize),
+            mesh.positions.get(i1 as usize),
+            mesh.positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let v0 = Vec3::from_array(p0);
+        let v1 = Vec3::from_array(p1);
+        let v2 = Vec3::from_array(p2);
+        let e1 = v1 - v0;
+        let e2 = v2 - v0;
+        let pvec = ray_d.cross(e2);
+        let det = e1.dot(pvec);
+        if det.abs() < 1e-10 {
+            continue;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = ray_o - v0;
+        let u = tvec.dot(pvec) * inv_det;
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let qvec = tvec.cross(e1);
+        let v = ray_d.dot(qvec) * inv_det;
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = e2.dot(qvec) * inv_det;
+        if t > 1e-5 && t < best_t {
+            best_t = t;
+            let w0 = 1.0 - u - v;
+            let hit_pos = v0 * w0 + v1 * u + v2 * v;
+            let interp = |arr: &[f32]| -> f32 {
+                let a = arr.get(i0 as usize).copied().unwrap_or(0.0);
+                let b = arr.get(i1 as usize).copied().unwrap_or(0.0);
+                let c = arr.get(i2 as usize).copied().unwrap_or(0.0);
+                a * w0 + b * u + c * v
+            };
+            best_hit = Some(PickedSurfacePoint {
+                pos_m: hit_pos.to_array(),
+                temp_c: interp(temps) - 273.15,
+                flux_w_m2: interp(&sol.vertex_flux_w_m2),
+                stress_mpa: interp(&sol.vertex_stress_mpa),
+            });
+        }
+    }
+    best_hit
 }
 
 const SHADER_WGSL: &str = r#"
@@ -559,8 +652,20 @@ impl ThermalRenderer3D {
         field_mode: FieldMode3D,
         transient_frame: Option<usize>,
     ) {
+        self.upload_solution_with_mesh(device, sol, None, colormap, field_mode, transient_frame);
+    }
+
+    pub fn upload_solution_with_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        sol: &ThermalSolution3D,
+        override_mesh: Option<&kthermo_core::mesh3d::TriMesh>,
+        colormap: ColormapKind,
+        field_mode: FieldMode3D,
+        transient_frame: Option<usize>,
+    ) {
         let _ = &self.bind_layout;
-        let mesh = &sol.combined_mesh;
+        let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
         self.scene_bounds = (sol.grid_min, sol.grid_max);
 
         let scalars: Vec<f32> = match field_mode {

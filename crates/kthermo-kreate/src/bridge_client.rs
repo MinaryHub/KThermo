@@ -864,6 +864,31 @@ pub fn push_thermal_glb_to_kreate(
     Ok((abs, reply))
 }
 
+/// Exports an exaggerated thermo-elastic thermal warpage `.glb` (colored by temperature) and
+/// imports it directly into `Kreate` so CAD engineers can inspect thermal bow/expansion visually.
+pub fn push_warped_glb_to_kreate(
+    ep: &KreateEndpoint,
+    scene: &kthermo_core::mesh3d::ThermalScene3D,
+    sol: &ThermalSolution3D,
+    colormap: ColormapKind,
+    exaggeration_scale: f32,
+) -> Result<(PathBuf, f64, Value), String> {
+    let (warped_mesh, max_disp_um) =
+        kthermo_core::solver3d::build_warped_mesh(scene, sol, exaggeration_scale.max(1.0));
+    let span = (sol.t_max_k - sol.t_min_k).max(0.5) as f32;
+    let cols: Vec<[f32; 3]> = sol
+        .vertex_temps_k
+        .iter()
+        .map(|&tk| colormap.sample((tk - sol.t_min_k as f32) / span))
+        .collect();
+    let glb_path = std::env::temp_dir().join("kthermo_thermal_warpage.glb");
+    export_thermal_glb(&glb_path, &warped_mesh, &cols)
+        .map_err(|e| format!("열변형 GLB 생성 실패: {e}"))?;
+    let abs = glb_path.canonicalize().unwrap_or_else(|_| glb_path.clone());
+    let reply = call_kreate(ep, "import", json!({ "path": abs.to_string_lossy() }))?;
+    Ok((abs, max_disp_um, reply))
+}
+
 /// Drops glowing 3D thermal hotspot marker spheres/pins inside `Kreate` at KThermo's exact simulated
 /// `(x, y, z)` peak temperature location so CAD engineers immediately pinpoint thermal bottlenecks.
 pub fn build_hotspot_markers_script(sol: &ThermalSolution3D) -> String {

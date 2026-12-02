@@ -73,6 +73,29 @@ jobs:
           cp target/${{ matrix.target }}/release/kthermo-cli dist/kthermo-${{ matrix.label }}/
           cp README.md THIRD_PARTY.md LICENSE-MIT LICENSE-APACHE dist/kthermo-${{ matrix.label }}/
           tar -C dist -czf dist/kthermo-${{ matrix.label }}.tar.gz kthermo-${{ matrix.label }}
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            VER="$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)"
+            APP_DIR="dist/dmg_root/KThermo.app"
+            mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+            cp target/${{ matrix.target }}/release/kthermo "$APP_DIR/Contents/MacOS/KThermo"
+            cp target/${{ matrix.target }}/release/kthermo-mcp "$APP_DIR/Contents/MacOS/kthermo-mcp"
+            cp target/${{ matrix.target }}/release/kthermo-cli "$APP_DIR/Contents/MacOS/kthermo-cli"
+            cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>KThermo</string>
+            <key>CFBundleIdentifier</key><string>com.knoxxr.kthermo</string>
+            <key>CFBundleName</key><string>KThermo</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          EOF
+            ln -s /Applications dist/dmg_root/Applications
+            hdiutil create -volname "KThermo ${VER}" -srcfolder dist/dmg_root -ov -format UDZO "dist/kthermo-${{ matrix.label }}.dmg"
+          fi
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -84,11 +107,49 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/kthermo-cli.exe dist/kthermo-${{ matrix.label }}/
           Copy-Item README.md, THIRD_PARTY.md, LICENSE-MIT, LICENSE-APACHE dist/kthermo-${{ matrix.label }}/
           Compress-Archive -Path dist/kthermo-${{ matrix.label }}/* -DestinationPath dist/kthermo-${{ matrix.label }}.zip
+          if (Get-Command makensis -ErrorAction SilentlyContinue) {
+            @'
+          !include "MUI2.nsh"
+          Name "KThermo"
+          OutFile "dist\kthermo-windows-x86_64-setup.exe"
+          InstallDir "$LOCALAPPDATA\Programs\KThermo"
+          RequestExecutionLevel user
+          !insertmacro MUI_PAGE_DIRECTORY
+          !insertmacro MUI_PAGE_INSTFILES
+          !insertmacro MUI_LANGUAGE "English"
+          Section "Install"
+            SetOutPath "$INSTDIR"
+            File "dist\kthermo-windows-x86_64\kthermo.exe"
+            File "dist\kthermo-windows-x86_64\kthermo-mcp.exe"
+            File "dist\kthermo-windows-x86_64\kthermo-cli.exe"
+            File "dist\kthermo-windows-x86_64\README.md"
+            File "dist\kthermo-windows-x86_64\LICENSE-MIT"
+            CreateDirectory "$SMPROGRAMS\KThermo"
+            CreateShortCut "$SMPROGRAMS\KThermo\KThermo.lnk" "$INSTDIR\kthermo.exe"
+            WriteUninstaller "$INSTDIR\Uninstall.exe"
+          SectionEnd
+          Section "Uninstall"
+            Delete "$SMPROGRAMS\KThermo\KThermo.lnk"
+            RMDir "$SMPROGRAMS\KThermo"
+            Delete "$INSTDIR\kthermo.exe"
+            Delete "$INSTDIR\kthermo-mcp.exe"
+            Delete "$INSTDIR\kthermo-cli.exe"
+            Delete "$INSTDIR\README.md"
+            Delete "$INSTDIR\LICENSE-MIT"
+            Delete "$INSTDIR\Uninstall.exe"
+            RMDir "$INSTDIR"
+          SectionEnd
+          '@ | Set-Content -Encoding UTF8 kthermo_installer.nsi
+            makensis kthermo_installer.nsi
+          }
 
       - uses: actions/upload-artifact@v4
         with:
           name: kthermo-${{ matrix.label }}
-          path: dist/kthermo-${{ matrix.label }}.${{ matrix.archive }}
+          path: |
+            dist/kthermo-${{ matrix.label }}.${{ matrix.archive }}
+            dist/kthermo-${{ matrix.label }}.dmg
+            dist/kthermo-${{ matrix.label }}-setup.exe
           if-no-files-found: error
 
   android:
@@ -127,14 +188,27 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Assemble APK
+      - name: Assemble & Sign Release APK
         working-directory: apps/kthermo-android/gradle
         run: |
           export KTHERMO_VERSION_CODE="${{ github.run_number }}"
           export KTHERMO_VERSION_NAME="$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' ../../../Cargo.toml)"
           gradle --no-daemon assembleRelease
           mkdir -p ../../../dist
-          cp app/build/outputs/apk/release/app-release.apk "../../../dist/kthermo-${KTHERMO_VERSION_NAME}-android-arm64.apk"
+          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          OUT_APK="../../../dist/kthermo-${KTHERMO_VERSION_NAME}-android-arm64.apk"
+          BUILD_TOOLS="$(ls -d ${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
+            keytool -genkeypair -v -keystore /tmp/kthermo-release.jks -storepass kthermo2026 -keypass kthermo2026 \
+              -alias kthermo -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=KThermo, OU=Engineering, O=KThermo, L=Seoul, C=KR"
+            "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/kthermo-aligned.apk
+            "$BUILD_TOOLS/apksigner" sign --ks /tmp/kthermo-release.jks --ks-key-alias kthermo \
+              --ks-pass pass:kthermo2026 --key-pass pass:kthermo2026 --out "$OUT_APK" /tmp/kthermo-aligned.apk
+            "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
+          else
+            cp "$RAW_APK" "$OUT_APK"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

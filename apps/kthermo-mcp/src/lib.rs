@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use kthermo_core::benchmarks::{export_vv_certificate_html, run_vv_benchmarks};
 use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::cycles::{
     solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleSweepParam,
@@ -18,6 +19,7 @@ use kthermo_core::cycles::{
 use kthermo_core::doe::{
     build_doe_template_scenarios, export_doe_csv, export_doe_html, run_doe_matrix, DoeTemplate,
 };
+use kthermo_core::flow_network::{default_ev_manifold_branches, solve_parallel_flow_network};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind,
 };
@@ -35,6 +37,10 @@ use kthermo_core::mesh3d::{
 use kthermo_core::psychrometrics::{
     psychro_from_tdb_rh, psychro_from_tdb_twb, psychro_from_tdb_w, solve_hvac_adiabatic_mixing,
     solve_hvac_coil,
+};
+use kthermo_core::reliability::{
+    calibrate_thermal_model, export_spice_netlist, extract_rc_thermal_network,
+    solve_fan_operating_point, FanCurvePreset, MeasuredProbePoint,
 };
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
 use kthermo_core::solver3d::{
@@ -510,6 +516,84 @@ pub fn tools() -> Value {
                     "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
                     "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "default": 32 },
                     "csv_path": { "type": "string", "description": "Optional output path for JEDEC compliance CSV" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "extract_rc_thermal_network",
+            "description": "Extracts a multi-stage Foster & Cauer dynamic RC thermal network from a 3D transient heating response and generates an LTspice/PSpice/ngspice compatible .subckt SPICE netlist.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "MultiChipPcb"],
+                        "default": "CpuFinnedHeatsink"
+                    },
+                    "n_stages": { "type": "integer", "minimum": 2, "maximum": 5, "default": 4 },
+                    "spice_path": { "type": "string", "description": "Optional output path to save the .subckt SPICE netlist" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "calibrate_thermal_model",
+            "description": "Inverse-calibrates convection coefficient h [W/(m^2·K)] and TIM interfacial contact resistance R''_c [m^2·K/W] to minimize RMSE against experimental thermocouple measurements.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "MultiChipPcb"],
+                        "default": "CpuFinnedHeatsink"
+                    },
+                    "measured_probes": {
+                        "type": "array",
+                        "description": "Experimental readings: [{name:'TC1', pos_mm:[0,0,1.2], measured_t_c:78.5}]",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "pos_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "measured_t_c": { "type": "number" }
+                            },
+                            "required": ["pos_mm", "measured_t_c"]
+                        }
+                    },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 32, "default": 20 }
+                },
+                "required": ["measured_probes"]
+            }
+        },
+        {
+            "name": "solve_fan_and_flow_network",
+            "description": "Matches a fan P-Q curve against a 3D heatsink's channel CFD hydraulic impedance to find the exact operating point (CFM, m/s, Pa), and solves a 1D parallel cooling manifold branch network (Darcy-Weisbach flow distribution & maldistribution %).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "MultiChipPcb"],
+                        "default": "CpuFinnedHeatsink"
+                    },
+                    "fan_preset": {
+                        "type": "string",
+                        "enum": ["Compact40mm", "Server80mmHighStatic", "Desktop120mmQuiet", "IndustrialBlower"],
+                        "default": "Server80mmHighStatic"
+                    },
+                    "manifold_mass_flow_kg_s": { "type": "number", "default": 0.08 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "run_vv_benchmarks",
+            "description": "Runs KThermo's 4 canonical NAFEMS / closed-form analytical heat-transfer Verification & Validation (V&V) benchmarks (Biot slab, volumetric Poisson, NAFEMS T1 hollow cylinder, transient lumped capacitance) and optionally exports an HTML QA certificate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "html_path": { "type": "string", "description": "Optional output path for HTML V&V QA certificate" }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -2209,6 +2293,111 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }
             text_ok(serde_json::to_value(jm).unwrap_or_default())
         }
+        "extract_rc_thermal_network" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let n_stages = args.get("n_stages").and_then(Value::as_u64).unwrap_or(4) as usize;
+            let scene = ThermalScene3D::from_preset(preset);
+            let rc = extract_rc_thermal_network(&scene, None, n_stages)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            if let Some(p) = args.get("spice_path").and_then(Value::as_str) {
+                export_spice_netlist(Path::new(p), &rc)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            }
+            text_ok(serde_json::to_value(&rc).unwrap_or_default())
+        }
+        "calibrate_thermal_model" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let Some(arr) = args.get("measured_probes").and_then(Value::as_array) else {
+                return fail("missing required array `measured_probes`".into());
+            };
+            let mut measured = Vec::new();
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(pos) = item.get("pos_mm").and_then(Value::as_array) else {
+                    continue;
+                };
+                if pos.len() < 3 {
+                    continue;
+                }
+                let Some(tc) = item.get("measured_t_c").and_then(Value::as_f64) else {
+                    continue;
+                };
+                measured.push(MeasuredProbePoint {
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("TC{}", idx + 1)),
+                    pos_m: [
+                        pos[0].as_f64().unwrap_or(0.0) as f32 * 1e-3,
+                        pos[1].as_f64().unwrap_or(0.0) as f32 * 1e-3,
+                        pos[2].as_f64().unwrap_or(0.0) as f32 * 1e-3,
+                    ],
+                    measured_t_c: tc,
+                });
+            }
+            let res = args
+                .get("grid_resolution")
+                .and_then(Value::as_u64)
+                .unwrap_or(20) as usize;
+            let scene = ThermalScene3D::from_preset(preset);
+            let cal = calibrate_thermal_model(&scene, &measured, res)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            text_ok(serde_json::to_value(&cal).unwrap_or_default())
+        }
+        "solve_fan_and_flow_network" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let fan = FanCurvePreset::from_name(
+                args.get("fan_preset")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Server80mmHighStatic"),
+            );
+            let m_flow = args
+                .get("manifold_mass_flow_kg_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.08);
+            let scene = ThermalScene3D::from_preset(preset);
+            let fan_op = solve_fan_operating_point(&scene, fan);
+            let branches = default_ev_manifold_branches();
+            let net = solve_parallel_flow_network(FluidKind::Water, 295.15, m_flow, &branches)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            text_ok(json!({
+                "fan_operating_point": fan_op,
+                "parallel_flow_network": net
+            }))
+        }
+        "run_vv_benchmarks" => {
+            let res =
+                run_vv_benchmarks().map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            if let Some(p) = args.get("html_path").and_then(Value::as_str) {
+                export_vv_certificate_html(Path::new(p), &res)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            }
+            text_ok(serde_json::to_value(&res).unwrap_or_default())
+        }
         unknown => Err(ProtocolOrToolErr::UnknownTool(unknown.to_string())),
     }
 }
@@ -2234,7 +2423,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 29);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -2388,5 +2577,37 @@ mod tests {
         let jedec_txt = jedec["result"]["content"][0]["text"].as_str().unwrap();
         assert!(jedec_txt.contains("psi_jt_k_w"));
         assert!(jedec_txt.contains("derating_curve"));
+
+        let rc = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "extract_rc_thermal_network",
+                "arguments": {
+                    "preset": "CpuFinnedHeatsink",
+                    "n_stages": 4
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(rc["result"]["isError"], false);
+        let rc_txt = rc["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(rc_txt.contains("_FOSTER"));
+        assert!(rc_txt.contains("_CAUER"));
+
+        let vv = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "run_vv_benchmarks",
+                "arguments": {}
+            }
+        }))
+        .unwrap();
+        assert_eq!(vv["result"]["isError"], false);
+        let vv_txt = vv["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(vv_txt.contains("\"all_passed\": true"));
     }
 }
