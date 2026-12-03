@@ -120,6 +120,20 @@ pub struct CfdFlowArrow {
     pub t_fluid_k: f32,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CfdStreamPoint {
+    pub pos: [f32; 3],
+    pub speed_m_s: f32,
+    pub t_fluid_k: f32,
+    /// Normalized arc-length coordinate `0.0..=1.0` from inlet to exit along this streamline.
+    pub arc_norm: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CfdStreamline {
+    pub points: Vec<CfdStreamPoint>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelCfdResult {
     pub fluid: FluidKind,
@@ -143,6 +157,9 @@ pub struct ChannelCfdResult {
     pub slices: Vec<CfdSliceRecord>,
     /// 3D fluid velocity vectors in open channel voxels for viewport visualization.
     pub flow_arrows: Vec<CfdFlowArrow>,
+    /// Continuous RK2-integrated 3D streamlines with boundary-layer profile, obstacle deflection, and thermal buoyancy.
+    #[serde(default)]
+    pub streamlines: Vec<CfdStreamline>,
 }
 
 /// Precomputed slice geometry along the selected flow axis.
@@ -465,6 +482,12 @@ pub fn evaluate_channel_cfd(
         }
     }
 
+    let streamlines = if build_arrows {
+        build_cfd_streamlines(cfg, geom, dims, grid_min, cell_size, cell_body, &slices)
+    } else {
+        Vec::new()
+    };
+
     ChannelCfdResult {
         fluid: cfg.fluid,
         axis: cfg.axis,
@@ -486,7 +509,437 @@ pub fn evaluate_channel_cfd(
         regime_en,
         slices,
         flow_arrows,
+        streamlines,
     }
+}
+
+/// Computes a fast 2-pass 3D wall-distance field (`0.0` in solids, positive in open coolant)
+/// and integrates smooth RK2 3D streamlines with boundary-layer profile, fin-channel obstacle
+/// deflection, thermal buoyancy rise, and upstream-entry / downstream-wake extensions.
+fn build_cfd_streamlines(
+    cfg: &ChannelCfdConfig,
+    geom: &CfdSliceGeometry,
+    dims: [usize; 3],
+    grid_min: [f32; 3],
+    cell_size: [f32; 3],
+    cell_body: &[Option<usize>],
+    slices: &[CfdSliceRecord],
+) -> Vec<CfdStreamline> {
+    let [nx, ny, nz] = dims;
+    let n_tot = nx * ny * nz;
+    if n_tot == 0 || slices.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. 2-pass Chamfer 3D wall-distance transform (in voxel units)
+    let mut dist = vec![0.0_f32; n_tot];
+    let inf = (nx + ny + nz) as f32;
+    for g in 0..n_tot {
+        dist[g] = if cell_body[g].is_some() { 0.0 } else { inf };
+    }
+    let idx3 = |ix: usize, iy: usize, iz: usize| ix + iy * nx + iz * nx * ny;
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let g = idx3(ix, iy, iz);
+                if dist[g] == 0.0 {
+                    continue;
+                }
+                let mut d = dist[g];
+                if ix > 0 {
+                    d = d.min(dist[idx3(ix - 1, iy, iz)] + 1.0);
+                }
+                if iy > 0 {
+                    d = d.min(dist[idx3(ix, iy - 1, iz)] + 1.0);
+                }
+                if iz > 0 {
+                    d = d.min(dist[idx3(ix, iy, iz - 1)] + 1.0);
+                }
+                dist[g] = d;
+            }
+        }
+    }
+    for iz in (0..nz).rev() {
+        for iy in (0..ny).rev() {
+            for ix in (0..nx).rev() {
+                let g = idx3(ix, iy, iz);
+                if dist[g] == 0.0 {
+                    continue;
+                }
+                let mut d = dist[g];
+                if ix + 1 < nx {
+                    d = d.min(dist[idx3(ix + 1, iy, iz)] + 1.0);
+                }
+                if iy + 1 < ny {
+                    d = d.min(dist[idx3(ix, iy + 1, iz)] + 1.0);
+                }
+                if iz + 1 < nz {
+                    d = d.min(dist[idx3(ix, iy, iz + 1)] + 1.0);
+                }
+                dist[g] = d;
+            }
+        }
+    }
+
+    // Clamp distance to realistic boundary-layer radius (~4 cells)
+    let mut max_d = 1.0_f32;
+    for v in &mut dist {
+        if *v >= inf * 0.5 {
+            *v = 4.0;
+        }
+        *v = v.min(4.5);
+        max_d = max_d.max(*v);
+    }
+
+    let grid_max = [
+        grid_min[0] + nx as f32 * cell_size[0],
+        grid_min[1] + ny as f32 * cell_size[1],
+        grid_min[2] + nz as f32 * cell_size[2],
+    ];
+    let domain_len = [
+        (grid_max[0] - grid_min[0]).max(1e-4),
+        (grid_max[1] - grid_min[1]).max(1e-4),
+        (grid_max[2] - grid_min[2]).max(1e-4),
+    ];
+    let stream_len = if cfg.axis.is_y_axis() {
+        domain_len[1]
+    } else {
+        domain_len[0]
+    };
+    let dir = cfg.axis.dir_vec();
+    let t_in = slices.first().map(|s| s.t_fluid_k as f32).unwrap_or(298.15);
+    let t_out = slices.last().map(|s| s.t_fluid_k as f32).unwrap_or(t_in);
+    let dt_span = (t_out - t_in).abs().max(0.5);
+    let u_inlet = cfg.inlet_velocity_m_s.max(0.1) as f32;
+
+    // Trilinear wall-distance sampler (returns positive outside domain)
+    let sample_dist = |p: [f32; 3]| -> f32 {
+        let fx = (p[0] - grid_min[0]) / cell_size[0] - 0.5;
+        let fy = (p[1] - grid_min[1]) / cell_size[1] - 0.5;
+        let fz = (p[2] - grid_min[2]) / cell_size[2] - 0.5;
+        if fx < -0.5
+            || fy < -0.5
+            || fz < -0.5
+            || fx > nx as f32 - 0.5
+            || fy > ny as f32 - 0.5
+            || fz > nz as f32 - 0.5
+        {
+            return max_d;
+        }
+        let cx = fx.clamp(0.0, (nx.saturating_sub(1)) as f32);
+        let cy = fy.clamp(0.0, (ny.saturating_sub(1)) as f32);
+        let cz = fz.clamp(0.0, (nz.saturating_sub(1)) as f32);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let z0 = cz.floor() as usize;
+        let x1 = (x0 + 1).min(nx - 1);
+        let y1 = (y0 + 1).min(ny - 1);
+        let z1 = (z0 + 1).min(nz - 1);
+        let tx = cx - x0 as f32;
+        let ty = cy - y0 as f32;
+        let tz = cz - z0 as f32;
+        let c00 = dist[idx3(x0, y0, z0)] * (1.0 - tx) + dist[idx3(x1, y0, z0)] * tx;
+        let c10 = dist[idx3(x0, y1, z0)] * (1.0 - tx) + dist[idx3(x1, y1, z0)] * tx;
+        let c01 = dist[idx3(x0, y0, z1)] * (1.0 - tx) + dist[idx3(x1, y0, z1)] * tx;
+        let c11 = dist[idx3(x0, y1, z1)] * (1.0 - tx) + dist[idx3(x1, y1, z1)] * tx;
+        let c0 = c00 * (1.0 - ty) + c10 * ty;
+        let c1 = c01 * (1.0 - ty) + c11 * ty;
+        c0 * (1.0 - tz) + c1 * tz
+    };
+
+    // Continuous 3D velocity & fluid-temperature evaluator
+    let sample_vel_temp = |p: [f32; 3]| -> ([f32; 3], f32) {
+        // Compute normalized streamwise coordinate `s_norm` in [-0.25..1.25]
+        let s_raw = if cfg.axis.is_y_axis() {
+            let f = (p[1] - grid_min[1]) / domain_len[1];
+            if cfg.axis.is_reversed() {
+                1.0 - f
+            } else {
+                f
+            }
+        } else {
+            let f = (p[0] - grid_min[0]) / domain_len[0];
+            if cfg.axis.is_reversed() {
+                1.0 - f
+            } else {
+                f
+            }
+        };
+
+        let (u_base, t_fl) = if s_raw <= 0.0 {
+            let blend = (s_raw / -0.22).clamp(0.0, 1.0);
+            let u0 = slices[0].velocity_m_s as f32;
+            (u0 * (1.0 - blend) + u_inlet * blend, t_in)
+        } else if s_raw >= 1.0 {
+            let blend = ((s_raw - 1.0) / 0.25).clamp(0.0, 1.0);
+            let u_end = slices
+                .last()
+                .map(|s| s.velocity_m_s as f32)
+                .unwrap_or(u_inlet);
+            (u_end * (1.0 - 0.35 * blend) + u_inlet * 0.35 * blend, t_out)
+        } else {
+            let sf = s_raw * (slices.len().saturating_sub(1)) as f32;
+            let i0 = (sf.floor() as usize).min(slices.len() - 1);
+            let i1 = (i0 + 1).min(slices.len() - 1);
+            let w = sf - i0 as f32;
+            let u = slices[i0].velocity_m_s as f32 * (1.0 - w) + slices[i1].velocity_m_s as f32 * w;
+            let tf = slices[i0].t_fluid_k as f32 * (1.0 - w) + slices[i1].t_fluid_k as f32 * w;
+            (u, tf)
+        };
+
+        let d_here = sample_dist(p);
+        let bl_frac = (d_here / (max_d * 0.65).max(0.8)).clamp(0.0, 1.0);
+        // Smooth boundary-layer velocity profile: slower near walls, accelerated in channel core
+        let smooth_bl = bl_frac * bl_frac * (3.0 - 2.0 * bl_frac);
+        let u_stream = u_base * (0.38 + 0.78 * smooth_bl);
+
+        // Compute wall-distance gradient ahead of the particle for smooth obstacle deflection
+        let eps_x = cell_size[0] * 0.85;
+        let eps_y = cell_size[1] * 0.85;
+        let eps_z = cell_size[2] * 0.85;
+        let look = [
+            p[0] + dir[0] * cell_size[0] * 0.9,
+            p[1] + dir[1] * cell_size[1] * 0.9,
+            p[2] + dir[2] * cell_size[2] * 0.9,
+        ];
+        let d_ahead = sample_dist(look);
+        let gx = (sample_dist([look[0] + eps_x, look[1], look[2]])
+            - sample_dist([look[0] - eps_x, look[1], look[2]]))
+            / (2.0 * eps_x);
+        let gy = (sample_dist([look[0], look[1] + eps_y, look[2]])
+            - sample_dist([look[0], look[1] - eps_y, look[2]]))
+            / (2.0 * eps_y);
+        let gz = (sample_dist([look[0], look[1], look[2] + eps_z])
+            - sample_dist([look[0], look[1], look[2] - eps_z]))
+            / (2.0 * eps_z);
+
+        // Repel smoothly from solid obstacles & channel walls (strongest when d_ahead is small)
+        let repel_w = ((1.8 - d_ahead).max(0.0) / 1.8).powi(2) * u_base * 0.42;
+        let g_norm = (gx * gx + gy * gy + gz * gz).sqrt().max(1e-4);
+        let (rx, ry, rz) = (
+            (gx / g_norm) * repel_w,
+            (gy / g_norm) * repel_w,
+            (gz / g_norm) * repel_w,
+        );
+
+        // Gentle thermal buoyancy lift (+Z) as fluid warms along heated fins + graceful wake plume
+        let warm_frac = ((t_fl - t_in) / dt_span).clamp(0.0, 1.0);
+        let wake_boost = if s_raw > 0.80 {
+            1.0 + ((s_raw - 0.80) / 0.40).clamp(0.0, 1.0) * 1.9
+        } else {
+            1.0
+        };
+        let v_buoy_z = u_base * 0.145 * warm_frac * wake_boost;
+
+        // Subtle aerodynamic intake convergence (upstream) and buoyant wake expansion (downstream)
+        let cross_coord = if cfg.axis.is_y_axis() {
+            (p[0] - 0.5 * (grid_min[0] + grid_max[0])) / domain_len[0]
+        } else {
+            (p[1] - 0.5 * (grid_min[1] + grid_max[1])) / domain_len[1]
+        };
+        let intake_funnel = if s_raw < 0.06 {
+            let inf_w = ((0.06 - s_raw) / 0.24).clamp(0.0, 1.0);
+            -cross_coord * inf_w * u_base * 0.14
+        } else {
+            0.0
+        };
+        let wake_swirl = if s_raw > 0.90 {
+            let ws = ((s_raw - 0.90) * 5.0).min(1.0);
+            cross_coord * ws * u_base * 0.22
+        } else {
+            0.0
+        };
+        let intake_dip_z = if s_raw < 0.04 && p[2] > grid_max[2] - cell_size[2] {
+            let w = ((0.04 - s_raw) / 0.22).clamp(0.0, 1.0);
+            -u_base * 0.09 * w
+        } else {
+            0.0
+        };
+
+        let mut vx = dir[0] * u_stream + rx;
+        let mut vy = dir[1] * u_stream + ry;
+        let vz = dir[2] * u_stream + rz + v_buoy_z + intake_dip_z;
+        if cfg.axis.is_y_axis() {
+            vx += intake_funnel + wake_swirl;
+        } else {
+            vy += intake_funnel + wake_swirl;
+        }
+
+        ([vx, vy, vz], t_fl)
+    };
+
+    // 2. Discover clean open-channel seed points across the cross-section + over-fin bypass ribbons
+    let mut seeds: Vec<[f32; 3]> = Vec::new();
+    let entry_pad = stream_len * 0.20;
+    let exit_pad = stream_len * 0.28;
+
+    // Sample mid-stream cross-section to find genuine open fin channels, then project seeds upstream
+    let s_probe = (geom.n_slices / 2).min(geom.n_slices.saturating_sub(1));
+    let mut channel_candidates: Vec<(f32, f32, f32)> = Vec::new(); // (dist, trans_coord, z_coord)
+
+    if cfg.axis.is_y_axis() {
+        let iy = if cfg.axis.is_reversed() {
+            ny.saturating_sub(1).saturating_sub(s_probe)
+        } else {
+            s_probe
+        };
+        let sx = (nx / 10).max(1);
+        let sz = (nz / 4).max(1);
+        for iz in (1..nz).step_by(sz) {
+            for ix in (1..nx).step_by(sx) {
+                let d = dist[idx3(ix, iy, iz)];
+                if d >= 0.75 {
+                    let x = grid_min[0] + (ix as f32 + 0.5) * cell_size[0];
+                    let z = grid_min[2] + (iz as f32 + 0.5) * cell_size[2];
+                    channel_candidates.push((d, x, z));
+                }
+            }
+        }
+    } else {
+        let ix = if cfg.axis.is_reversed() {
+            nx.saturating_sub(1).saturating_sub(s_probe)
+        } else {
+            s_probe
+        };
+        let sy = (ny / 10).max(1);
+        let sz = (nz / 4).max(1);
+        for iz in (1..nz).step_by(sz) {
+            for iy in (1..ny).step_by(sy) {
+                let d = dist[idx3(ix, iy, iz)];
+                if d >= 0.75 {
+                    let y = grid_min[1] + (iy as f32 + 0.5) * cell_size[1];
+                    let z = grid_min[2] + (iz as f32 + 0.5) * cell_size[2];
+                    channel_candidates.push((d, y, z));
+                }
+            }
+        }
+    }
+
+    // Subsample evenly to ~24 crisp internal channel ribbons (airy & non-cluttered)
+    let max_channel_seeds = 24usize;
+    let step = (channel_candidates.len() / max_channel_seeds).max(1);
+    let make_seed = |trans: f32, z: f32| -> [f32; 3] {
+        if cfg.axis.is_y_axis() {
+            let y_start = if cfg.axis.is_reversed() {
+                grid_max[1] + entry_pad
+            } else {
+                grid_min[1] - entry_pad
+            };
+            [trans, y_start, z]
+        } else {
+            let x_start = if cfg.axis.is_reversed() {
+                grid_max[0] + entry_pad
+            } else {
+                grid_min[0] - entry_pad
+            };
+            [x_start, trans, z]
+        }
+    };
+
+    for (k, &(_, trans, z)) in channel_candidates.iter().enumerate() {
+        if k % step != 0 || seeds.len() >= max_channel_seeds {
+            continue;
+        }
+        seeds.push(make_seed(trans, z));
+    }
+
+    // Add 6 graceful over-fin top-bypass streamlines skimming above the assembly into the buoyant wake
+    let (trans_min, trans_len) = if cfg.axis.is_y_axis() {
+        (grid_min[0], domain_len[0])
+    } else {
+        (grid_min[1], domain_len[1])
+    };
+    let z_bypass = grid_max[2] + (domain_len[2] * 0.08).max(cell_size[2] * 0.65);
+    for k in 0..6 {
+        let f = (k as f32 + 0.5) / 6.0;
+        let trans = trans_min + (0.08 + 0.84 * f) * trans_len;
+        seeds.push(make_seed(trans, z_bypass));
+    }
+
+    // 3. RK2 Midpoint Integration along each streamline
+    let total_travel = stream_len + entry_pad + exit_pad;
+    let ds_step = (stream_len / 38.0).max(cell_size[0].min(cell_size[1]) * 0.42);
+    let max_steps = ((total_travel / ds_step).ceil() as usize + 6).min(80);
+
+    let mut streamlines = Vec::with_capacity(seeds.len());
+    for seed in seeds {
+        let mut pts: Vec<CfdStreamPoint> = Vec::with_capacity(max_steps);
+        let mut p = seed;
+        let mut traveled = 0.0_f32;
+        let mut solid_hits = 0usize;
+
+        for _ in 0..max_steps {
+            let (v1, t1) = sample_vel_temp(p);
+            let sp1 = (v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]).sqrt();
+            if sp1 < 1e-4 {
+                break;
+            }
+            pts.push(CfdStreamPoint {
+                pos: p,
+                speed_m_s: sp1,
+                t_fluid_k: t1,
+                arc_norm: 0.0,
+            });
+
+            // RK2 midpoint step
+            let half_dt = 0.5 * ds_step / sp1;
+            let mid = [
+                p[0] + v1[0] * half_dt,
+                p[1] + v1[1] * half_dt,
+                p[2] + v1[2] * half_dt,
+            ];
+            let (v2, _) = sample_vel_temp(mid);
+            let sp2 = (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2])
+                .sqrt()
+                .max(1e-4);
+            let full_dt = ds_step / sp2;
+            p = [
+                p[0] + v2[0] * full_dt,
+                p[1] + v2[1] * full_dt,
+                p[2] + v2[2] * full_dt,
+            ];
+            traveled += ds_step;
+
+            // Keep inside reasonable vertical bounds
+            if p[2] < grid_min[2] - domain_len[2] * 0.1 || p[2] > grid_max[2] + domain_len[2] * 0.45
+            {
+                break;
+            }
+            // If particle penetrated deep into a solid despite deflection, nudge or stop cleanly
+            if sample_dist(p) < 0.08 {
+                solid_hits += 1;
+                if solid_hits >= 2 {
+                    break;
+                }
+            } else {
+                solid_hits = 0;
+            }
+            if traveled >= total_travel {
+                break;
+            }
+        }
+
+        if pts.len() >= 6 {
+            // Normalize arc length 0..1
+            let n = pts.len();
+            let mut acc = 0.0_f32;
+            let mut lens = vec![0.0_f32; n];
+            for i in 1..n {
+                let dx = pts[i].pos[0] - pts[i - 1].pos[0];
+                let dy = pts[i].pos[1] - pts[i - 1].pos[1];
+                let dz = pts[i].pos[2] - pts[i - 1].pos[2];
+                acc += (dx * dx + dy * dy + dz * dz).sqrt();
+                lens[i] = acc;
+            }
+            let total_l = acc.max(1e-6);
+            for i in 0..n {
+                pts[i].arc_norm = lens[i] / total_l;
+            }
+            streamlines.push(CfdStreamline { points: pts });
+        }
+    }
+
+    streamlines
 }
 
 #[cfg(test)]
@@ -532,5 +985,14 @@ mod tests {
         assert!(r_slow.delta_t_fluid_k > r_fast.delta_t_fluid_k);
         assert!(r_slow.delta_t_fluid_k > 0.5);
         assert!(!r_fast.flow_arrows.is_empty());
+        assert!(
+            !r_fast.streamlines.is_empty(),
+            "3D curved CFD streamlines should be generated for open fin channels"
+        );
+        for sl in &r_fast.streamlines {
+            assert!(sl.points.len() >= 6);
+            assert!(sl.points.first().unwrap().arc_norm <= 0.01);
+            assert!(sl.points.last().unwrap().arc_norm >= 0.99);
+        }
     }
 }

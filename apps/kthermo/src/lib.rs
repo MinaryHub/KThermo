@@ -209,6 +209,7 @@ impl KThermoApp {
         let job_active = self.state.poll_async_job();
         let update_active = self.state.poll_update_events();
         let animating = self.state.tick_transient_animation();
+        let flow_anim = self.state.tick_flow_animation();
         let watch_active = self.state.tick_kreate_live_watch();
 
         if self.state.restart_requested {
@@ -337,7 +338,7 @@ impl KThermoApp {
             });
 
         if self.state.tab == WorkspaceTab::Thermal3D {
-            g.thermal_renderer.render_ex(
+            g.thermal_renderer.render_ex_animated(
                 &g.queue,
                 &mut encoder,
                 &g.offscreen_vp,
@@ -349,6 +350,7 @@ impl KThermoApp {
                 self.state.show_cfd_arrows,
                 self.state.show_wireframe,
                 self.state.xray_mode,
+                self.state.flow_anim_time,
             );
         }
 
@@ -423,6 +425,7 @@ impl KThermoApp {
         }
 
         if animating
+            || flow_anim
             || self.state.transient_playing
             || watch_active
             || job_active
@@ -636,6 +639,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     for (idx, (tab, filename)) in [
         (WorkspaceTab::Thermal3D, "kthermo_ui_3d.png"),
         (WorkspaceTab::Thermal3D, "kthermo_ui_cfd_transient.png"),
+        (WorkspaceTab::Thermal3D, "kthermo_ui_flow_flux.png"),
         (WorkspaceTab::Thermal3D, "kthermo_ui_jet_blade.png"),
         (WorkspaceTab::Cycles, "kthermo_ui_jet_cycle.png"),
         (WorkspaceTab::Cycles, "kthermo_ui_cycles.png"),
@@ -648,14 +652,18 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     {
         state.tab = tab;
         state.update_modal_open = false;
+        state.xray_mode = false;
         if idx == 1 {
-            // Showcase v0.2.0: Conjugate CFD streamlines + Transient 0->60s heating + Contact R
+            // Showcase Conjugate CFD curved 3D streamtubes + Transient 0->60s heating + Contact R
             state.scene_3d.cfd.enabled = true;
             state.scene_3d.cfd.inlet_velocity_m_s = 3.5;
             state.scene_3d.transient_duration_s = 60.0;
             state.scene_3d.transient_dt_s = 3.0;
             state.scene_3d.default_contact_resistance_m2_k_w = 25e-6;
             state.show_cfd_arrows = true;
+            state.show_flux_arrows = false;
+            state.camera.yaw = -0.66;
+            state.camera.pitch = 0.56;
             state.run_3d_solver();
             if let Some(ref sol) = state.solution_3d {
                 thermal_renderer.upload_solution(
@@ -667,11 +675,19 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 );
             }
         } else if idx == 2 {
-            // Showcase Jet Engine HPT Turbine Blade (Inconel 718 + YSZ TBC + Internal Bleed-Air Cooling)
+            // Showcase v0.9.1: Fresnel X-Ray + 3D Heat-Flux Streamtubes + 3D CFD Coolant Streamtubes together!
+            state.xray_mode = true;
+            state.show_flux_arrows = true;
+            state.show_cfd_arrows = true;
+            state.camera.yaw = -0.62;
+            state.camera.pitch = 0.44;
+        } else if idx == 3 {
+            // Showcase Jet Engine HPT Turbine Blade (Inconel 718 + YSZ TBC + Internal Bleed-Air Cooling + Heat Flow)
             state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::JetEngineTurbineBlade;
             state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
             state.sync_hidden_bodies_len();
             state.show_cfd_arrows = false;
+            state.show_flux_arrows = true;
             state.slice_axis = crate::renderer3d::SliceAxis::None;
             let (mn, mx) = state.scene_3d.bounds();
             state.camera.fit_bounds(mn, mx);
@@ -687,16 +703,17 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                     state.transient_frame_idx,
                 );
             }
-        } else if idx == 3 {
+        } else if idx == 4 {
             // Showcase Jet Engine Turbojet Propulsion Cycle (M=0.85 Cruise)
             state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::Turbojet);
             state.run_cycle_solver();
-        } else if idx == 4 {
+        } else if idx == 5 {
             // Showcase v0.3.0: Combined-Cycle Gas Turbine (CCGT) + Parametric Sensitivity Sweep
             state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::CombinedCycle);
             state.run_cycle_solver();
-        } else if idx == 7 {
+        } else if idx == 8 {
             // Showcase v0.8.2: Auto-Update Center Modal with verified release notes
+            state.show_flux_arrows = false;
             state.update_modal_open = true;
             state.update_status = crate::ui::UpdateUiStatus::Available;
             let plat = kthermo_core::updater::TargetPlatform::current();
@@ -704,22 +721,22 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 current_version: kthermo_core::updater::CURRENT_VERSION.to_string(),
                 platform: plat,
                 latest: kthermo_core::updater::ReleaseInfo {
-                    tag_name: "v0.9.0".to_string(),
-                    version: kthermo_core::updater::SemVer::parse("0.9.0").unwrap(),
-                    name: "KThermo v0.9.0 (Preview)".to_string(),
-                    body: "## 주요 변경사항\n- 5대 플랫폼 자동 업데이트(GitHub Releases + SHA-256 무결성 검증)\n- 제트엔진 터보제트 추진 사이클 및 3D 고압 터빈 블레이드(Inconel 718 + YSZ TBC)\n- 백그라운드 비동기 솔버 및 Kreate 3D CAD 실시간 양방향 연동".to_string(),
-                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v0.9.0".to_string(),
+                    tag_name: "v0.9.5".to_string(),
+                    version: kthermo_core::updater::SemVer::parse("0.9.5").unwrap(),
+                    name: "KThermo v0.9.5 (Preview)".to_string(),
+                    body: "## 주요 변경사항\n- 5대 플랫폼 자동 업데이트(GitHub Releases + SHA-256 무결성 검증)\n- 모바일 전용 터치 UI 및 3D 곡선 유선관(Streamtube) · 발광 흐름 펄스 시각화\n- 제트엔진 터보제트 추진 사이클 및 3D 고압 터빈 블레이드(Inconel 718 + YSZ TBC)".to_string(),
+                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v0.9.5".to_string(),
                     published_at: "2026-12-03T10:00:00Z".to_string(),
                     prerelease: false,
                     asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "kthermo-linux-x86_64.tar.gz".to_string(),
-                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v0.9.0/kthermo-linux-x86_64.tar.gz".to_string(),
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v0.9.5/kthermo-linux-x86_64.tar.gz".to_string(),
                         size: 35_120_000,
                         content_type: "application/gzip".to_string(),
                     }),
                     checksum_asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "SHA256SUMS.txt".to_string(),
-                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v0.9.0/SHA256SUMS.txt".to_string(),
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v0.9.5/SHA256SUMS.txt".to_string(),
                         size: 512,
                         content_type: "text/plain".to_string(),
                     }),
@@ -753,7 +770,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 label: Some("headless showcase enc"),
             });
             if tab == WorkspaceTab::Thermal3D {
-                thermal_renderer.render(
+                thermal_renderer.render_ex_animated(
                     &queue,
                     &mut encoder,
                     &vp_3d,
@@ -763,6 +780,9 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                     state.show_isotherms,
                     state.show_flux_arrows,
                     state.show_cfd_arrows,
+                    state.show_wireframe,
+                    state.xray_mode,
+                    0.35,
                 );
             }
             for (id, delta) in &out.textures_delta.set {

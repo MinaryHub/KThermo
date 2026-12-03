@@ -43,6 +43,17 @@ pub struct LineVertex {
     pub color: [f32; 4],
 }
 
+/// Vertex for 3D shaded cylindrical streamtubes & sculpted directional arrowhead cones.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct FlowVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+    /// `x` = normalized arc length `0..=1`, `y` = flow kind (`0.0` = CFD coolant, `1.0` = heat flux)
+    pub flow_uv: [f32; 2],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct GlobalsUniform {
@@ -50,8 +61,10 @@ struct GlobalsUniform {
     eye_pos: [f32; 4],
     /// `xyz` = clip plane normal, `w` = max signed coord (`dot(pos, xyz) > w` discards when `params.x > 0.5`)
     clip_plane: [f32; 4],
-    /// `x` = clip_enabled, `y` = isotherms_enabled, `z` = num_isotherm_bands, `w` = ambient_boost
+    /// `x` = clip_enabled, `y` = isotherms_enabled, `z` = num_isotherm_bands, `w` = mesh_alpha
     params: [f32; 4],
+    /// `x` = flow_anim_time_s, `y` = flow_opacity, `z` = pulse_strength, `w` = pulse_freq
+    flow_params: [f32; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -270,6 +283,7 @@ struct Globals {
     eye_pos: vec4<f32>,
     clip_plane: vec4<f32>,
     params: vec4<f32>,
+    flow_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -374,12 +388,102 @@ fn vs_line(in: LineIn) -> LineOut {
 fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
     return in.color;
 }
+
+struct FlowIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) flow_uv: vec2<f32>,
+};
+
+struct FlowOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_nrm: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) flow_uv: vec2<f32>,
+};
+
+@vertex
+fn vs_flow(in: FlowIn) -> FlowOut {
+    var out: FlowOut;
+    out.clip_pos = u_globals.view_proj * vec4<f32>(in.pos, 1.0);
+    out.world_pos = in.pos;
+    out.world_nrm = in.normal;
+    out.color = in.color;
+    out.flow_uv = in.flow_uv;
+    return out;
+}
+
+fn eval_flow_color(in: FlowOut, ghost_scale: f32) -> vec4<f32> {
+    if u_globals.params.x > 0.5 {
+        let d = dot(in.world_pos, u_globals.clip_plane.xyz);
+        if d > u_globals.clip_plane.w {
+            discard;
+        }
+    }
+
+    let n = normalize(in.world_nrm);
+    let v = normalize(u_globals.eye_pos.xyz - in.world_pos);
+    let l1 = normalize(vec3<f32>(0.45, -0.52, 0.72));
+    let h1 = normalize(l1 + v);
+
+    let ndl = max(dot(n, l1), 0.0);
+    let spec = pow(max(dot(n, h1), 0.0), 56.0) * 0.42;
+    let fresnel = pow(1.0 - abs(dot(n, v)), 2.2);
+
+    let base_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+
+    // Animated traveling luminous comet pulses with golden-ratio per-streamline staggered phase
+    // `flow_uv.y` packs `kind` (0.0=CFD, 1.0=HeatFlux) + `phase_offset` in [0.0..0.48].
+    let s = clamp(in.flow_uv.x, 0.0, 1.0);
+    let is_flux = in.flow_uv.y >= 0.5;
+    let phase_off = fract(in.flow_uv.y * 2.0);
+    let anim_t = u_globals.flow_params.x;
+    let freq = max(u_globals.flow_params.w, 1.0);
+    let speed = select(0.58, 0.44, is_flux);
+    let phase = fract(s * freq - anim_t * speed + phase_off);
+    let trail = pow(smoothstep(0.18, 0.96, phase), 1.8);
+    let head = pow(phase, 13.0);
+    let pulse = (0.30 * trail + 1.25 * head) * u_globals.flow_params.z;
+
+    let pulse_tint = select(
+        vec3<f32>(0.72, 0.97, 1.0),
+        vec3<f32>(1.0, 0.93, 0.58),
+        is_flux
+    );
+
+    let shade = 0.50 + 0.56 * ndl;
+    let lit = base_lin * shade + vec3<f32>(spec) + pulse_tint * (pulse * 0.62 + fresnel * 0.28);
+
+    // Delicate silk fade-in / fade-out at streamline tips + luminous opacity surge at comet head
+    let tip_fade = smoothstep(0.0, 0.09, s) * smoothstep(1.0, 0.89, s);
+    let body_alpha = (0.48 + 0.34 * tip_fade + 0.32 * head + 0.14 * trail);
+    let alpha = clamp(
+        in.color.a * u_globals.flow_params.y * body_alpha * ghost_scale,
+        0.03,
+        0.95
+    );
+    return vec4<f32>(lit, alpha);
+}
+
+@fragment
+fn fs_flow(in: FlowOut) -> @location(0) vec4<f32> {
+    return eval_flow_color(in, 1.0);
+}
+
+@fragment
+fn fs_flow_ghost(in: FlowOut) -> @location(0) vec4<f32> {
+    return eval_flow_color(in, 0.34);
+}
 "#;
 
 pub struct ThermalRenderer3D {
     mesh_pipeline: wgpu::RenderPipeline,
     xray_mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    flow_pipeline: wgpu::RenderPipeline,
+    flow_ghost_pipeline: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -390,10 +494,12 @@ pub struct ThermalRenderer3D {
     wireframe_line_count: u32,
     grid_line_buf: Option<wgpu::Buffer>,
     grid_line_count: u32,
-    flux_line_buf: Option<wgpu::Buffer>,
-    flux_line_count: u32,
-    cfd_line_buf: Option<wgpu::Buffer>,
-    cfd_line_count: u32,
+    flux_tube_vbuf: Option<wgpu::Buffer>,
+    flux_tube_ibuf: Option<wgpu::Buffer>,
+    flux_tube_icount: u32,
+    cfd_tube_vbuf: Option<wgpu::Buffer>,
+    cfd_tube_ibuf: Option<wgpu::Buffer>,
+    cfd_tube_icount: u32,
     pub scene_bounds: ([f32; 3], [f32; 3]),
     pub scalar_range: (f32, f32),
 }
@@ -593,6 +699,7 @@ impl ThermalRenderer3D {
                 eye_pos: [0.0, -0.2, 0.2, 1.0],
                 clip_plane: [0.0, 0.0, 1.0, 10.0],
                 params: [0.0, 1.0, 12.0, 1.0],
+                flow_params: [0.35, 0.90, 1.0, 2.6],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -744,11 +851,96 @@ impl ThermalRenderer3D {
             cache: None,
         });
 
+        let flow_vbuf_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<FlowVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x4,
+                3 => Float32x2
+            ],
+        };
+
+        let flow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kthermo flow streamtube pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_flow"),
+                compilation_options: Default::default(),
+                buffers: std::slice::from_ref(&flow_vbuf_layout),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_flow"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OffscreenViewport::RENDER_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: OffscreenViewport::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let flow_ghost_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kthermo flow ghost vein pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_flow"),
+                compilation_options: Default::default(),
+                buffers: &[flow_vbuf_layout],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_flow_ghost"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OffscreenViewport::RENDER_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: OffscreenViewport::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let _ = &bind_layout;
         Self {
             mesh_pipeline,
             xray_mesh_pipeline,
             line_pipeline,
+            flow_pipeline,
+            flow_ghost_pipeline,
             bind_layout,
             uniform_buf,
             bind_group,
@@ -759,10 +951,12 @@ impl ThermalRenderer3D {
             wireframe_line_count: 0,
             grid_line_buf: None,
             grid_line_count: 0,
-            flux_line_buf: None,
-            flux_line_count: 0,
-            cfd_line_buf: None,
-            cfd_line_count: 0,
+            flux_tube_vbuf: None,
+            flux_tube_ibuf: None,
+            flux_tube_icount: 0,
+            cfd_tube_vbuf: None,
+            cfd_tube_ibuf: None,
+            cfd_tube_icount: 0,
             scene_bounds: ([-0.05; 3], [0.05; 3]),
             scalar_range: (25.0, 75.0),
         }
@@ -993,98 +1187,228 @@ impl ThermalRenderer3D {
             }),
         );
 
-        // Heat-flux vector arrows
-        let max_q = sol
-            .flux_vectors
-            .iter()
-            .map(|(_, q)| Vec3::from_array(*q).length())
-            .fold(1.0_f32, f32::max);
-        let arrow_scale = ext * 0.16;
-        let mut flux_lines = Vec::with_capacity(sol.flux_vectors.len() * 2);
-        for &(orig, q) in &sol.flux_vectors {
-            let qv = Vec3::from_array(q);
-            let len = (qv.length() / max_q).sqrt() * arrow_scale;
-            if let Some(dir) = qv.try_normalize() {
-                let p0 = Vec3::from_array(orig);
-                let p1 = p0 + dir * len;
-                flux_lines.push(LineVertex {
-                    pos: p0.to_array(),
-                    color: [0.20, 0.92, 1.0, 0.85],
-                });
-                flux_lines.push(LineVertex {
-                    pos: p1.to_array(),
-                    color: [1.0, 0.95, 0.35, 0.98],
-                });
+        // Delicate 3D Shaded Heat-Flux Streamtubes + Sculpted Aerodynamic Darts (q'' = -k grad T)
+        let mut flux_verts: Vec<FlowVertex> = Vec::new();
+        let mut flux_indices: Vec<u32> = Vec::new();
+        let base_flux_r = (ext * 0.0029).max(0.00013);
+        if !sol.flux_streamlines.is_empty() {
+            let max_q = sol
+                .flux_streamlines
+                .iter()
+                .flat_map(|s| s.points.iter().map(|p| p.flux_w_m2))
+                .fold(1.0_f32, f32::max);
+            let t_lo = sol.t_min_k as f32;
+            let t_span = (sol.t_max_k - sol.t_min_k).abs().max(1.0) as f32;
+
+            for (sl_idx, sl) in sol.flux_streamlines.iter().enumerate() {
+                let raw: Vec<StreamNode> = sl
+                    .points
+                    .iter()
+                    .map(|pt| {
+                        let tf = ((pt.temp_k - t_lo) / t_span).clamp(0.0, 1.0);
+                        let qf = (pt.flux_w_m2 / max_q).clamp(0.0, 1.0).sqrt();
+                        // Radiant warm thermal energy palette (distinct from cool CFD airflow)
+                        let color = heat_flux_color(tf, qf);
+                        let radius = base_flux_r * (0.64 + 0.54 * qf);
+                        StreamNode {
+                            pos: Vec3::from_array(pt.pos),
+                            radius,
+                            color,
+                            arc_norm: pt.arc_norm,
+                        }
+                    })
+                    .collect();
+                let smooth = chaikin_smooth_nodes(&raw, 3);
+                let total_len = polyline_length(&smooth);
+                let stations: &[f32] = if total_len < ext * 0.24 {
+                    &[0.56]
+                } else if total_len < ext * 0.56 {
+                    &[0.34, 0.72]
+                } else {
+                    &[0.22, 0.54, 0.84]
+                };
+                // Pack flow kind (1.0 = HeatFlux) + golden-ratio staggered pulse phase [0..0.48]
+                let phase_pack = 1.0 + ((sl_idx as f32 * 0.618_034).fract() * 0.48);
+                append_streamtube(
+                    &smooth,
+                    phase_pack,
+                    stations,
+                    &mut flux_verts,
+                    &mut flux_indices,
+                );
+            }
+        } else {
+            // Fallback to sculpted 3D micro-arrows from discrete flux_vectors
+            let max_q = sol
+                .flux_vectors
+                .iter()
+                .map(|(_, q)| Vec3::from_array(*q).length())
+                .fold(1.0_f32, f32::max);
+            let arrow_scale = ext * 0.14;
+            for (idx, &(orig, q)) in sol.flux_vectors.iter().enumerate() {
+                let qv = Vec3::from_array(q);
+                let qf = (qv.length() / max_q).clamp(0.0, 1.0).sqrt();
+                let len = (0.35 + 0.65 * qf) * arrow_scale;
+                if let Some(dir) = qv.try_normalize() {
+                    let p0 = Vec3::from_array(orig);
+                    let p1 = p0 + dir * len;
+                    let nodes = vec![
+                        StreamNode {
+                            pos: p0,
+                            radius: base_flux_r * 0.85,
+                            color: heat_flux_color(0.95, qf),
+                            arc_norm: 0.0,
+                        },
+                        StreamNode {
+                            pos: p0.lerp(p1, 0.5),
+                            radius: base_flux_r * 1.0,
+                            color: heat_flux_color(0.55, qf),
+                            arc_norm: 0.5,
+                        },
+                        StreamNode {
+                            pos: p1,
+                            radius: base_flux_r * 0.75,
+                            color: heat_flux_color(0.15, qf),
+                            arc_norm: 1.0,
+                        },
+                    ];
+                    let phase_pack = 1.0 + ((idx as f32 * 0.618_034).fract() * 0.48);
+                    append_streamtube(
+                        &nodes,
+                        phase_pack,
+                        &[0.80],
+                        &mut flux_verts,
+                        &mut flux_indices,
+                    );
+                }
             }
         }
-        self.flux_line_count = flux_lines.len() as u32;
-        self.flux_line_buf = if !flux_lines.is_empty() {
-            Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo flux arrows"),
-                    contents: bytemuck::cast_slice(&flux_lines),
+        self.flux_tube_icount = flux_indices.len() as u32;
+        if !flux_indices.is_empty() {
+            self.flux_tube_vbuf = Some(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo flux streamtube verts"),
+                    contents: bytemuck::cast_slice(&flux_verts),
                     usage: wgpu::BufferUsages::VERTEX,
-                }),
-            )
+                },
+            ));
+            self.flux_tube_ibuf = Some(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo flux streamtube indices"),
+                    contents: bytemuck::cast_slice(&flux_indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            ));
         } else {
-            None
-        };
+            self.flux_tube_vbuf = None;
+            self.flux_tube_ibuf = None;
+        }
 
-        // 3D CFD channel velocity streamline arrows (cool cyan inlet -> warm amber/orange outlet)
-        let mut cfd_lines = Vec::new();
+        // Delicate 3D Shaded CFD Fluid Streamtubes + Sculpted Aerodynamic Darts (sapphire -> cyan -> amber wake)
+        let mut cfd_verts: Vec<FlowVertex> = Vec::new();
+        let mut cfd_indices: Vec<u32> = Vec::new();
+        let base_cfd_r = (ext * 0.0028).max(0.00013);
         if let Some(ref cfd) = sol.cfd_result {
             let max_u = cfd.max_velocity_m_s.max(0.1) as f32;
             let t_in = cfd.t_inlet_k as f32;
             let dt_span = (cfd.t_outlet_k - cfd.t_inlet_k).abs().max(0.5) as f32;
-            let cfd_scale = ext * 0.20;
-            for arrow in &cfd.flow_arrows {
-                let vel = Vec3::from_array(arrow.velocity_m_s);
-                let speed = vel.length();
-                if let Some(dir) = vel.try_normalize() {
-                    let len = (0.35 + 0.65 * (speed / max_u).clamp(0.0, 1.0)) * cfd_scale;
-                    let p0 = Vec3::from_array(arrow.origin) - dir * (0.4 * len);
-                    let p1 = p0 + dir * len;
-                    let tf = ((arrow.t_fluid_k - t_in) / dt_span).clamp(0.0, 1.0);
-                    // Cool cyan [0.15, 0.85, 1.0] -> warm orange [1.0, 0.55, 0.12]
-                    let c_tail = [0.12 + 0.82 * tf, 0.78 - 0.28 * tf, 0.98 - 0.82 * tf, 0.72];
-                    let c_head = [0.22 + 0.78 * tf, 0.92 - 0.32 * tf, 1.00 - 0.86 * tf, 0.96];
-                    cfd_lines.push(LineVertex {
-                        pos: p0.to_array(),
-                        color: c_tail,
-                    });
-                    cfd_lines.push(LineVertex {
-                        pos: p1.to_array(),
-                        color: c_head,
-                    });
-                    // Crisp V-arrowhead barbs
-                    let side = dir.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
-                    let back = p1 - dir * (len * 0.28);
-                    for sgn in [-1.0_f32, 1.0_f32] {
-                        let barb = back + side * (sgn * len * 0.16);
-                        cfd_lines.push(LineVertex {
-                            pos: p1.to_array(),
-                            color: c_head,
-                        });
-                        cfd_lines.push(LineVertex {
-                            pos: barb.to_array(),
-                            color: c_head,
-                        });
+
+            if !cfd.streamlines.is_empty() {
+                for (sl_idx, sl) in cfd.streamlines.iter().enumerate() {
+                    let raw: Vec<StreamNode> = sl
+                        .points
+                        .iter()
+                        .map(|pt| {
+                            let tf = ((pt.t_fluid_k - t_in) / dt_span).clamp(0.0, 1.0);
+                            let uf = (pt.speed_m_s / max_u).clamp(0.0, 1.0);
+                            let color = cfd_fluid_color(tf, uf);
+                            let radius = base_cfd_r * (0.70 + 0.48 * uf);
+                            StreamNode {
+                                pos: Vec3::from_array(pt.pos),
+                                radius,
+                                color,
+                                arc_norm: pt.arc_norm,
+                            }
+                        })
+                        .collect();
+                    let smooth = chaikin_smooth_nodes(&raw, 3);
+                    let total_len = polyline_length(&smooth);
+                    let stations: &[f32] = if total_len < ext * 0.35 {
+                        &[0.52]
+                    } else if total_len < ext * 0.85 {
+                        &[0.32, 0.72]
+                    } else {
+                        &[0.16, 0.50, 0.84]
+                    };
+                    // Pack flow kind (0.0 = CFD) + golden-ratio staggered pulse phase [0..0.48]
+                    let phase_pack = (sl_idx as f32 * 0.618_034).fract() * 0.48;
+                    append_streamtube(
+                        &smooth,
+                        phase_pack,
+                        stations,
+                        &mut cfd_verts,
+                        &mut cfd_indices,
+                    );
+                }
+            } else {
+                // Fallback if only legacy flow_arrows exist
+                let cfd_scale = ext * 0.18;
+                for (idx, arrow) in cfd.flow_arrows.iter().enumerate() {
+                    let vel = Vec3::from_array(arrow.velocity_m_s);
+                    let speed = vel.length();
+                    if let Some(dir) = vel.try_normalize() {
+                        let uf = (speed / max_u).clamp(0.0, 1.0);
+                        let len = (0.35 + 0.65 * uf) * cfd_scale;
+                        let p0 = Vec3::from_array(arrow.origin) - dir * (0.4 * len);
+                        let p1 = p0 + dir * len;
+                        let tf = ((arrow.t_fluid_k - t_in) / dt_span).clamp(0.0, 1.0);
+                        let col = cfd_fluid_color(tf, uf);
+                        let nodes = vec![
+                            StreamNode {
+                                pos: p0,
+                                radius: base_cfd_r * 0.8,
+                                color: [col[0], col[1], col[2], 0.72],
+                                arc_norm: 0.0,
+                            },
+                            StreamNode {
+                                pos: p1,
+                                radius: base_cfd_r * 0.95,
+                                color: col,
+                                arc_norm: 1.0,
+                            },
+                        ];
+                        let phase_pack = (idx as f32 * 0.618_034).fract() * 0.48;
+                        append_streamtube(
+                            &nodes,
+                            phase_pack,
+                            &[0.82],
+                            &mut cfd_verts,
+                            &mut cfd_indices,
+                        );
                     }
                 }
             }
         }
-        self.cfd_line_count = cfd_lines.len() as u32;
-        self.cfd_line_buf = if !cfd_lines.is_empty() {
-            Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo cfd velocity arrows"),
-                    contents: bytemuck::cast_slice(&cfd_lines),
+        self.cfd_tube_icount = cfd_indices.len() as u32;
+        if !cfd_indices.is_empty() {
+            self.cfd_tube_vbuf = Some(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo cfd streamtube verts"),
+                    contents: bytemuck::cast_slice(&cfd_verts),
                     usage: wgpu::BufferUsages::VERTEX,
-                }),
-            )
+                },
+            ));
+            self.cfd_tube_ibuf = Some(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo cfd streamtube indices"),
+                    contents: bytemuck::cast_slice(&cfd_indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            ));
         } else {
-            None
-        };
+            self.cfd_tube_vbuf = None;
+            self.cfd_tube_ibuf = None;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1100,7 +1424,7 @@ impl ThermalRenderer3D {
         show_flux_arrows: bool,
         show_cfd_arrows: bool,
     ) {
-        self.render_ex(
+        self.render_ex_animated(
             queue,
             encoder,
             target,
@@ -1112,6 +1436,7 @@ impl ThermalRenderer3D {
             show_cfd_arrows,
             false,
             false,
+            0.35,
         );
     }
 
@@ -1129,6 +1454,38 @@ impl ThermalRenderer3D {
         show_cfd_arrows: bool,
         show_wireframe: bool,
         xray_mode: bool,
+    ) {
+        self.render_ex_animated(
+            queue,
+            encoder,
+            target,
+            camera,
+            slice_axis,
+            slice_frac,
+            show_isotherms,
+            show_flux_arrows,
+            show_cfd_arrows,
+            show_wireframe,
+            xray_mode,
+            0.35,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_ex_animated(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &OffscreenViewport,
+        camera: &OrbitCamera,
+        slice_axis: SliceAxis,
+        slice_frac: f32,
+        show_isotherms: bool,
+        show_flux_arrows: bool,
+        show_cfd_arrows: bool,
+        show_wireframe: bool,
+        xray_mode: bool,
+        flow_anim_time: f32,
     ) {
         let aspect = target.width as f32 / target.height.max(1) as f32;
         let vp = camera.view_proj(aspect);
@@ -1160,6 +1517,7 @@ impl ThermalRenderer3D {
                 14.0,
                 if xray_mode { 0.34 } else { 1.0 },
             ],
+            flow_params: [flow_anim_time, 0.92, 1.0, 2.6],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&globals));
 
@@ -1225,24 +1583,300 @@ impl ThermalRenderer3D {
             }
         }
 
+        // Render 3D Shaded Heat-Flux Streamtubes (plus subtle inner thermal veins when solid is opaque!)
         if show_flux_arrows {
-            if let Some(fbuf) = &self.flux_line_buf {
-                if self.flux_line_count > 0 {
-                    pass.set_pipeline(&self.line_pipeline);
-                    pass.set_vertex_buffer(0, fbuf.slice(..));
-                    pass.draw(0..self.flux_line_count, 0..1);
+            if let (Some(vbuf), Some(ibuf)) = (&self.flux_tube_vbuf, &self.flux_tube_ibuf) {
+                if self.flux_tube_icount > 0 {
+                    if !xray_mode {
+                        pass.set_pipeline(&self.flow_ghost_pipeline);
+                        pass.set_vertex_buffer(0, vbuf.slice(..));
+                        pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..self.flux_tube_icount, 0, 0..1);
+                    }
+                    pass.set_pipeline(&self.flow_pipeline);
+                    pass.set_vertex_buffer(0, vbuf.slice(..));
+                    pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.flux_tube_icount, 0, 0..1);
                 }
             }
         }
 
+        // Render 3D Shaded CFD Fluid Streamtubes (weaving cleanly around fins with proper depth occlusion!)
         if show_cfd_arrows {
-            if let Some(cbuf) = &self.cfd_line_buf {
-                if self.cfd_line_count > 0 {
-                    pass.set_pipeline(&self.line_pipeline);
-                    pass.set_vertex_buffer(0, cbuf.slice(..));
-                    pass.draw(0..self.cfd_line_count, 0..1);
+            if let (Some(vbuf), Some(ibuf)) = (&self.cfd_tube_vbuf, &self.cfd_tube_ibuf) {
+                if self.cfd_tube_icount > 0 {
+                    pass.set_pipeline(&self.flow_pipeline);
+                    pass.set_vertex_buffer(0, vbuf.slice(..));
+                    pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.cfd_tube_icount, 0, 0..1);
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Silky 3D Streamtube & Sculpted Arrowhead Cone Geometry Builders
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct StreamNode {
+    pos: Vec3,
+    radius: f32,
+    color: [f32; 4],
+    arc_norm: f32,
+}
+
+/// Computes total physical Euclidean arc length of a 3D streamline polyline.
+fn polyline_length(nodes: &[StreamNode]) -> f32 {
+    nodes
+        .windows(2)
+        .map(|w| (w[1].pos - w[0].pos).length())
+        .sum()
+}
+
+/// Delicate CFD fluid aerodynamic palette: deep sapphire inlet -> luminous cyan/turquoise -> warm amber exhaust.
+fn cfd_fluid_color(temp_frac: f32, speed_frac: f32) -> [f32; 4] {
+    let t = temp_frac.clamp(0.0, 1.0);
+    let (r, g, b) = if t < 0.55 {
+        let u = t / 0.55;
+        (0.10 + 0.10 * u, 0.56 + 0.36 * u, 1.00 - 0.06 * u)
+    } else {
+        let u = (t - 0.55) / 0.45;
+        (0.20 + 0.80 * u, 0.92 - 0.28 * u, 0.94 - 0.72 * u)
+    };
+    let boost = 0.86 + 0.14 * speed_frac.clamp(0.0, 1.0);
+    [
+        (r * boost).min(1.0),
+        (g * boost).min(1.0),
+        (b * boost).min(1.0),
+        0.88,
+    ]
+}
+
+/// Radiant thermal-energy conduction palette (distinct from cool CFD airflow):
+/// soft coral-rose cooled sink -> luminous solar amber-orange -> incandescent champagne white-gold heat source.
+fn heat_flux_color(temp_frac: f32, flux_frac: f32) -> [f32; 4] {
+    let t = temp_frac.clamp(0.0, 1.0);
+    let (r, g, b) = if t < 0.5 {
+        let u = t * 2.0;
+        (0.94 + 0.06 * u, 0.34 + 0.34 * u, 0.52 - 0.34 * u)
+    } else {
+        let u = (t - 0.5) * 2.0;
+        (1.00, 0.68 + 0.28 * u, 0.18 + 0.54 * u)
+    };
+    let alpha = 0.78 + 0.18 * flux_frac.clamp(0.0, 1.0);
+    [r, g, b, alpha]
+}
+
+/// Applies Chaikin corner-cutting subdivision passes to turn discrete RK2 polylines into
+/// buttery-smooth organic 3D curves while preserving exact endpoints.
+fn chaikin_smooth_nodes(nodes: &[StreamNode], passes: usize) -> Vec<StreamNode> {
+    if nodes.len() < 3 {
+        return nodes.to_vec();
+    }
+    let lerp_node = |a: &StreamNode, b: &StreamNode, w: f32| StreamNode {
+        pos: a.pos.lerp(b.pos, w),
+        radius: a.radius + (b.radius - a.radius) * w,
+        color: [
+            a.color[0] + (b.color[0] - a.color[0]) * w,
+            a.color[1] + (b.color[1] - a.color[1]) * w,
+            a.color[2] + (b.color[2] - a.color[2]) * w,
+            a.color[3] + (b.color[3] - a.color[3]) * w,
+        ],
+        arc_norm: a.arc_norm + (b.arc_norm - a.arc_norm) * w,
+    };
+
+    let mut cur = nodes.to_vec();
+    for _ in 0..passes {
+        if cur.len() < 3 || cur.len() > 220 {
+            break;
+        }
+        let mut next = Vec::with_capacity(cur.len() * 2);
+        next.push(cur[0]);
+        for i in 0..cur.len() - 1 {
+            next.push(lerp_node(&cur[i], &cur[i + 1], 0.25));
+            next.push(lerp_node(&cur[i], &cur[i + 1], 0.75));
+        }
+        next.push(*cur.last().unwrap());
+        cur = next;
+    }
+    cur
+}
+
+/// Extrudes a twist-free Parallel-Transport (Bishop) 8-sided cylindrical streamtube with fine
+/// calligraphic tapered tips and sculpted 3D aerodynamic dart arrowheads at `cone_arc_positions`.
+fn append_streamtube(
+    nodes: &[StreamNode],
+    flow_kind_phase: f32,
+    cone_arc_positions: &[f32],
+    verts: &mut Vec<FlowVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let n = nodes.len();
+    if n < 2 {
+        return;
+    }
+    const SIDES: usize = 8;
+    let mut cos_sin = [(0.0_f32, 0.0_f32); SIDES];
+    for (k, cs) in cos_sin.iter_mut().enumerate() {
+        let ang = (k as f32 / SIDES as f32) * std::f32::consts::TAU;
+        *cs = (ang.cos(), ang.sin());
+    }
+
+    // Compute smooth unit tangents along the polyline
+    let mut tangents = Vec::with_capacity(n);
+    for i in 0..n {
+        let d = if i == 0 {
+            nodes[1].pos - nodes[0].pos
+        } else if i == n - 1 {
+            nodes[n - 1].pos - nodes[n - 2].pos
+        } else {
+            nodes[i + 1].pos - nodes[i - 1].pos
+        };
+        let t = d
+            .try_normalize()
+            .unwrap_or_else(|| tangents.last().copied().unwrap_or(Vec3::X));
+        tangents.push(t);
+    }
+
+    // Parallel-Transport (Bishop) frame so the tube never twists awkwardly
+    let mut normals = Vec::with_capacity(n);
+    let mut binormals = Vec::with_capacity(n);
+    let t0 = tangents[0];
+    let ref_up = if t0.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let mut cur_n = t0.cross(ref_up).normalize_or_zero();
+    if cur_n.length_squared() < 1e-6 {
+        cur_n = Vec3::Y;
+    }
+    let mut cur_b = t0.cross(cur_n).normalize_or_zero();
+    normals.push(cur_n);
+    binormals.push(cur_b);
+
+    for i in 1..n {
+        let prev_t = tangents[i - 1];
+        let next_t = tangents[i];
+        let axis = prev_t.cross(next_t);
+        let sin_a = axis.length();
+        if sin_a > 1e-5 {
+            let cos_a = prev_t.dot(next_t).clamp(-1.0, 1.0);
+            let k = axis / sin_a;
+            // Rodrigues rotation of cur_n around k by angle atan2(sin_a, cos_a)
+            cur_n = (cur_n * cos_a + k.cross(cur_n) * sin_a + k * k.dot(cur_n) * (1.0 - cos_a))
+                .normalize_or_zero();
+        }
+        cur_n = (cur_n - next_t * cur_n.dot(next_t)).normalize_or_zero();
+        if cur_n.length_squared() < 1e-6 {
+            let r_up = if next_t.z.abs() < 0.9 {
+                Vec3::Z
+            } else {
+                Vec3::X
+            };
+            cur_n = next_t.cross(r_up).normalize_or_zero();
+        }
+        cur_b = next_t.cross(cur_n).normalize_or_zero();
+        normals.push(cur_n);
+        binormals.push(cur_b);
+    }
+
+    // Emit cylindrical tube rings with needle-fine calligraphic tip taper
+    let base_v = verts.len() as u32;
+    for i in 0..n {
+        let nd = &nodes[i];
+        let t_in = (nd.arc_norm / 0.12).clamp(0.0, 1.0);
+        let t_out = ((1.0 - nd.arc_norm) / 0.12).clamp(0.0, 1.0);
+        let smooth_end = {
+            let e = t_in.min(t_out);
+            e * e * (3.0 - 2.0 * e)
+        };
+        let r = nd.radius * (0.22 + 0.78 * smooth_end);
+        let nrm = normals[i];
+        let brm = binormals[i];
+        for &(c, s) in &cos_sin {
+            let radial = (nrm * c + brm * s).normalize_or_zero();
+            verts.push(FlowVertex {
+                pos: (nd.pos + radial * r).to_array(),
+                normal: radial.to_array(),
+                color: nd.color,
+                flow_uv: [nd.arc_norm, flow_kind_phase],
+            });
+        }
+    }
+
+    for i in 0..n - 1 {
+        let r0 = base_v + (i * SIDES) as u32;
+        let r1 = base_v + ((i + 1) * SIDES) as u32;
+        for k in 0..SIDES {
+            let kn = (k + 1) % SIDES;
+            let a = r0 + k as u32;
+            let b = r0 + kn as u32;
+            let c = r1 + k as u32;
+            let d = r1 + kn as u32;
+            indices.extend_from_slice(&[a, b, d, a, d, c]);
+        }
+    }
+
+    // Emit sculpted 3D sleek aerodynamic dart arrowheads at periodic stations along the tube
+    for &target_s in cone_arc_positions {
+        let mut best_i = 0usize;
+        let mut best_d = f32::MAX;
+        for (i, nd) in nodes.iter().enumerate() {
+            let d = (nd.arc_norm - target_s).abs();
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        if best_d > 0.15 {
+            continue;
+        }
+        let nd = &nodes[best_i];
+        let t = tangents[best_i];
+        let nrm = normals[best_i];
+        let brm = binormals[best_i];
+        let cone_r = nd.radius * 2.05;
+        let cone_len = nd.radius * 6.8;
+        let base_center = nd.pos - t * (cone_len * 0.42);
+        let tip_pos = nd.pos + t * (cone_len * 0.58);
+        let cone_col = [
+            (nd.color[0] * 1.14).min(1.0),
+            (nd.color[1] * 1.14).min(1.0),
+            (nd.color[2] * 1.14).min(1.0),
+            (nd.color[3] + 0.08).min(0.96),
+        ];
+
+        let tip_idx = verts.len() as u32;
+        verts.push(FlowVertex {
+            pos: tip_pos.to_array(),
+            normal: t.to_array(),
+            color: cone_col,
+            flow_uv: [(nd.arc_norm + 0.025).min(1.0), flow_kind_phase],
+        });
+        let ring_start = verts.len() as u32;
+        for &(c, s) in &cos_sin {
+            let radial = (nrm * c + brm * s).normalize_or_zero();
+            let side_nrm = (radial + t * 0.30).normalize_or_zero();
+            verts.push(FlowVertex {
+                pos: (base_center + radial * cone_r).to_array(),
+                normal: side_nrm.to_array(),
+                color: cone_col,
+                flow_uv: [nd.arc_norm, flow_kind_phase],
+            });
+        }
+        let cap_center_idx = verts.len() as u32;
+        verts.push(FlowVertex {
+            pos: base_center.to_array(),
+            normal: (-t).to_array(),
+            color: nd.color,
+            flow_uv: [nd.arc_norm, flow_kind_phase],
+        });
+
+        for k in 0..SIDES {
+            let kn = (k + 1) % SIDES;
+            let a = ring_start + k as u32;
+            let b = ring_start + kn as u32;
+            indices.extend_from_slice(&[tip_idx, a, b]);
+            indices.extend_from_slice(&[cap_center_idx, b, a]);
         }
     }
 }

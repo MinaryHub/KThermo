@@ -190,6 +190,9 @@ pub struct AppState {
     pub hover_point: Option<PickedSurfacePoint>,
     pub show_flux_arrows: bool,
     pub show_cfd_arrows: bool,
+    pub animate_flow: bool,
+    pub flow_anim_time: f32,
+    pub last_flow_tick: Option<Instant>,
     pub transient_frame_idx: Option<usize>,
     pub transient_playing: bool,
     pub transient_play_speed: f32,
@@ -349,6 +352,9 @@ impl Default for AppState {
             hover_point: None,
             show_flux_arrows: false,
             show_cfd_arrows: true,
+            animate_flow: true,
+            flow_anim_time: 0.35,
+            last_flow_tick: None,
             transient_frame_idx: None,
             transient_playing: false,
             transient_play_speed: 1.0,
@@ -555,6 +561,31 @@ impl AppState {
             self.psychro_bf,
             self.psychro_flow_m3_s,
         );
+    }
+
+    /// Advances the luminous flow-pulse clock while CFD or heat-flux streamtubes are visible.
+    pub fn tick_flow_animation(&mut self) -> bool {
+        let has_cfd_flow = self.show_cfd_arrows
+            && self
+                .solution_3d
+                .as_ref()
+                .is_some_and(|s| s.cfd_result.is_some());
+        let has_flux_flow = self.show_flux_arrows && self.solution_3d.is_some();
+        if !self.animate_flow
+            || self.tab != WorkspaceTab::Thermal3D
+            || !(has_cfd_flow || has_flux_flow)
+        {
+            self.last_flow_tick = None;
+            return false;
+        }
+        let now = Instant::now();
+        let dt = self
+            .last_flow_tick
+            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0, 0.05))
+            .unwrap_or(0.016);
+        self.last_flow_tick = Some(now);
+        self.flow_anim_time = (self.flow_anim_time + dt) % 1000.0;
+        true
     }
 
     pub fn tick_transient_animation(&mut self) -> bool {
@@ -4732,7 +4763,7 @@ fn draw_thermal_3d_tab(
                                     }
                                 }
                             });
-                        ui.checkbox(&mut state.show_isotherms, lang.pick("등온선", "Isotherms"));
+                        ui.checkbox(&mut state.show_isotherms, lang.pick("등온", "Iso"));
                         ui.checkbox(&mut state.show_wireframe, lang.pick("와이어", "Wire"))
                             .on_hover_text(lang.pick(
                                 "메쉬 삼각형 엣지 와이어프레임 오버레이 표시",
@@ -4745,32 +4776,37 @@ fn draw_thermal_3d_tab(
                             ));
                         ui.checkbox(
                             &mut state.show_flux_arrows,
-                            lang.pick("열유속", "Flux"),
-                        );
+                            lang.pick("열흐름", "Heat"),
+                        )
+                        .on_hover_text(lang.pick(
+                            "고온 발열원에서 방열면까지의 3D 열유속 유선(Streamtube) 및 이동 펄스 시각화",
+                            "3D shaded heat-flux streamtubes with traveling thermal-energy pulses",
+                        ));
                         if state.scene_3d.cfd.enabled {
                             ui.checkbox(
                                 &mut state.show_cfd_arrows,
-                                lang.pick("CFD 유동", "CFD Flow"),
-                            );
+                                lang.pick("유선", "CFD"),
+                            )
+                            .on_hover_text(lang.pick(
+                                "핀 채널을 감싸 흐르는 3D CFD 냉각유체 곡선 유선 및 온도 변화(청록→호박) 시각화",
+                                "3D curved CFD coolant streamtubes with boundary-layer profile & thermal wake",
+                            ));
                         }
-                        ui.separator();
-                        ui.label(lang.pick("단면:", "Slice:"));
-                        for (ax, lbl) in [
-                            (SliceAxis::None, lang.pick("전체", "Off")),
-                            (SliceAxis::X, "X"),
-                            (SliceAxis::Y, "Y"),
-                            (SliceAxis::Z, "Z"),
-                        ] {
-                            ui.selectable_value(&mut state.slice_axis, ax, lbl);
-                        }
-                        if state.slice_axis != SliceAxis::None {
-                            ui.add(
-                                Slider::new(&mut state.slice_frac, 0.05..=0.98).show_value(false),
-                            );
+                        if state.show_flux_arrows
+                            || (state.scene_3d.cfd.enabled && state.show_cfd_arrows)
+                        {
+                            ui.checkbox(
+                                &mut state.animate_flow,
+                                lang.pick("펄스", "Pulse"),
+                            )
+                            .on_hover_text(lang.pick(
+                                "유선을 따라 이동하는 실시간 발광 흐름 펄스 애니메이션 켜기/끄기",
+                                "Toggle live animated luminous flow pulses traveling along streamtubes",
+                            ));
                         }
                     });
 
-                    // Row 2: Camera View Snaps, Exploded View, Warpage, Manual Colorbar Scale Lock
+                    // Row 2: Camera View Snaps, Slice Plane, Exploded View, Warpage, Manual Colorbar Scale Lock
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(lang.pick("뷰:", "View:"))
@@ -4794,6 +4830,22 @@ fn draw_thermal_3d_tab(
                             let (mn, mx) = state.scene_3d.bounds();
                             state.camera.fit_bounds(mn, mx);
                             state.camera.set_preset(CameraViewPreset::Iso);
+                        }
+
+                        ui.separator();
+                        ui.label(lang.pick("단면:", "Slice:"));
+                        for (ax, lbl) in [
+                            (SliceAxis::None, lang.pick("전체", "Off")),
+                            (SliceAxis::X, "X"),
+                            (SliceAxis::Y, "Y"),
+                            (SliceAxis::Z, "Z"),
+                        ] {
+                            ui.selectable_value(&mut state.slice_axis, ax, lbl);
+                        }
+                        if state.slice_axis != SliceAxis::None {
+                            ui.add(
+                                Slider::new(&mut state.slice_frac, 0.05..=0.98).show_value(false),
+                            );
                         }
 
                         ui.separator();
@@ -5361,6 +5413,31 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                             .clicked()
                         {
                             state.xray_mode = !state.xray_mode;
+                        }
+
+                        // Heat-Flux Streamtube Toggle
+                        let fl = state.show_flux_arrows;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lang.pick("열흐름", "Flow")).size(10.8).color(
+                                        if fl {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_rgb(160, 174, 196)
+                                        },
+                                    ),
+                                )
+                                .fill(if fl {
+                                    Color32::from_rgb(202, 102, 22)
+                                } else {
+                                    Color32::from_rgb(28, 36, 52)
+                                })
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            state.show_flux_arrows = !state.show_flux_arrows;
                         }
 
                         // Slice Axis Cycle (Off -> X -> Y -> Z)

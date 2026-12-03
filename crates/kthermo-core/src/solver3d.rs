@@ -128,6 +128,20 @@ pub struct TransientStepRecord {
     pub vertex_temps_k: Vec<f32>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct FluxStreamPoint {
+    pub pos: [f32; 3],
+    pub flux_w_m2: f32,
+    pub temp_k: f32,
+    /// Normalized arc-length coordinate `0.0..=1.0` from hot heat source to cooled sink.
+    pub arc_norm: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeatFluxStreamline {
+    pub points: Vec<FluxStreamPoint>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThermalSolution3D {
     pub dims: [usize; 3],
@@ -146,6 +160,9 @@ pub struct ThermalSolution3D {
     pub vertex_stress_mpa: Vec<f32>,
     /// Sampled 3D interior heat-flux arrows `(origin, q_vec_w_m2)` for vector overlay.
     pub flux_vectors: Vec<([f32; 3], [f32; 3])>,
+    /// Continuous RK2-integrated 3D heat-flux streamlines (`q'' = -k grad T`) from heat sources to sinks.
+    #[serde(default)]
+    pub flux_streamlines: Vec<HeatFluxStreamline>,
     pub t_min_k: f64,
     pub t_mean_k: f64,
     pub t_max_k: f64,
@@ -1356,6 +1373,7 @@ pub fn solve_thermal_3d_with_progress(
     let mut q_rad_out = 0.0;
     let mut q_dirichlet_net = 0.0;
     let mut cell_flux_mag = vec![0.0f32; n_dof];
+    let mut dof_flux_vec = vec![[0.0f32; 3]; n_dof];
     let mut flux_vectors = Vec::new();
     let vec_stride = (n_max / 10).max(2);
 
@@ -1411,6 +1429,7 @@ pub fn solve_thermal_3d_with_progress(
         let qz = -kp_z * (tz_p - tz_m) / (2.0 * dz as f64);
         let q_mag = (qx * qx + qy * qy + qz * qz).sqrt();
         cell_flux_mag[dof] = q_mag as f32;
+        dof_flux_vec[dof] = [qx as f32, qy as f32, qz as f32];
 
         if ix % vec_stride == 1 && iy % vec_stride == 1 && iz % vec_stride == 1 && q_mag > 1.0 {
             flux_vectors.push((
@@ -1877,6 +1896,17 @@ pub fn solve_thermal_3d_with_progress(
         checks,
     };
 
+    let flux_streamlines = build_heat_flux_streamlines(
+        [nx, ny, nz],
+        b_min,
+        [dx, dy, dz],
+        &grid_to_dof,
+        &dof_to_grid,
+        &dof_flux_vec,
+        &cell_flux_mag,
+        &t_dof,
+    );
+
     let mut sol = ThermalSolution3D {
         dims: [nx, ny, nz],
         grid_min: b_min,
@@ -1888,6 +1918,7 @@ pub fn solve_thermal_3d_with_progress(
         vertex_flux_w_m2,
         vertex_stress_mpa,
         flux_vectors,
+        flux_streamlines,
         t_min_k: t_min,
         t_mean_k: t_mean,
         t_max_k: t_max,
@@ -1914,6 +1945,254 @@ pub fn solve_thermal_3d_with_progress(
     sol.jedec_metrics = crate::jedec::compute_jedec_metrics(scene, &sol);
     on_progress(100, "3D 열해석 완료");
     Ok(sol)
+}
+
+/// Traces continuous 3D heat-flux streamlines (`q'' = -k grad T`) via bidirectional RK2 midpoint
+/// integration from high-flux / hot regions through the solid assembly toward cooled surfaces.
+#[allow(clippy::too_many_arguments)]
+fn build_heat_flux_streamlines(
+    dims: [usize; 3],
+    grid_min: [f32; 3],
+    cell_size: [f32; 3],
+    grid_to_dof: &[usize],
+    dof_to_grid: &[usize],
+    dof_flux_vec: &[[f32; 3]],
+    cell_flux_mag: &[f32],
+    t_dof: &[f64],
+) -> Vec<HeatFluxStreamline> {
+    let [nx, ny, nz] = dims;
+    let [dx, dy, dz] = cell_size;
+    let n_dof = dof_to_grid.len();
+    if n_dof == 0 {
+        return Vec::new();
+    }
+
+    let max_q = cell_flux_mag.iter().copied().fold(0.0_f32, f32::max);
+    if max_q < 1.0 {
+        return Vec::new();
+    }
+
+    // 2-pass 3D solid-only Gaussian/Laplacian vector smoothing so streamlines trace smooth,
+    // organic conduction curves instead of staircase voxel zigzags (preserving flux magnitude).
+    let mut smooth_flux = dof_flux_vec.to_vec();
+    let mut scratch_flux = vec![[0.0_f32; 3]; n_dof];
+    for _ in 0..2 {
+        for dof in 0..n_dof {
+            let g = dof_to_grid[dof];
+            let ix = g % nx;
+            let iy = (g / nx) % ny;
+            let iz = g / (nx * ny);
+            let c = smooth_flux[dof];
+            let mut sum = [0.0_f32; 3];
+            let mut cnt = 0.0_f32;
+            let nb_coords = [
+                (ix > 0).then(|| g - 1),
+                (ix + 1 < nx).then(|| g + 1),
+                (iy > 0).then(|| g - nx),
+                (iy + 1 < ny).then(|| g + nx),
+                (iz > 0).then(|| g - nx * ny),
+                (iz + 1 < nz).then(|| g + nx * ny),
+            ];
+            for nb in nb_coords.into_iter().flatten() {
+                let nb_dof = grid_to_dof[nb];
+                if nb_dof != usize::MAX {
+                    let nv = smooth_flux[nb_dof];
+                    sum[0] += nv[0];
+                    sum[1] += nv[1];
+                    sum[2] += nv[2];
+                    cnt += 1.0;
+                }
+            }
+            if cnt > 0.0 {
+                scratch_flux[dof] = [
+                    0.46 * c[0] + 0.54 * (sum[0] / cnt),
+                    0.46 * c[1] + 0.54 * (sum[1] / cnt),
+                    0.46 * c[2] + 0.54 * (sum[2] / cnt),
+                ];
+            } else {
+                scratch_flux[dof] = c;
+            }
+        }
+        std::mem::swap(&mut smooth_flux, &mut scratch_flux);
+    }
+
+    let domain_diag =
+        ((nx as f32 * dx).powi(2) + (ny as f32 * dy).powi(2) + (nz as f32 * dz).powi(2))
+            .sqrt()
+            .max(1e-4);
+    let min_cell = dx.min(dy).min(dz).max(1e-5);
+    let ds = (min_cell * 0.36).max(domain_diag / 96.0);
+
+    // Trilinear interpolation of (smoothed flux_vec, temp_k) over valid solid cells
+    let sample_flux_temp = |p: [f32; 3]| -> Option<([f32; 3], f32)> {
+        let fx = (p[0] - grid_min[0]) / dx - 0.5;
+        let fy = (p[1] - grid_min[1]) / dy - 0.5;
+        let fz = (p[2] - grid_min[2]) / dz - 0.5;
+        if fx < -0.5
+            || fy < -0.5
+            || fz < -0.5
+            || fx > nx as f32 - 0.5
+            || fy > ny as f32 - 0.5
+            || fz > nz as f32 - 0.5
+        {
+            return None;
+        }
+        let cx = fx.clamp(0.0, (nx.saturating_sub(1)) as f32);
+        let cy = fy.clamp(0.0, (ny.saturating_sub(1)) as f32);
+        let cz = fz.clamp(0.0, (nz.saturating_sub(1)) as f32);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let z0 = cz.floor() as usize;
+        let x1 = (x0 + 1).min(nx - 1);
+        let y1 = (y0 + 1).min(ny - 1);
+        let z1 = (z0 + 1).min(nz - 1);
+        let tx = cx - x0 as f32;
+        let ty = cy - y0 as f32;
+        let tz = cz - z0 as f32;
+
+        let mut q_acc = [0.0_f32; 3];
+        let mut t_acc = 0.0_f32;
+        let mut w_sum = 0.0_f32;
+        for (xi, wx) in [(x0, 1.0 - tx), (x1, tx)] {
+            for (yi, wy) in [(y0, 1.0 - ty), (y1, ty)] {
+                for (zi, wz) in [(z0, 1.0 - tz), (z1, tz)] {
+                    let g = xi + yi * nx + zi * nx * ny;
+                    let dof = grid_to_dof[g];
+                    if dof != usize::MAX {
+                        let w = wx * wy * wz;
+                        let q = smooth_flux[dof];
+                        q_acc[0] += q[0] * w;
+                        q_acc[1] += q[1] * w;
+                        q_acc[2] += q[2] * w;
+                        t_acc += t_dof[dof] as f32 * w;
+                        w_sum += w;
+                    }
+                }
+            }
+        }
+        if w_sum < 0.22 {
+            return None;
+        }
+        Some((
+            [q_acc[0] / w_sum, q_acc[1] / w_sum, q_acc[2] / w_sum],
+            t_acc / w_sum,
+        ))
+    };
+
+    // Rank solid cells by flux magnitude (prioritizing strong thermal transport corridors)
+    let mut candidates: Vec<(usize, f32)> = (0..n_dof)
+        .filter_map(|dof| {
+            let qm = cell_flux_mag[dof];
+            if qm >= max_q * 0.07 {
+                Some((dof, qm))
+            } else {
+                None
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Spatially Poisson-like thin seeds so streamlines cover the 3D thermal paths without clumping
+    let min_sep = domain_diag * 0.085;
+    let min_sep2 = min_sep * min_sep;
+    let max_seeds = 34usize;
+    let mut seeds: Vec<[f32; 3]> = Vec::with_capacity(max_seeds);
+    for (dof, _) in candidates {
+        if seeds.len() >= max_seeds {
+            break;
+        }
+        let g = dof_to_grid[dof];
+        let ix = g % nx;
+        let iy = (g / nx) % ny;
+        let iz = g / (nx * ny);
+        let p = [
+            grid_min[0] + (ix as f32 + 0.5) * dx,
+            grid_min[1] + (iy as f32 + 0.5) * dy,
+            grid_min[2] + (iz as f32 + 0.5) * dz,
+        ];
+        if seeds.iter().all(|s| {
+            let ddx = p[0] - s[0];
+            let ddy = p[1] - s[1];
+            let ddz = p[2] - s[2];
+            ddx * ddx + ddy * ddy + ddz * ddz >= min_sep2
+        }) {
+            seeds.push(p);
+        }
+    }
+
+    let q_stop = max_q * 0.014;
+    let max_half_steps = 68usize;
+
+    let trace_dir = |start: [f32; 3], sign: f32| -> Vec<FluxStreamPoint> {
+        let mut out = Vec::with_capacity(max_half_steps);
+        let mut p = start;
+        for _ in 0..max_half_steps {
+            let Some((q1, t1)) = sample_flux_temp(p) else {
+                break;
+            };
+            let m1 = (q1[0] * q1[0] + q1[1] * q1[1] + q1[2] * q1[2]).sqrt();
+            if m1 < q_stop {
+                break;
+            }
+            out.push(FluxStreamPoint {
+                pos: p,
+                flux_w_m2: m1,
+                temp_k: t1,
+                arc_norm: 0.0,
+            });
+            let mid = [
+                p[0] + sign * (q1[0] / m1) * (0.5 * ds),
+                p[1] + sign * (q1[1] / m1) * (0.5 * ds),
+                p[2] + sign * (q1[2] / m1) * (0.5 * ds),
+            ];
+            let Some((q2, _)) = sample_flux_temp(mid) else {
+                break;
+            };
+            let m2 = (q2[0] * q2[0] + q2[1] * q2[1] + q2[2] * q2[2]).sqrt();
+            if m2 < q_stop {
+                break;
+            }
+            p = [
+                p[0] + sign * (q2[0] / m2) * ds,
+                p[1] + sign * (q2[1] / m2) * ds,
+                p[2] + sign * (q2[2] / m2) * ds,
+            ];
+        }
+        out
+    };
+
+    let mut streamlines = Vec::with_capacity(seeds.len());
+    for seed in seeds {
+        let mut back = trace_dir(seed, -1.0);
+        let fwd = trace_dir(seed, 1.0);
+        back.reverse();
+        let mut pts = back;
+        if !pts.is_empty() && !fwd.is_empty() {
+            pts.extend_from_slice(&fwd[1..]);
+        } else {
+            pts.extend(fwd);
+        }
+        if pts.len() >= 6 {
+            let n = pts.len();
+            let mut acc = 0.0_f32;
+            let mut lens = vec![0.0_f32; n];
+            for i in 1..n {
+                let ddx = pts[i].pos[0] - pts[i - 1].pos[0];
+                let ddy = pts[i].pos[1] - pts[i - 1].pos[1];
+                let ddz = pts[i].pos[2] - pts[i - 1].pos[2];
+                acc += (ddx * ddx + ddy * ddy + ddz * ddz).sqrt();
+                lens[i] = acc;
+            }
+            if acc >= domain_diag * 0.065 {
+                for i in 0..n {
+                    pts[i].arc_norm = lens[i] / acc;
+                }
+                streamlines.push(HeatFluxStreamline { points: pts });
+            }
+        }
+    }
+
+    streamlines
 }
 
 /// Samples the solved 3D temperature field `[K]` at any arbitrary world coordinate `pos_m` [m]
@@ -2455,6 +2734,11 @@ mod tests {
         assert!(cfd.delta_t_fluid_k > 0.2, "dT={}", cfd.delta_t_fluid_k);
         assert!(cfd.mean_h_w_m2_k > 5.0);
         assert!(!cfd.flow_arrows.is_empty());
+        assert!(!cfd.streamlines.is_empty());
+        assert!(
+            !sol.flux_streamlines.is_empty(),
+            "3D heat-flux streamlines should trace paths from hot die to heatsink fins"
+        );
 
         let csv = crate::report::generate_thermal_csv(&scene, &sol);
         assert!(csv.contains("CFD,PressureDrop"));
