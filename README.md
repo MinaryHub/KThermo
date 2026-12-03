@@ -50,6 +50,7 @@
 - **초보자 모드(Beginner)**: 직관적인 한국어/영어 가이드, 프리셋 원클릭 해석, 핵심 요약 지표 및 `PASS`/`MARGINAL`/`FAIL` 자동 판정 배너
 - **전문가 모드(Expert)**: 격자 해상도, Newton/PCG 수렴 허용오차, 이방성/PCM/히트파이프 물성, 펄스/PWM 과도 발열, 3D 표면 Ray-Picking & 열변형 시각화, Foster/Cauer RC + SPICE, 팬 P-Q & 병렬 유로, NAFEMS V&V 인증, ASME GCI, IEC/JEDEC JESD51, DOE 매트릭스, CFD 유동 연성
 - **지원 플랫폼 & 패키징**: Windows (`.zip` + `-setup.exe` 인스톨러), macOS Apple Silicon & Intel (`.dmg` + `.tar.gz`), Linux (`.tar.gz`), Android (서명·정렬된 `arm64-v8a` APK) + **`SHA256SUMS.txt` 무결성 체크섬 매니페스트**
+- **모바일 전용 터치 UI (v0.9.0)**: 스마트폰 세로/가로 및 태블릿 자동 대응 — **하단 4탭 네비게이션 바**, **Android 노치·상태바·제스처바 안전영역(WindowInsets) 자동 보정**, **3D 풀스크린 뷰포트 + 플로팅 열판정 배지/빠른 뷰 전환/엄지 FAB(`▶ 해석` · `회전/온도찍기` · `설정`)**, **세로형 반열림(44%)/전체(74%) 바텀시트 인스펙터**, **더블탭 카메라 리셋 & 멀티터치 핀치줌/2손가락 팬**, **모바일 빠른 설정 메뉴**, **2×2 KPI 카드 & 가로 스크롤 상태표**, 데스크톱 상단 `모바일` 미리보기 전환 지원
 - **5대 플랫폼 자동 업데이트 (`kthermo-core::updater`)**: 앱 시작 시 백그라운드 GitHub Releases 최신 버전 자동 확인(12시간 주기, 프리릴리즈 옵션, 버전 건너뛰기), 상단 버전 배지 및 **자동 업데이트 센터 모달**, **FIPS 180-4 SHA-256 무결성 검증**, 데스크톱(`kthermo`, `kthermo-cli`, `kthermo-mcp`, macOS `.app` 번들 포함) **원자적 인플레이스 교체 + 자동 롤백 + 원클릭 재시작**, Android 네이티브 JNI HTTPS 확인 및 서명 APK 다운로드 실행, CLI(`kthermo-cli update --apply`) 지원
 
 ---

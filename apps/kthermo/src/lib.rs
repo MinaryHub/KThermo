@@ -802,5 +802,140 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         std::fs::write(out_dir.join(filename), png)?;
     }
 
+    // --- Mobile Smartphone Portrait Showcase (430×932) ---
+    let mob_w = 430u32;
+    let mob_h = 932u32;
+    let mob_canvas = OffscreenViewport::new(&device, None, mob_w, mob_h);
+    state.update_modal_open = false;
+    state.mobile_menu_open = false;
+    state.mobile_ui_preview = false; // naturally compact at 430px width
+    state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::JetEngineTurbineBlade;
+    state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
+    state.sync_hidden_bodies_len();
+    state.show_cfd_arrows = false;
+    state.slice_axis = crate::renderer3d::SliceAxis::None;
+    let (mn, mx) = state.scene_3d.bounds();
+    state.camera.fit_bounds(mn, mx);
+    state.camera.yaw = -0.78;
+    state.camera.pitch = 0.42;
+    state.run_3d_solver();
+    if let Some(ref sol) = state.solution_3d {
+        thermal_renderer.upload_solution(
+            &device,
+            sol,
+            state.colormap,
+            state.field_mode,
+            state.transient_frame_idx,
+        );
+    }
+
+    for (m_idx, (tab, snap, filename)) in [
+        (
+            WorkspaceTab::Thermal3D,
+            crate::ui::MobileSheetSnap::Collapsed,
+            "kthermo_ui_mobile_3d.png",
+        ),
+        (
+            WorkspaceTab::Thermal3D,
+            crate::ui::MobileSheetSnap::Half,
+            "kthermo_ui_mobile_sheet.png",
+        ),
+        (
+            WorkspaceTab::Cycles,
+            crate::ui::MobileSheetSnap::Collapsed,
+            "kthermo_ui_mobile_cycle.png",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.tab = tab;
+        state.mobile_sheet_snap = snap;
+        if m_idx == 0 {
+            state.mobile_touch_tool = crate::ui::MobileTouchTool::Probe;
+            state.picked_point = Some(crate::renderer3d::PickedSurfacePoint {
+                pos_m: [0.004, 0.008, 0.032],
+                temp_c: 1094.2,
+                flux_w_m2: 118_400.0,
+                stress_mpa: 242.5,
+            });
+        } else {
+            state.mobile_touch_tool = crate::ui::MobileTouchTool::Orbit;
+            state.picked_point = None;
+        }
+        if m_idx == 2 {
+            state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::Turbojet);
+            state.run_cycle_solver();
+        }
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(mob_w as f32, mob_h as f32),
+                )),
+                ..Default::default()
+            };
+            let sr = thermal_renderer.scalar_range;
+            let tex_id = vp_3d.egui_tex_id;
+            let mut wanted = None;
+            let out = ctx.run_ui(raw, |ui| {
+                wanted = draw_app_ui(ui, &mut state, tex_id, sr);
+            });
+            if let Some((vw, vh)) = wanted {
+                vp_3d.ensure_size(&device, &mut egui_renderer, vw, vh);
+            }
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("headless mobile enc"),
+            });
+            if tab == WorkspaceTab::Thermal3D {
+                thermal_renderer.render(
+                    &queue,
+                    &mut encoder,
+                    &vp_3d,
+                    &state.camera,
+                    state.slice_axis,
+                    state.slice_frac,
+                    state.show_isotherms,
+                    state.show_flux_arrows,
+                    state.show_cfd_arrows,
+                );
+            }
+            for (id, delta) in &out.textures_delta.set {
+                egui_renderer.update_texture(&device, &queue, *id, delta);
+            }
+            let jobs = ctx.tessellate(out.shapes, 1.0);
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [mob_w, mob_h],
+                pixels_per_point: 1.0,
+            };
+            let extra = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("headless mobile egui pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &mob_canvas.render_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                egui_renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+            }
+            for id in &out.textures_delta.free {
+                egui_renderer.free_texture(id);
+            }
+            queue.submit(extra.into_iter().chain(Some(encoder.finish())));
+        }
+        let png = mob_canvas.capture_png_bytes(&device, &queue)?;
+        std::fs::write(out_dir.join(filename), png)?;
+    }
+
     Ok(())
 }

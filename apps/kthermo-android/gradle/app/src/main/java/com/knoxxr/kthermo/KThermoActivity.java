@@ -5,7 +5,11 @@ import android.app.NativeActivity;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.view.View;
+import android.view.WindowInsets;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -21,11 +25,47 @@ import java.nio.charset.StandardCharsets;
  * - Android Storage Access Framework (SAF) document picker for .stl/.obj CAD meshes
  * - Native Android TLS HTTPS GET for GitHub Releases update checks
  * - Browser / APK download intent launcher for Android updates
+ * - System bar & display cutout safe-area insets bridge for mobile UI
  */
 public class KThermoActivity extends NativeActivity {
     private static final int REQ_OPEN_MESH = 7301;
 
     private static native void nativeOnFilePicked(String cachedPath);
+    private static native void nativeOnSafeInsets(float topDp, float bottomDp, float leftDp, float rightDp);
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        View decor = getWindow() != null ? getWindow().getDecorView() : null;
+        if (decor != null) {
+            decor.setOnApplyWindowInsetsListener((v, insets) -> {
+                float density = Math.max(1.0f, getResources().getDisplayMetrics().density);
+                float top;
+                float bottom;
+                float left;
+                float right;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    android.graphics.Insets sb = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    top = sb.top / density;
+                    bottom = sb.bottom / density;
+                    left = sb.left / density;
+                    right = sb.right / density;
+                } else {
+                    top = insets.getSystemWindowInsetTop() / density;
+                    bottom = insets.getSystemWindowInsetBottom() / density;
+                    left = insets.getSystemWindowInsetLeft() / density;
+                    right = insets.getSystemWindowInsetRight() / density;
+                }
+                try {
+                    nativeOnSafeInsets(top, bottom, left, right);
+                } catch (UnsatisfiedLinkError ignored) {
+                }
+                return v.onApplyWindowInsets(insets);
+            });
+            decor.requestApplyInsets();
+        }
+    }
 
     public void openMeshPicker() {
         runOnUiThread(() -> {

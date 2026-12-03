@@ -140,6 +140,19 @@ pub enum UpdateUiEvent {
     InstallDone(Result<UpdateApplyReport, String>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileSheetSnap {
+    Collapsed,
+    Half,
+    Expanded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileTouchTool {
+    Orbit,
+    Probe,
+}
+
 pub struct AppState {
     pub lang: Lang,
     pub ux_level: UxLevel,
@@ -147,6 +160,10 @@ pub struct AppState {
     pub sidebar_3d_tab: Sidebar3DTab,
     pub ui_scale: f32,
     pub mobile_drawer_open: bool,
+    pub mobile_sheet_snap: MobileSheetSnap,
+    pub mobile_menu_open: bool,
+    pub mobile_touch_tool: MobileTouchTool,
+    pub mobile_ui_preview: bool,
 
     // --- 3D Thermal FEA/FVM State ---
     pub active_preset_3d: ThermalPreset3D,
@@ -303,7 +320,11 @@ impl Default for AppState {
             tab: WorkspaceTab::Thermal3D,
             sidebar_3d_tab: Sidebar3DTab::Geometry,
             ui_scale: 1.0,
-            mobile_drawer_open: true,
+            mobile_drawer_open: false,
+            mobile_sheet_snap: MobileSheetSnap::Collapsed,
+            mobile_menu_open: false,
+            mobile_touch_tool: MobileTouchTool::Orbit,
+            mobile_ui_preview: false,
             active_preset_3d: ThermalPreset3D::CpuFinnedHeatsink,
             heatsink_params,
             battery_spec,
@@ -1339,7 +1360,32 @@ pub fn draw_app_ui(
 ) -> Option<(u32, u32)> {
     let ctx = root_ui.ctx().clone();
     let screen_rect = ctx.content_rect();
-    let is_compact = screen_rect.width() < 860.0;
+    let is_mobile =
+        screen_rect.width() < 860.0 || cfg!(target_os = "android") || state.mobile_ui_preview;
+    let is_portrait = screen_rect.height() >= screen_rect.width();
+    let is_compact = is_mobile;
+    let insets = crate::android_bridge::safe_area_insets();
+
+    // Adapt touch ergonomics dynamically for mobile vs desktop
+    {
+        let cur_style = ctx.style_of(egui::Theme::Dark);
+        let want_interact_y = if is_mobile { 32.0 } else { 18.0 };
+        if (cur_style.spacing.interact_size.y - want_interact_y).abs() > 0.5 {
+            let mut style = (*cur_style).clone();
+            if is_mobile {
+                style.spacing.interact_size = Vec2::new(40.0, 32.0);
+                style.spacing.button_padding = Vec2::new(10.0, 7.0);
+                style.spacing.item_spacing = Vec2::new(7.0, 7.0);
+                style.spacing.slider_rail_height = 10.0;
+            } else {
+                style.spacing.interact_size = Vec2::new(40.0, 18.0);
+                style.spacing.button_padding = Vec2::new(10.0, 6.0);
+                style.spacing.item_spacing = Vec2::new(7.0, 6.0);
+                style.spacing.slider_rail_height = 8.0;
+            }
+            ctx.set_style_of(egui::Theme::Dark, style);
+        }
+    }
 
     // v0.8.0: OS File Drag-and-Drop (.step/.iges/.stl/.obj/.kthermo)
     let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
@@ -1400,312 +1446,482 @@ pub fn draw_app_ui(
         }
     }
 
-    // --- Top Bar ---
-    egui::Panel::top("kthermo_top_bar")
-        .exact_size(if is_compact { 82.0 } else { 46.0 })
-        .show(root_ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if is_compact
-                    && state.tab == WorkspaceTab::Thermal3D
-                    && ui
-                        .button(if state.mobile_drawer_open {
-                            "◀ 패널"
-                        } else {
-                            "☰ 설정"
-                        })
-                        .clicked()
-                {
-                    state.mobile_drawer_open = !state.mobile_drawer_open;
+    // Helper closure for the Auto-Update pill label & colors (shared by Mobile & Desktop top bars)
+    let update_pill_spec = |state: &AppState| -> (String, Color32, Color32) {
+        match &state.update_status {
+            UpdateUiStatus::Checking => (
+                state.lang.pick("확인중...", "Checking...").to_string(),
+                Color32::from_rgb(30, 58, 95),
+                Color32::from_rgb(125, 211, 252),
+            ),
+            UpdateUiStatus::Available => {
+                let tag = state
+                    .update_check_result
+                    .as_ref()
+                    .map(|c| c.latest.tag_name.as_str())
+                    .unwrap_or("NEW");
+                (
+                    format!("▲ {tag}"),
+                    Color32::from_rgb(16, 110, 68),
+                    Color32::from_rgb(236, 253, 245),
+                )
+            }
+            UpdateUiStatus::Downloading => {
+                let pct = state
+                    .update_progress
+                    .as_ref()
+                    .map(|p| p.progress_pct.load(Ordering::Relaxed))
+                    .unwrap_or(0);
+                (
+                    format!("{} {pct}%", state.lang.pick("업데이트", "Updating")),
+                    Color32::from_rgb(24, 78, 128),
+                    Color32::from_rgb(186, 230, 253),
+                )
+            }
+            UpdateUiStatus::Installed => (
+                state.lang.pick("● 재시작", "● Restart").to_string(),
+                Color32::from_rgb(180, 83, 9),
+                Color32::from_rgb(254, 243, 199),
+            ),
+            UpdateUiStatus::UpToDate | UpdateUiStatus::Idle | UpdateUiStatus::Error(_) => (
+                format!("v{CURRENT_VERSION}"),
+                Color32::from_rgb(30, 39, 56),
+                Color32::from_rgb(148, 163, 184),
+            ),
+        }
+    };
+
+    // --- Top Bar (Clean single-row Mobile App Bar vs Full Desktop Header) ---
+    if is_mobile {
+        egui::Panel::top("kthermo_mobile_top_bar")
+            .exact_size(48.0 + insets.top)
+            .show(root_ui, |ui| {
+                if insets.top > 0.5 {
+                    ui.add_space(insets.top);
                 }
-
-                ui.label(
-                    RichText::new("🔥 KThermo")
-                        .size(17.5)
-                        .strong()
-                        .color(Color32::from_rgb(255, 168, 76)),
-                );
-                ui.separator();
-
-                // Main Workspace Tabs
-                for t in [
-                    WorkspaceTab::Thermal3D,
-                    WorkspaceTab::Cycles,
-                    WorkspaceTab::PropsAndHx,
-                    WorkspaceTab::KreateMcp,
-                ] {
-                    let selected = state.tab == t;
-                    let btn = egui::Button::new(
-                        RichText::new(t.label(state.lang)).color(if selected {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(190, 200, 218)
-                        }),
-                    )
-                    .fill(if selected {
-                        Color32::from_rgb(38, 102, 168)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("🔥 KThermo")
+                            .size(16.5)
+                            .strong()
+                            .color(Color32::from_rgb(255, 168, 76)),
+                    );
+                    let mode_lbl = if state.ux_level == UxLevel::Beginner {
+                        state.lang.pick("초보", "Easy")
                     } else {
-                        Color32::from_rgb(28, 34, 48)
-                    });
-                    if ui.add(btn).clicked() {
-                        state.tab = t;
-                    }
-                }
-
-                ui.separator();
-
-                // Beginner <-> Expert Mode Toggle
-                let is_beg = state.ux_level == UxLevel::Beginner;
-                if ui
-                    .selectable_label(
-                        is_beg,
-                        state.lang.pick("🌱 초보자 가이드", "🌱 Beginner"),
-                    )
-                    .on_hover_text(state.lang.pick(
-                        "직관적인 슬라이더와 자동 추천 중심으로 쉽게 조작합니다",
-                        "Guided presets, intuitive cooling selectors, and plain-language diagnostics",
-                    ))
-                    .clicked()
-                {
-                    state.ux_level = UxLevel::Beginner;
-                }
-                if ui
-                    .selectable_label(
-                        !is_beg,
-                        state.lang.pick("🔬 전문가 상세", "🔬 Expert"),
-                    )
-                    .on_hover_text(state.lang.pick(
-                        "격자 해상도, 비선형 T⁴ 복사, 과도해석(Crank-Nicolson), 부품별 경계조건 및 엑서지 파괴량을 직접 제어합니다",
-                        "Full control over mesh resolution, T^4 radiation, Crank-Nicolson transient steps, and exergy audit",
-                    ))
-                    .clicked()
-                {
-                    state.ux_level = UxLevel::Expert;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // v0.8.2 Auto-Update version / status pill
-                    let (upd_label, upd_bg, upd_fg) = match &state.update_status {
-                        UpdateUiStatus::Checking => (
-                            state.lang.pick("확인중...", "Checking...").to_string(),
-                            Color32::from_rgb(30, 58, 95),
-                            Color32::from_rgb(125, 211, 252),
-                        ),
-                        UpdateUiStatus::Available => {
-                            let tag = state
-                                .update_check_result
-                                .as_ref()
-                                .map(|c| c.latest.tag_name.as_str())
-                                .unwrap_or("NEW");
-                            (
-                                format!("▲ {tag}"),
-                                Color32::from_rgb(16, 110, 68),
-                                Color32::from_rgb(236, 253, 245),
-                            )
-                        }
-                        UpdateUiStatus::Downloading => {
-                            let pct = state
-                                .update_progress
-                                .as_ref()
-                                .map(|p| p.progress_pct.load(Ordering::Relaxed))
-                                .unwrap_or(0);
-                            (
-                                format!("{} {pct}%", state.lang.pick("업데이트", "Updating")),
-                                Color32::from_rgb(24, 78, 128),
-                                Color32::from_rgb(186, 230, 253),
-                            )
-                        }
-                        UpdateUiStatus::Installed => (
-                            state.lang.pick("● 재시작", "● Restart").to_string(),
-                            Color32::from_rgb(180, 83, 9),
-                            Color32::from_rgb(254, 243, 199),
-                        ),
-                        UpdateUiStatus::UpToDate | UpdateUiStatus::Idle | UpdateUiStatus::Error(_) => (
-                            format!("v{CURRENT_VERSION}"),
-                            Color32::from_rgb(30, 39, 56),
-                            Color32::from_rgb(148, 163, 184),
-                        ),
+                        state.lang.pick("전문", "Pro")
                     };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(upd_label).size(11.0).strong().color(upd_fg))
-                                .fill(upd_bg)
-                                .small(),
+                            egui::Button::new(
+                                RichText::new(mode_lbl)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(186, 230, 253)),
+                            )
+                            .fill(Color32::from_rgb(28, 44, 68)),
                         )
-                        .on_hover_text(state.lang.pick(
-                            "KThermo 자동 업데이트 확인 및 설정",
-                            "Check for KThermo updates & auto-update settings",
-                        ))
                         .clicked()
                     {
-                        state.update_modal_open = true;
-                        if matches!(state.update_status, UpdateUiStatus::Idle) {
-                            state.start_update_check_async(true);
-                        }
-                    }
-
-                    if ui
-                        .button(match state.lang {
-                            Lang::Ko => "EN",
-                            Lang::En => "한국어",
-                        })
-                        .clicked()
-                    {
-                        state.lang = match state.lang {
-                            Lang::Ko => Lang::En,
-                            Lang::En => Lang::Ko,
+                        state.ux_level = match state.ux_level {
+                            UxLevel::Beginner => UxLevel::Expert,
+                            UxLevel::Expert => UxLevel::Beginner,
                         };
                     }
-                    if ui.small_button("A+").clicked() {
-                        state.ui_scale = (state.ui_scale + 0.1).min(1.6);
-                        ctx.set_zoom_factor(state.ui_scale);
-                    }
-                    if ui.small_button("A-").clicked() {
-                        state.ui_scale = (state.ui_scale - 0.1).max(0.8);
-                        ctx.set_zoom_factor(state.ui_scale);
-                    }
 
-                    // v0.8.0 Undo / Redo buttons
-                    if ui
-                        .add_enabled(
-                            !state.redo_stack.is_empty(),
-                            egui::Button::new(state.lang.pick("재실행", "Redo")).small(),
-                        )
-                        .on_hover_text(state.lang.pick("다시 실행 (Ctrl+Y)", "Redo (Ctrl+Y)"))
-                        .clicked()
-                    {
-                        state.redo_3d();
-                    }
-                    if ui
-                        .add_enabled(
-                            !state.undo_stack.is_empty(),
-                            egui::Button::new(state.lang.pick("취소", "Undo")).small(),
-                        )
-                        .on_hover_text(state.lang.pick("실행 취소 (Ctrl+Z)", "Undo (Ctrl+Z)"))
-                        .clicked()
-                    {
-                        state.undo_3d();
-                    }
-
-                    #[cfg(not(target_os = "android"))]
-                    {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Mobile Quick Menu button
+                        let menu_active = state.mobile_menu_open;
                         if ui
-                            .small_button(state.lang.pick("💾 저장", "💾 Save"))
-                            .on_hover_text(state.lang.pick(
-                                "현재 3D 열해석·사이클·습공기·Kreate 부품 설정 전체를 .kthermo 프로젝트 파일로 저장",
-                                "Save workspace to .kthermo project file",
-                            ))
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if menu_active {
+                                        state.lang.pick("× 닫기", "× Close")
+                                    } else {
+                                        state.lang.pick("메뉴", "Menu")
+                                    })
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                                )
+                                .fill(if menu_active {
+                                    Color32::from_rgb(38, 102, 168)
+                                } else {
+                                    Color32::from_rgb(34, 43, 62)
+                                }),
+                            )
                             .clicked()
                         {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("project.kthermo")
-                                .add_filter("KThermo Project", &["kthermo", "json"])
-                                .save_file()
-                            {
-                                match save_project(&path, &state.to_project()) {
-                                    Ok(()) => {
-                                        state.status_toast =
-                                            format!("프로젝트 저장 완료: {}", path.display());
-                                    }
-                                    Err(e) => {
-                                        state.status_toast = format!("프로젝트 저장 오류: {e}");
-                                    }
-                                }
-                            }
+                            state.mobile_menu_open = !state.mobile_menu_open;
                         }
+
+                        // Compact Update / Version Pill
+                        let (upd_label, upd_bg, upd_fg) = update_pill_spec(state);
                         if ui
-                            .small_button(state.lang.pick("📂 열기", "📂 Open"))
-                            .on_hover_text(state.lang.pick(
-                                ".kthermo 프로젝트 파일 불러오기",
-                                "Open .kthermo project file",
-                            ))
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(upd_label).size(11.0).strong().color(upd_fg),
+                                )
+                                .fill(upd_bg),
+                            )
                             .clicked()
                         {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("KThermo Project", &["kthermo", "json"])
-                                .pick_file()
-                            {
-                                match load_project(&path) {
-                                    Ok(proj) => {
-                                        let nm = proj.name.clone();
-                                        state.push_undo_snapshot();
-                                        state.load_from_project(proj);
-                                        state.status_toast = format!("프로젝트 불러오기 완료: {nm}");
-                                    }
-                                    Err(e) => {
-                                        state.status_toast = format!("프로젝트 열기 오류: {e}");
-                                    }
-                                }
+                            state.mobile_menu_open = false;
+                            state.update_modal_open = true;
+                            if matches!(state.update_status, UpdateUiStatus::Idle) {
+                                state.start_update_check_async(true);
                             }
                         }
-                    }
 
-                    let kreate_col = if state.kreate_endpoint.is_some() {
-                        Color32::from_rgb(74, 222, 128)
-                    } else {
-                        Color32::from_rgb(148, 163, 184)
-                    };
-                    let kreate_txt = if let Some(ref ep) = state.kreate_endpoint {
-                        format!("● Kreate :{}", ep.port)
-                    } else {
-                        state
-                            .lang
-                            .pick("○ Kreate 대기", "○ Kreate Idle")
-                            .to_string()
-                    };
-                    if ui
-                        .add(egui::Button::new(
-                            RichText::new(kreate_txt).size(11.5).color(kreate_col),
-                        ))
-                        .clicked()
-                    {
-                        state.refresh_kreate();
-                        state.tab = WorkspaceTab::KreateMcp;
-                    }
-
-                    if let Some(port) = state.local_bridge_port {
-                        ui.label(
-                            RichText::new(format!("MCP :{port}"))
-                                .size(11.0)
-                                .color(Color32::from_rgb(96, 185, 255)),
-                        );
-                    }
+                        // Quick Undo button on mobile top bar when history exists
+                        if !state.undo_stack.is_empty()
+                            && ui
+                                .button(RichText::new(state.lang.pick("취소", "Undo")).size(11.5))
+                                .clicked()
+                        {
+                            state.undo_3d();
+                        }
+                    });
                 });
             });
-        });
-
-    // --- Bottom Status / Engineering Diagnosis Bar ---
-    egui::Panel::bottom("kthermo_status_bar")
-        .exact_size(28.0)
-        .show(root_ui, |ui| {
-            ui.horizontal(|ui| {
-                let warn = state.status_toast.contains("경고")
-                    || state.status_toast.contains("주의")
-                    || state.status_toast.contains("오류");
-                let col = if warn {
-                    Color32::from_rgb(251, 146, 60)
-                } else {
-                    Color32::from_rgb(110, 231, 183)
-                };
-                ui.label(RichText::new(&state.status_toast).size(12.2).color(col));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    } else {
+        egui::Panel::top("kthermo_top_bar")
+            .exact_size(46.0)
+            .show(root_ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(state.lang.pick(
-                            "F5:해석 | 1~4:뷰스냅 | R:리셋 | Ctrl+Z:실행취소 | CAD 드래그앤드롭 지원",
-                            "F5:Solve | 1-4:View | R:Reset | Ctrl+Z:Undo | Drop STEP/STL/IGES",
-                        ))
-                        .size(10.5)
-                        .color(Color32::from_rgb(120, 136, 160)),
+                        RichText::new("🔥 KThermo")
+                            .size(17.5)
+                            .strong()
+                            .color(Color32::from_rgb(255, 168, 76)),
                     );
+                    ui.separator();
+
+                    // Main Workspace Tabs
+                    for t in [
+                        WorkspaceTab::Thermal3D,
+                        WorkspaceTab::Cycles,
+                        WorkspaceTab::PropsAndHx,
+                        WorkspaceTab::KreateMcp,
+                    ] {
+                        let selected = state.tab == t;
+                        let btn = egui::Button::new(
+                            RichText::new(t.label(state.lang)).color(if selected {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(190, 200, 218)
+                            }),
+                        )
+                        .fill(if selected {
+                            Color32::from_rgb(38, 102, 168)
+                        } else {
+                            Color32::from_rgb(28, 34, 48)
+                        });
+                        if ui.add(btn).clicked() {
+                            state.tab = t;
+                        }
+                    }
+
+                    ui.separator();
+
+                    // Beginner <-> Expert Mode Toggle
+                    let is_beg = state.ux_level == UxLevel::Beginner;
+                    if ui
+                        .selectable_label(
+                            is_beg,
+                            state.lang.pick("🌱 초보자 가이드", "🌱 Beginner"),
+                        )
+                        .on_hover_text(state.lang.pick(
+                            "직관적인 슬라이더와 자동 추천 중심으로 쉽게 조작합니다",
+                            "Guided presets, intuitive cooling selectors, and plain-language diagnostics",
+                        ))
+                        .clicked()
+                    {
+                        state.ux_level = UxLevel::Beginner;
+                    }
+                    if ui
+                        .selectable_label(
+                            !is_beg,
+                            state.lang.pick("🔬 전문가 상세", "🔬 Expert"),
+                        )
+                        .on_hover_text(state.lang.pick(
+                            "격자 해상도, 비선형 T⁴ 복사, 과도해석(Crank-Nicolson), 부품별 경계조건 및 엑서지 파괴량을 직접 제어합니다",
+                            "Full control over mesh resolution, T^4 radiation, Crank-Nicolson transient steps, and exergy audit",
+                        ))
+                        .clicked()
+                    {
+                        state.ux_level = UxLevel::Expert;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // v0.8.2 Auto-Update version / status pill
+                        let (upd_label, upd_bg, upd_fg) = update_pill_spec(state);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(upd_label).size(11.0).strong().color(upd_fg),
+                                )
+                                .fill(upd_bg)
+                                .small(),
+                            )
+                            .on_hover_text(state.lang.pick(
+                                "KThermo 자동 업데이트 확인 및 설정",
+                                "Check for KThermo updates & auto-update settings",
+                            ))
+                            .clicked()
+                        {
+                            state.update_modal_open = true;
+                            if matches!(state.update_status, UpdateUiStatus::Idle) {
+                                state.start_update_check_async(true);
+                            }
+                        }
+
+                        if ui
+                            .button(match state.lang {
+                                Lang::Ko => "EN",
+                                Lang::En => "한국어",
+                            })
+                            .clicked()
+                        {
+                            state.lang = match state.lang {
+                                Lang::Ko => Lang::En,
+                                Lang::En => Lang::Ko,
+                            };
+                        }
+                        if ui
+                            .small_button(state.lang.pick("모바일", "Mobile"))
+                            .on_hover_text(state.lang.pick(
+                                "모바일 터치 UI 레이아웃(하단 탭바·바텀시트·터치 HUD)으로 전환",
+                                "Switch to Mobile Touch UI layout (Bottom Nav, Bottom Sheet, Touch HUD)",
+                            ))
+                            .clicked()
+                        {
+                            state.mobile_ui_preview = true;
+                            state.mobile_sheet_snap = MobileSheetSnap::Collapsed;
+                        }
+                        if ui.small_button("A+").clicked() {
+                            state.ui_scale = (state.ui_scale + 0.1).min(1.6);
+                            ctx.set_zoom_factor(state.ui_scale);
+                        }
+                        if ui.small_button("A-").clicked() {
+                            state.ui_scale = (state.ui_scale - 0.1).max(0.8);
+                            ctx.set_zoom_factor(state.ui_scale);
+                        }
+
+                        // v0.8.0 Undo / Redo buttons
+                        if ui
+                            .add_enabled(
+                                !state.redo_stack.is_empty(),
+                                egui::Button::new(state.lang.pick("재실행", "Redo")).small(),
+                            )
+                            .on_hover_text(state.lang.pick("다시 실행 (Ctrl+Y)", "Redo (Ctrl+Y)"))
+                            .clicked()
+                        {
+                            state.redo_3d();
+                        }
+                        if ui
+                            .add_enabled(
+                                !state.undo_stack.is_empty(),
+                                egui::Button::new(state.lang.pick("취소", "Undo")).small(),
+                            )
+                            .on_hover_text(state.lang.pick("실행 취소 (Ctrl+Z)", "Undo (Ctrl+Z)"))
+                            .clicked()
+                        {
+                            state.undo_3d();
+                        }
+
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            if ui
+                                .small_button(state.lang.pick("💾 저장", "💾 Save"))
+                                .on_hover_text(state.lang.pick(
+                                    "현재 3D 열해석·사이클·습공기·Kreate 부품 설정 전체를 .kthermo 프로젝트 파일로 저장",
+                                    "Save workspace to .kthermo project file",
+                                ))
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("project.kthermo")
+                                    .add_filter("KThermo Project", &["kthermo", "json"])
+                                    .save_file()
+                                {
+                                    match save_project(&path, &state.to_project()) {
+                                        Ok(()) => {
+                                            state.status_toast =
+                                                format!("프로젝트 저장 완료: {}", path.display());
+                                        }
+                                        Err(e) => {
+                                            state.status_toast = format!("프로젝트 저장 오류: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            if ui
+                                .small_button(state.lang.pick("📂 열기", "📂 Open"))
+                                .on_hover_text(state.lang.pick(
+                                    ".kthermo 프로젝트 파일 불러오기",
+                                    "Open .kthermo project file",
+                                ))
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("KThermo Project", &["kthermo", "json"])
+                                    .pick_file()
+                                {
+                                    match load_project(&path) {
+                                        Ok(proj) => {
+                                            let nm = proj.name.clone();
+                                            state.push_undo_snapshot();
+                                            state.load_from_project(proj);
+                                            state.status_toast =
+                                                format!("프로젝트 불러오기 완료: {nm}");
+                                        }
+                                        Err(e) => {
+                                            state.status_toast = format!("프로젝트 열기 오류: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let kreate_col = if state.kreate_endpoint.is_some() {
+                            Color32::from_rgb(74, 222, 128)
+                        } else {
+                            Color32::from_rgb(148, 163, 184)
+                        };
+                        let kreate_txt = if let Some(ref ep) = state.kreate_endpoint {
+                            format!("● Kreate :{}", ep.port)
+                        } else {
+                            state
+                                .lang
+                                .pick("○ Kreate 대기", "○ Kreate Idle")
+                                .to_string()
+                        };
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new(kreate_txt).size(11.5).color(kreate_col),
+                            ))
+                            .clicked()
+                        {
+                            state.refresh_kreate();
+                            state.tab = WorkspaceTab::KreateMcp;
+                        }
+
+                        if let Some(port) = state.local_bridge_port {
+                            ui.label(
+                                RichText::new(format!("MCP :{port}"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(96, 185, 255)),
+                            );
+                        }
+                    });
                 });
             });
-        });
+    }
+
+    // --- Bottom Bar: Native 4-Tab Mobile Navigation Bar vs Desktop Status Bar ---
+    if is_mobile {
+        egui::Panel::bottom("kthermo_mobile_nav")
+            .exact_size(58.0 + insets.bottom)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(15, 20, 31))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(36, 46, 66)))
+                    .inner_margin(egui::Margin {
+                        left: 6,
+                        right: 6,
+                        top: 5,
+                        bottom: 5 + insets.bottom.round() as i8,
+                    }),
+            )
+            .show(root_ui, |ui| {
+                ui.columns(4, |cols| {
+                    let tabs = [
+                        (WorkspaceTab::Thermal3D, "3D"),
+                        (WorkspaceTab::Cycles, "T-s"),
+                        (WorkspaceTab::PropsAndHx, "HX"),
+                        (WorkspaceTab::KreateMcp, "CAD"),
+                    ];
+                    for (i, (t, badge)) in tabs.into_iter().enumerate() {
+                        let selected = state.tab == t;
+                        cols[i].vertical_centered(|ui| {
+                            let bg = if selected {
+                                Color32::from_rgb(28, 72, 126)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let fg = if selected {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(148, 163, 184)
+                            };
+                            let accent = if selected {
+                                Color32::from_rgb(56, 189, 248)
+                            } else {
+                                Color32::from_rgb(100, 116, 139)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(format!("{}\n{}", badge, t.short_label(state.lang)))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(fg),
+                            )
+                            .fill(bg)
+                            .stroke(if selected {
+                                Stroke::new(1.0, accent)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(8.0)
+                            .min_size(Vec2::new(ui.available_width() - 4.0, 44.0));
+                            if ui.add(btn).clicked() {
+                                state.tab = t;
+                                state.mobile_menu_open = false;
+                            }
+                        });
+                    }
+                });
+            });
+    } else {
+        egui::Panel::bottom("kthermo_status_bar")
+            .exact_size(28.0)
+            .show(root_ui, |ui| {
+                ui.horizontal(|ui| {
+                    let warn = state.status_toast.contains("경고")
+                        || state.status_toast.contains("주의")
+                        || state.status_toast.contains("오류");
+                    let col = if warn {
+                        Color32::from_rgb(251, 146, 60)
+                    } else {
+                        Color32::from_rgb(110, 231, 183)
+                    };
+                    ui.label(RichText::new(&state.status_toast).size(12.2).color(col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(state.lang.pick(
+                                "F5:해석 | 1~4:뷰스냅 | R:리셋 | Ctrl+Z:실행취소 | CAD 드래그앤드롭 지원",
+                                "F5:Solve | 1-4:View | R:Reset | Ctrl+Z:Undo | Drop STEP/STL/IGES",
+                            ))
+                            .size(10.5)
+                            .color(Color32::from_rgb(120, 136, 160)),
+                        );
+                    });
+                });
+            });
+    }
 
     let mut desired_viewport_px = None;
 
     match state.tab {
         WorkspaceTab::Thermal3D => {
-            desired_viewport_px =
-                draw_thermal_3d_tab(root_ui, state, viewport_tex, scalar_range, is_compact);
+            desired_viewport_px = draw_thermal_3d_tab(
+                root_ui,
+                state,
+                viewport_tex,
+                scalar_range,
+                is_mobile,
+                is_portrait,
+            );
         }
         WorkspaceTab::Cycles => {
             egui::CentralPanel::default().show(root_ui, |ui| {
@@ -1722,6 +1938,11 @@ pub fn draw_app_ui(
                 draw_kreate_mcp_tab(ui, state);
             });
         }
+    }
+
+    // Mobile Quick Settings Menu Sheet (foreground overlay)
+    if is_mobile && state.mobile_menu_open {
+        draw_mobile_quick_menu(&ctx, state, insets.top);
     }
 
     // Visual Drag-and-Drop hover banner
@@ -1755,6 +1976,260 @@ pub fn draw_app_ui(
     desired_viewport_px
 }
 
+fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: f32) {
+    let lang = state.lang;
+    let screen_rect = ctx.content_rect();
+
+    // Tapping outside the menu closes it cleanly
+    let mut dismiss = false;
+    egui::Area::new(egui::Id::new("mobile_menu_scrim"))
+        .fixed_pos(screen_rect.min)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let resp = ui.allocate_response(screen_rect.size(), Sense::click());
+            ui.painter().rect_filled(
+                screen_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(6, 10, 18, 130),
+            );
+            if resp.clicked() {
+                dismiss = true;
+            }
+        });
+
+    let menu_w = (screen_rect.width() - 24.0).min(340.0);
+    egui::Area::new(egui::Id::new("mobile_quick_menu_card"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 52.0 + top_inset))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(17, 23, 36))
+                .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(menu_w);
+                    ui.label(
+                        RichText::new(lang.pick("모바일 빠른 설정", "Mobile Quick Menu"))
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::from_rgb(226, 232, 240)),
+                    );
+                    ui.add_space(4.0);
+
+                    // Beginner / Expert Toggle
+                    ui.columns(2, |cols| {
+                        let is_beg = state.ux_level == UxLevel::Beginner;
+                        if cols[0]
+                            .add(
+                                egui::Button::new(lang.pick("🌱 초보자", "🌱 Beginner"))
+                                    .fill(if is_beg {
+                                        Color32::from_rgb(38, 102, 168)
+                                    } else {
+                                        Color32::from_rgb(28, 36, 52)
+                                    })
+                                    .min_size(Vec2::new(cols[0].available_width() - 4.0, 36.0)),
+                            )
+                            .clicked()
+                        {
+                            state.ux_level = UxLevel::Beginner;
+                        }
+                        if cols[1]
+                            .add(
+                                egui::Button::new(lang.pick("🔬 전문가", "🔬 Expert"))
+                                    .fill(if !is_beg {
+                                        Color32::from_rgb(38, 102, 168)
+                                    } else {
+                                        Color32::from_rgb(28, 36, 52)
+                                    })
+                                    .min_size(Vec2::new(cols[1].available_width() - 4.0, 36.0)),
+                            )
+                            .clicked()
+                        {
+                            state.ux_level = UxLevel::Expert;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    // Undo / Redo
+                    ui.columns(2, |cols| {
+                        if cols[0]
+                            .add_enabled(
+                                !state.undo_stack.is_empty(),
+                                egui::Button::new(lang.pick("실행 취소", "Undo"))
+                                    .min_size(Vec2::new(cols[0].available_width() - 4.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            state.undo_3d();
+                        }
+                        if cols[1]
+                            .add_enabled(
+                                !state.redo_stack.is_empty(),
+                                egui::Button::new(lang.pick("다시 실행", "Redo"))
+                                    .min_size(Vec2::new(cols[1].available_width() - 4.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            state.redo_3d();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    // Language & UI Zoom
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(match state.lang {
+                                Lang::Ko => "English (EN)",
+                                Lang::En => "한국어 (KR)",
+                            })
+                            .clicked()
+                        {
+                            state.lang = match state.lang {
+                                Lang::Ko => Lang::En,
+                                Lang::En => Lang::Ko,
+                            };
+                        }
+                        ui.separator();
+                        if ui.button("A-").clicked() {
+                            state.ui_scale = (state.ui_scale - 0.1).max(0.8);
+                            ctx.set_zoom_factor(state.ui_scale);
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0}%", state.ui_scale * 100.0))
+                                .size(11.5)
+                                .monospace(),
+                        );
+                        if ui.button("A+").clicked() {
+                            state.ui_scale = (state.ui_scale + 0.1).min(1.6);
+                            ctx.set_zoom_factor(state.ui_scale);
+                        }
+                    });
+
+                    ui.separator();
+
+                    // CAD Mesh Open (Android SAF / Desktop File Dialog)
+                    #[cfg(target_os = "android")]
+                    {
+                        if ui
+                            .add(
+                                egui::Button::new(lang.pick(
+                                    "📂 STEP/STL/OBJ CAD 파일 열기 (SAF)",
+                                    "📂 Open STEP/STL/OBJ CAD (SAF)",
+                                ))
+                                .min_size(Vec2::new(menu_w, 36.0)),
+                            )
+                            .clicked()
+                        {
+                            if crate::android_bridge::request_open_mesh_file() {
+                                state.status_toast = lang
+                                    .pick(
+                                        "Android 파일 선택기를 열었습니다.",
+                                        "Opened Android picker.",
+                                    )
+                                    .into();
+                            }
+                            dismiss = true;
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        ui.columns(2, |cols| {
+                            if cols[0]
+                                .add(
+                                    egui::Button::new(lang.pick("📂 프로젝트 열기", "📂 Open"))
+                                        .min_size(Vec2::new(cols[0].available_width() - 4.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("KThermo Project", &["kthermo", "json"])
+                                    .pick_file()
+                                {
+                                    if let Ok(proj) = load_project(&path) {
+                                        let nm = proj.name.clone();
+                                        state.push_undo_snapshot();
+                                        state.load_from_project(proj);
+                                        state.status_toast =
+                                            format!("프로젝트 불러오기 완료: {nm}");
+                                    }
+                                }
+                                dismiss = true;
+                            }
+                            if cols[1]
+                                .add(
+                                    egui::Button::new(lang.pick("💾 프로젝트 저장", "💾 Save"))
+                                        .min_size(Vec2::new(cols[1].available_width() - 4.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("project.kthermo")
+                                    .add_filter("KThermo Project", &["kthermo", "json"])
+                                    .save_file()
+                                {
+                                    let _ = save_project(&path, &state.to_project());
+                                    state.status_toast =
+                                        format!("프로젝트 저장 완료: {}", path.display());
+                                }
+                                dismiss = true;
+                            }
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(
+                                    lang.pick("자동 업데이트 센터 열기", "Open Auto-Update Center"),
+                                )
+                                .color(Color32::from_rgb(186, 230, 253)),
+                            )
+                            .fill(Color32::from_rgb(24, 52, 84))
+                            .min_size(Vec2::new(menu_w, 36.0)),
+                        )
+                        .clicked()
+                    {
+                        state.update_modal_open = true;
+                        if matches!(state.update_status, UpdateUiStatus::Idle) {
+                            state.start_update_check_async(true);
+                        }
+                        dismiss = true;
+                    }
+
+                    if state.mobile_ui_preview {
+                        ui.add_space(6.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    lang.pick("데스크톱 UI로 복귀", "Return to Desktop UI"),
+                                )
+                                .min_size(Vec2::new(menu_w, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            state.mobile_ui_preview = false;
+                            dismiss = true;
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(&state.status_toast)
+                            .size(10.8)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+        });
+
+    if dismiss {
+        state.mobile_menu_open = false;
+    }
+}
+
 fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
     let lang = state.lang;
     let mut open = state.update_modal_open;
@@ -1781,6 +2256,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
         .corner_radius(10.0)
         .inner_margin(egui::Margin::same(14));
 
+    let modal_w = (screen_rect.width() - 24.0).min(520.0);
     egui::Window::new(title)
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -1788,7 +2264,8 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
         .frame(modal_frame)
         .collapsible(false)
         .resizable(true)
-        .default_width(520.0)
+        .default_width(modal_w)
+        .max_width(modal_w)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             let platform = TargetPlatform::current();
@@ -2165,181 +2642,161 @@ fn draw_thermal_3d_tab(
     state: &mut AppState,
     viewport_tex: Option<egui::TextureId>,
     scalar_range: (f32, f32),
-    is_compact: bool,
+    is_mobile: bool,
+    is_portrait: bool,
 ) -> Option<(u32, u32)> {
     let ctx = root_ui.ctx().clone();
     let lang = state.lang;
-    let show_side = !is_compact || state.mobile_drawer_open;
 
-    if show_side {
-        egui::Panel::left("thermal_3d_inspector")
-            .default_size(if is_compact { 310.0 } else { 375.0 })
-            .resizable(!is_compact)
-            .show(root_ui, |ui| {
-                // v0.8.0 Pinned Live Thermal Verdict + Async Progress/Run Strip
-                if let Some(ref job) = state.active_job {
-                    let pct = job.progress_pct.load(Ordering::Relaxed);
-                    let stage = job
-                        .stage_text
-                        .lock()
-                        .map(|s| s.clone())
-                        .unwrap_or_default();
-                    let elapsed = job.started_at.elapsed().as_secs_f32();
-                    let mut cancel_clicked = false;
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(20, 32, 52))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "● {} ({elapsed:.1}s)",
-                                        lang.pick(&job.label_ko, &job.label_en)
-                                    ))
+    let draw_inspector_body = |ui: &mut egui::Ui, state: &mut AppState| {
+        // v0.8.0 Pinned Live Thermal Verdict + Async Progress/Run Strip
+        if let Some(ref job) = state.active_job {
+            let pct = job.progress_pct.load(Ordering::Relaxed);
+            let stage = job.stage_text.lock().map(|s| s.clone()).unwrap_or_default();
+            let elapsed = job.started_at.elapsed().as_secs_f32();
+            let mut cancel_clicked = false;
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(20, 32, 52))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "● {} ({elapsed:.1}s)",
+                                lang.pick(&job.label_ko, &job.label_en)
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lang.pick("× 중단", "× Cancel"))
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(185, 28, 28))
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                cancel_clicked = true;
+                            }
+                        });
+                    });
+                    ui.add(
+                        egui::ProgressBar::new(pct as f32 / 100.0)
+                            .text(format!("{pct}% · {stage}"))
+                            .animate(true),
+                    );
+                });
+            if cancel_clicked {
+                state.cancel_active_job();
+            }
+        } else {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(22, 28, 40))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 58, 82)))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(ref sol) = state.solution_3d {
+                            let (badge_col, badge_txt) = match sol.spec_audit.overall {
+                                AuditVerdict::Pass => (Color32::from_rgb(74, 222, 128), "● PASS"),
+                                AuditVerdict::Marginal => {
+                                    (Color32::from_rgb(251, 191, 36), "▲ MARGINAL")
+                                }
+                                AuditVerdict::Fail => (Color32::from_rgb(248, 113, 113), "× FAIL"),
+                            };
+                            ui.label(
+                                RichText::new(badge_txt)
                                     .size(11.5)
                                     .strong()
-                                    .color(Color32::from_rgb(125, 211, 252)),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(lang.pick("× 중단", "× Cancel"))
-                                                        .size(11.0)
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(Color32::from_rgb(185, 28, 28))
-                                                .small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            cancel_clicked = true;
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add(
-                                egui::ProgressBar::new(pct as f32 / 100.0)
-                                    .text(format!("{pct}% · {stage}"))
-                                    .animate(true),
+                                    .color(badge_col),
                             );
-                        });
-                    if cancel_clicked {
-                        state.cancel_active_job();
-                    }
-                } else {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(22, 28, 40))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(46, 58, 82)))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(8, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if let Some(ref sol) = state.solution_3d {
-                                    let (badge_col, badge_txt) = match sol.spec_audit.overall {
-                                        AuditVerdict::Pass => {
-                                            (Color32::from_rgb(74, 222, 128), "● PASS")
-                                        }
-                                        AuditVerdict::Marginal => {
-                                            (Color32::from_rgb(251, 191, 36), "▲ MARGINAL")
-                                        }
-                                        AuditVerdict::Fail => {
-                                            (Color32::from_rgb(248, 113, 113), "× FAIL")
-                                        }
-                                    };
-                                    ui.label(
-                                        RichText::new(badge_txt)
+                            let rth_txt = sol
+                                .r_theta_ja_k_w
+                                .map(|r| format!("{r:.2}"))
+                                .unwrap_or_else(|| "-".into());
+                            ui.label(
+                                RichText::new(format!(
+                                    "Tmax {:.1}°C · Rθ {rth_txt}",
+                                    sol.t_max_k - 273.15
+                                ))
+                                .size(11.5)
+                                .monospace()
+                                .color(Color32::from_rgb(226, 232, 240)),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lang.pick("▶ 해석", "▶ Solve"))
                                             .size(11.5)
                                             .strong()
-                                            .color(badge_col),
-                                    );
-                                    let rth_txt = sol
-                                        .r_theta_ja_k_w
-                                        .map(|r| format!("{r:.2}"))
-                                        .unwrap_or_else(|| "-".into());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Tmax {:.1}°C · Rθ {rth_txt}",
-                                            sol.t_max_k - 273.15
-                                        ))
-                                        .size(11.5)
-                                        .monospace()
-                                        .color(Color32::from_rgb(226, 232, 240)),
-                                    );
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(lang.pick("▶ 해석", "▶ Solve"))
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(Color32::from_rgb(218, 98, 38))
-                                                .small(),
-                                            )
-                                            .on_hover_text(lang.pick(
-                                                "백그라운드 비동기 3D 열해석 실행 (단축키 F5)",
-                                                "Run non-blocking 3D thermal solver (F5)",
-                                            ))
-                                            .clicked()
-                                        {
-                                            state.start_3d_solver_async();
-                                        }
-                                    },
-                                );
-                            });
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(218, 98, 38))
+                                    .small(),
+                                )
+                                .on_hover_text(lang.pick(
+                                    "백그라운드 비동기 3D 열해석 실행 (단축키 F5)",
+                                    "Run non-blocking 3D thermal solver (F5)",
+                                ))
+                                .clicked()
+                            {
+                                state.start_3d_solver_async();
+                            }
                         });
-                }
-
-                ui.add_space(4.0);
-                // v0.8.0 4-Tab Workflow Navigation Bar
-                ui.columns(4, |cols| {
-                    for (ci, (st_tab, ko, en)) in [
-                        (Sidebar3DTab::Geometry, "1. 형상", "1. Geom"),
-                        (Sidebar3DTab::Boundary, "2. 경계", "2. BCs"),
-                        (Sidebar3DTab::Analysis, "3. 해석", "3. Solve"),
-                        (Sidebar3DTab::Verify, "4. 검증", "4. V&V"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let active = state.sidebar_3d_tab == st_tab;
-                        let btn = egui::Button::new(
-                            RichText::new(lang.pick(ko, en))
-                                .size(11.5)
-                                .strong()
-                                .color(if active {
-                                    Color32::WHITE
-                                } else {
-                                    Color32::from_rgb(175, 190, 212)
-                                }),
-                        )
-                        .fill(if active {
-                            Color32::from_rgb(38, 102, 168)
-                        } else {
-                            Color32::from_rgb(26, 33, 48)
-                        });
-                        if cols[ci]
-                            .add_sized([cols[ci].available_width(), 26.0], btn)
-                            .clicked()
-                        {
-                            state.sidebar_3d_tab = st_tab;
-                        }
-                    }
+                    });
                 });
-                ui.add_space(4.0);
-                ui.separator();
+        }
 
-                let mut need_solve = false;
-                ScrollArea::vertical().show(ui, |ui| {
+        ui.add_space(4.0);
+        // v0.8.0 4-Tab Workflow Navigation Bar
+        ui.columns(4, |cols| {
+            for (ci, (st_tab, ko, en)) in [
+                (Sidebar3DTab::Geometry, "1. 형상", "1. Geom"),
+                (Sidebar3DTab::Boundary, "2. 경계", "2. BCs"),
+                (Sidebar3DTab::Analysis, "3. 해석", "3. Solve"),
+                (Sidebar3DTab::Verify, "4. 검증", "4. V&V"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = state.sidebar_3d_tab == st_tab;
+                let btn =
+                    egui::Button::new(RichText::new(lang.pick(ko, en)).size(11.5).strong().color(
+                        if active {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(175, 190, 212)
+                        },
+                    ))
+                    .fill(if active {
+                        Color32::from_rgb(38, 102, 168)
+                    } else {
+                        Color32::from_rgb(26, 33, 48)
+                    });
+                if cols[ci]
+                    .add_sized([cols[ci].available_width(), 26.0], btn)
+                    .clicked()
+                {
+                    state.sidebar_3d_tab = st_tab;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.separator();
+
+        let mut need_solve = false;
+        ScrollArea::vertical().show(ui, |ui| {
                     if state.sidebar_3d_tab == Sidebar3DTab::Geometry {
                     // Step 1: 1-Click Presets & File / Kreate Import
                     ui.heading(lang.pick("1. 형상 및 시나리오 선택", "1. Geometry & Preset"));
@@ -2417,7 +2874,7 @@ fn draw_thermal_3d_tab(
                         }
 
                         egui::ComboBox::from_id_salt("cad_unit_combo")
-                            .width(126.0)
+                            .width(108.0)
                             .selected_text(lang.pick(
                                 state.cad_import_unit.label_ko(),
                                 state.cad_import_unit.label_en(),
@@ -4134,7 +4591,98 @@ fn draw_thermal_3d_tab(
                     }
                     } // end Step 3 (Analysis | Verify)
                 });
+    };
+
+    if !is_mobile {
+        egui::Panel::left("thermal_3d_inspector")
+            .default_size(375.0)
+            .resizable(true)
+            .show(root_ui, |ui| {
+                draw_inspector_body(ui, state);
             });
+    } else if state.mobile_sheet_snap != MobileSheetSnap::Collapsed {
+        let screen_h = ctx.content_rect().height();
+        if is_portrait {
+            let sheet_h = match state.mobile_sheet_snap {
+                MobileSheetSnap::Collapsed => 0.0,
+                MobileSheetSnap::Half => (screen_h * 0.44).clamp(240.0, 460.0),
+                MobileSheetSnap::Expanded => (screen_h * 0.74).clamp(360.0, 740.0),
+            };
+            egui::Panel::bottom("mobile_3d_sheet")
+                .exact_size(sheet_h)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(17, 22, 33))
+                        .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
+                        .inner_margin(egui::Margin::symmetric(10, 6)),
+                )
+                .show(root_ui, |ui| {
+                    // Bottom Sheet Handle & Snap Header Bar
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick("● 3D 해석 설정 패널", "● 3D Setup Sheet"))
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::from_rgb(186, 230, 253)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lang.pick("× 접기", "× Hide"))
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(51, 65, 85)),
+                                )
+                                .clicked()
+                            {
+                                state.mobile_sheet_snap = MobileSheetSnap::Collapsed;
+                            }
+                            let is_exp = state.mobile_sheet_snap == MobileSheetSnap::Expanded;
+                            if ui
+                                .button(
+                                    RichText::new(if is_exp {
+                                        lang.pick("반열림", "Half")
+                                    } else {
+                                        lang.pick("전체", "Full")
+                                    })
+                                    .size(11.0),
+                                )
+                                .clicked()
+                            {
+                                state.mobile_sheet_snap = if is_exp {
+                                    MobileSheetSnap::Half
+                                } else {
+                                    MobileSheetSnap::Expanded
+                                };
+                            }
+                        });
+                    });
+                    ui.separator();
+                    draw_inspector_body(ui, state);
+                });
+        } else {
+            egui::Panel::left("thermal_3d_inspector_mobile")
+                .exact_size(320.0)
+                .show(root_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick("● 3D 해석 설정", "● 3D Setup"))
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::from_rgb(186, 230, 253)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(lang.pick("× 접기", "× Hide")).clicked() {
+                                state.mobile_sheet_snap = MobileSheetSnap::Collapsed;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    draw_inspector_body(ui, state);
+                });
+        }
     }
 
     // --- Center 3D Hardware Viewport ---
@@ -4142,7 +4690,8 @@ fn draw_thermal_3d_tab(
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(Color32::from_rgb(12, 15, 22)))
         .show(root_ui, |ui| {
-            // Viewport Floating Toolbar
+            // Desktop 2-row Viewport Toolbar (Mobile uses floating HUD overlays below!)
+            if !is_mobile {
             egui::Frame::NONE
                 .fill(Color32::from_rgb(20, 25, 36))
                 .inner_margin(egui::Margin::symmetric(10, 5))
@@ -4367,6 +4916,7 @@ fn draw_thermal_3d_tab(
                         }
                     });
                 });
+            } // end if !is_mobile desktop toolbar
 
             // Compact Viewport Transient Timeline & CFD Telemetry Strip
             if let Some(ref sol) = state.solution_3d.clone() {
@@ -4450,11 +5000,20 @@ fn draw_thermal_3d_tab(
 
             let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
 
-            // Multi-touch & mouse camera interaction
-            handle_viewport_camera_input(&ctx, &resp, rect, state);
+            // Double-tap / double-click on viewport fits camera smoothly
+            if resp.double_clicked() {
+                let (mn, mx) = state.scene_3d.bounds();
+                state.camera.fit_bounds(mn, mx);
+                state.camera.set_preset(CameraViewPreset::Iso);
+            }
 
-            // v0.8.0 Clip-Plane & Display-Mesh Aware 3D Surface Ray-Picking (Click + Live Hover Tooltip)
-            if resp.clicked() {
+            // Multi-touch & mouse camera interaction (when in Mobile Probe mode, 1-finger drag picks instead of orbiting)
+            let probe_drag_mode = is_mobile && state.mobile_touch_tool == MobileTouchTool::Probe;
+            handle_viewport_camera_input(&ctx, &resp, rect, state, probe_drag_mode);
+
+            // v0.8.0 Clip-Plane & Display-Mesh Aware 3D Surface Ray-Picking (Click / Mobile Probe + Live Hover Tooltip)
+            let do_pick = resp.clicked() || (probe_drag_mode && resp.dragged_by(egui::PointerButton::Primary));
+            if do_pick {
                 if let (Some(pos), Some(ref sol)) = (resp.interact_pointer_pos(), &state.solution_3d)
                 {
                     let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -4472,7 +5031,7 @@ fn draw_thermal_3d_tab(
                         state.slice_frac,
                     );
                 }
-            } else if resp.hovered() && !resp.dragged() {
+            } else if !is_mobile && resp.hovered() && !resp.dragged() {
                 if let (Some(pos), Some(ref sol)) = (resp.hover_pos(), &state.solution_3d) {
                     let mesh_tris = state
                         .cached_display_mesh
@@ -4527,7 +5086,7 @@ fn draw_thermal_3d_tab(
                 unit,
             );
 
-            // Live Hover Cursor Temperature Tooltip
+            // Live Hover Cursor Temperature Tooltip (Desktop)
             if let (Some(hp), Some(ptr)) = (&state.hover_point, resp.hover_pos()) {
                 let tip_pos = egui::pos2(
                     (ptr.x + 14.0).min(rect.right() - 180.0),
@@ -4556,48 +5115,101 @@ fn draw_thermal_3d_tab(
                     });
             }
 
+            // Floating Mobile 3D Touch HUD (Verdict Pill, Quick View Controls, Thumb FABs)
+            if is_mobile {
+                draw_mobile_viewport_hud(&ctx, rect, state);
+            }
+
             // Floating Live 3D Ray-Pick Readout & 1-Click Probe Pinning HUD
             if let Some(pk) = state.picked_point.clone() {
-                let hud_pos = egui::pos2(rect.left() + 12.0, rect.bottom() - 62.0);
+                let hud_pos = if is_mobile {
+                    egui::pos2(rect.left() + 8.0, (rect.bottom() - 82.0).max(rect.top() + 48.0))
+                } else {
+                    egui::pos2(rect.left() + 12.0, rect.bottom() - 62.0)
+                };
                 egui::Area::new(egui::Id::new("ray_pick_hud"))
                     .fixed_pos(hud_pos)
+                    .order(egui::Order::Foreground)
+                    .fade_in(false)
                     .show(&ctx, |ui| {
                         egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(14, 19, 30, 232))
+                            .fill(Color32::from_rgba_unmultiplied(14, 19, 30, 236))
                             .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(9, 6))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "◎ ({:.1}, {:.1}, {:.1}) mm | T = {:.2} °C | |q''| = {:.0} W/m² | σ = {:.1} MPa",
-                                            pk.pos_m[0] * 1e3,
-                                            pk.pos_m[1] * 1e3,
-                                            pk.pos_m[2] * 1e3,
-                                            pk.temp_c,
-                                            pk.flux_w_m2,
-                                            pk.stress_mpa
-                                        ))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(Color32::from_rgb(224, 242, 254)),
-                                    );
-                                    if ui
-                                        .small_button(lang.pick("+ 프로브 고정", "+ Pin Probe"))
-                                        .clicked()
-                                    {
-                                        let idx = state.scene_3d.probes.len() + 1;
-                                        state.scene_3d.probes.push(ThermalProbe {
-                                            name: format!("TC_Pick_{idx}"),
-                                            pos_m: pk.pos_m,
-                                        });
-                                        state.run_3d_solver();
-                                    }
-                                    if ui.small_button("×").clicked() {
-                                        state.picked_point = None;
-                                    }
-                                });
+                                if is_mobile {
+                                    ui.set_max_width((rect.width() - 108.0).max(190.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "◎ T = {:.1}°C · σ = {:.1} MPa",
+                                                pk.temp_c, pk.stress_mpa
+                                            ))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(254, 240, 138)),
+                                        );
+                                        if ui.small_button("×").clicked() {
+                                            state.picked_point = None;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "({:.1},{:.1},{:.1})mm | {:.0}W/m²",
+                                                pk.pos_m[0] * 1e3,
+                                                pk.pos_m[1] * 1e3,
+                                                pk.pos_m[2] * 1e3,
+                                                pk.flux_w_m2
+                                            ))
+                                            .size(10.2)
+                                            .color(Color32::from_rgb(186, 230, 253)),
+                                        );
+                                        if ui
+                                            .small_button(lang.pick("+ 고정", "+ Pin"))
+                                            .clicked()
+                                        {
+                                            let idx = state.scene_3d.probes.len() + 1;
+                                            state.scene_3d.probes.push(ThermalProbe {
+                                                name: format!("TC_Pick_{idx}"),
+                                                pos_m: pk.pos_m,
+                                            });
+                                            state.start_3d_solver_async();
+                                        }
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "◎ ({:.1}, {:.1}, {:.1}) mm | T = {:.2} °C | |q''| = {:.0} W/m² | σ = {:.1} MPa",
+                                                pk.pos_m[0] * 1e3,
+                                                pk.pos_m[1] * 1e3,
+                                                pk.pos_m[2] * 1e3,
+                                                pk.temp_c,
+                                                pk.flux_w_m2,
+                                                pk.stress_mpa
+                                            ))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(224, 242, 254)),
+                                        );
+                                        if ui
+                                            .small_button(lang.pick("+ 프로브 고정", "+ Pin Probe"))
+                                            .clicked()
+                                        {
+                                            let idx = state.scene_3d.probes.len() + 1;
+                                            state.scene_3d.probes.push(ThermalProbe {
+                                                name: format!("TC_Pick_{idx}"),
+                                                pos_m: pk.pos_m,
+                                            });
+                                            state.run_3d_solver();
+                                        }
+                                        if ui.small_button("×").clicked() {
+                                            state.picked_point = None;
+                                        }
+                                    });
+                                }
                             });
                     });
             }
@@ -4606,11 +5218,305 @@ fn draw_thermal_3d_tab(
     vp_size_px
 }
 
+fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut AppState) {
+    let lang = state.lang;
+
+    // 1. Top-Left Floating Live Thermal Verdict or Async Progress Pill
+    egui::Area::new(egui::Id::new("mobile_vp_verdict"))
+        .fixed_pos(egui::pos2(rect.left() + 8.0, rect.top() + 8.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            if let Some(ref job) = state.active_job {
+                let pct = job.progress_pct.load(Ordering::Relaxed);
+                let mut cancel = false;
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(15, 28, 48, 232))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                    .corner_radius(16.0)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "● {} {pct}%",
+                                    lang.pick("해석중", "Solving")
+                                ))
+                                .size(11.5)
+                                .strong()
+                                .color(Color32::from_rgb(125, 211, 252)),
+                            );
+                            if ui.small_button("×").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                if cancel {
+                    state.cancel_active_job();
+                }
+            } else if let Some(ref sol) = state.solution_3d {
+                let (v_lbl, v_col, v_bg) = match sol.spec_audit.overall {
+                    AuditVerdict::Pass => (
+                        "● PASS",
+                        Color32::from_rgb(74, 222, 128),
+                        Color32::from_rgba_unmultiplied(12, 34, 24, 224),
+                    ),
+                    AuditVerdict::Marginal => (
+                        "▲ MARGINAL",
+                        Color32::from_rgb(251, 191, 36),
+                        Color32::from_rgba_unmultiplied(44, 30, 12, 224),
+                    ),
+                    AuditVerdict::Fail => (
+                        "▲ FAIL",
+                        Color32::from_rgb(248, 113, 113),
+                        Color32::from_rgba_unmultiplied(48, 16, 18, 224),
+                    ),
+                };
+                egui::Frame::NONE
+                    .fill(v_bg)
+                    .stroke(Stroke::new(1.0, v_col))
+                    .corner_radius(16.0)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(v_lbl).size(11.5).strong().color(v_col));
+                            ui.label(
+                                RichText::new(format!("{:.1}°C", sol.t_max_k - 273.15))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                    });
+            }
+        });
+
+    // 2. Top-Right Floating Quick View & Field Pill Strip (leaves space for colorbar on far right)
+    egui::Area::new(egui::Id::new("mobile_vp_quickbar"))
+        .fixed_pos(egui::pos2(rect.left() + 8.0, rect.top() + 44.0))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_max_width((rect.width() - 78.0).max(180.0));
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(16, 22, 35, 208))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(44, 56, 78)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        // Cycle Field Mode (Temp -> Flux -> Stress)
+                        let field_lbl = match state.field_mode {
+                            FieldMode3D::Temperature => lang.pick("온도", "Temp"),
+                            FieldMode3D::HeatFlux => lang.pick("열유속", "Flux"),
+                            FieldMode3D::ThermalStress => lang.pick("응력", "Stress"),
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(field_lbl)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(186, 230, 253)),
+                                )
+                                .fill(Color32::from_rgb(28, 52, 82))
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            state.field_mode = match state.field_mode {
+                                FieldMode3D::Temperature => FieldMode3D::HeatFlux,
+                                FieldMode3D::HeatFlux => FieldMode3D::ThermalStress,
+                                FieldMode3D::ThermalStress => FieldMode3D::Temperature,
+                            };
+                            state.mesh_dirty_gpu = true;
+                        }
+
+                        // Camera Fit / Iso
+                        if ui.small_button(lang.pick("맞춤", "Fit")).clicked() {
+                            let (mn, mx) = state.scene_3d.bounds();
+                            state.camera.fit_bounds(mn, mx);
+                            state.camera.set_preset(CameraViewPreset::Iso);
+                        }
+                        if ui.small_button("Top").clicked() {
+                            state.camera.set_preset(CameraViewPreset::Top);
+                        }
+
+                        // X-Ray Toggle
+                        let xr = state.xray_mode;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("X-Ray").size(10.8).color(if xr {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(160, 174, 196)
+                                }))
+                                .fill(if xr {
+                                    Color32::from_rgb(38, 102, 168)
+                                } else {
+                                    Color32::from_rgb(28, 36, 52)
+                                })
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            state.xray_mode = !state.xray_mode;
+                        }
+
+                        // Slice Axis Cycle (Off -> X -> Y -> Z)
+                        let sl_lbl = match state.slice_axis {
+                            SliceAxis::None => lang.pick("단면", "Slice"),
+                            SliceAxis::X => "단면 X",
+                            SliceAxis::Y => "단면 Y",
+                            SliceAxis::Z => "단면 Z",
+                        };
+                        let sl_on = state.slice_axis != SliceAxis::None;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(sl_lbl).size(10.8).color(
+                                    if sl_on {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(160, 174, 196)
+                                    },
+                                ))
+                                .fill(if sl_on {
+                                    Color32::from_rgb(14, 116, 144)
+                                } else {
+                                    Color32::from_rgb(28, 36, 52)
+                                })
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            state.slice_axis = match state.slice_axis {
+                                SliceAxis::None => SliceAxis::X,
+                                SliceAxis::X => SliceAxis::Y,
+                                SliceAxis::Y => SliceAxis::Z,
+                                SliceAxis::Z => SliceAxis::None,
+                            };
+                        }
+                    });
+                    if state.slice_axis != SliceAxis::None {
+                        ui.add(
+                            Slider::new(&mut state.slice_frac, 0.05..=0.98)
+                                .text(lang.pick("위치", "Pos")),
+                        );
+                    }
+                });
+        });
+
+    // 3. Bottom-Right Thumb-Zone FAB Stack (Solve, Orbit/Probe Toggle, Inspector Sheet Toggle)
+    let fab_x = (rect.right() - 88.0).max(rect.left() + 10.0);
+    let fab_y = (rect.bottom() - 134.0).max(rect.top() + 86.0);
+    egui::Area::new(egui::Id::new("mobile_vp_fabs"))
+        .fixed_pos(egui::pos2(fab_x, fab_y))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                // FAB 1: Run 3D Solve
+                let solving = state.active_job.is_some();
+                if ui
+                    .add_enabled(
+                        !solving,
+                        egui::Button::new(
+                            RichText::new(lang.pick("▶ 해석", "▶ Solve"))
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(230, 108, 34))
+                        .corner_radius(18.0)
+                        .min_size(Vec2::new(78.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    state.start_3d_solver_async();
+                }
+
+                // FAB 2: Touch Tool Toggle (Orbit vs Temperature Probe)
+                let is_probe = state.mobile_touch_tool == MobileTouchTool::Probe;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if is_probe {
+                                lang.pick("◎ 찍기", "◎ Probe")
+                            } else {
+                                lang.pick("● 회전", "● Orbit")
+                            })
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                        )
+                        .fill(if is_probe {
+                            Color32::from_rgb(16, 128, 92)
+                        } else {
+                            Color32::from_rgb(30, 41, 59)
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_probe {
+                                Color32::from_rgb(52, 211, 153)
+                            } else {
+                                Color32::from_rgb(71, 85, 105)
+                            },
+                        ))
+                        .corner_radius(18.0)
+                        .min_size(Vec2::new(78.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    state.mobile_touch_tool = if is_probe {
+                        MobileTouchTool::Orbit
+                    } else {
+                        MobileTouchTool::Probe
+                    };
+                }
+
+                // FAB 3: Toggle / Cycle Inspector Bottom Sheet
+                let sheet_open = state.mobile_sheet_snap != MobileSheetSnap::Collapsed;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if sheet_open {
+                                lang.pick("▼ 접기", "▼ Hide")
+                            } else {
+                                lang.pick("▲ 설정", "▲ Setup")
+                            })
+                            .size(12.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                        )
+                        .fill(if sheet_open {
+                            Color32::from_rgb(51, 65, 85)
+                        } else {
+                            Color32::from_rgb(38, 102, 168)
+                        })
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(96, 185, 255)))
+                        .corner_radius(18.0)
+                        .min_size(Vec2::new(78.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    state.mobile_sheet_snap = match state.mobile_sheet_snap {
+                        MobileSheetSnap::Collapsed => MobileSheetSnap::Half,
+                        MobileSheetSnap::Half => MobileSheetSnap::Collapsed,
+                        MobileSheetSnap::Expanded => MobileSheetSnap::Collapsed,
+                    };
+                }
+            });
+        });
+}
+
 fn handle_viewport_camera_input(
     ctx: &egui::Context,
     resp: &egui::Response,
     rect: egui::Rect,
     state: &mut AppState,
+    probe_drag_mode: bool,
 ) {
     // Check multi-touch events first (for Android pinch-zoom + 2-finger pan + 1-finger orbit!)
     let mut touch_count = 0usize;
@@ -4650,7 +5556,7 @@ fn handle_viewport_camera_input(
         state.prev_pinch_center = None;
     }
 
-    if resp.dragged_by(egui::PointerButton::Primary) {
+    if !probe_drag_mode && resp.dragged_by(egui::PointerButton::Primary) {
         let d = resp.drag_delta();
         state.camera.yaw += d.x * 0.0085;
         state.camera.pitch = (state.camera.pitch + d.y * 0.0085).clamp(-1.48, 1.48);
@@ -4948,13 +5854,26 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
         };
 
         if is_compact {
+            if let Some(ref cyc) = state.cycle_result {
+                draw_cycle_summary_and_tables(ui, cyc, lang, true);
+                ui.add_space(6.0);
+                draw_cycle_diagram(ui, cyc, state.diagram_kind, lang);
+            }
+            ui.add_space(6.0);
             render_controls(ui, state, &mut changed);
             if changed {
                 state.run_cycle_solver();
             }
             if let Some(ref cyc) = state.cycle_result {
-                draw_cycle_diagram(ui, cyc, state.diagram_kind, lang);
-                draw_cycle_summary_and_tables(ui, cyc, lang);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(lang.pick(
+                        "제2법칙 기기별 엑서지 파괴량 (Exergy Destruction)",
+                        "2nd-Law Component Exergy Destruction",
+                    ))
+                    .strong(),
+                );
+                draw_exergy_bars(ui, cyc, lang);
             }
             render_sweep(ui, state);
         } else {
@@ -4979,119 +5898,158 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                 if let Some(ref cyc) = state.cycle_result {
                     draw_cycle_diagram(&mut cols[1], cyc, state.diagram_kind, lang);
                     cols[1].add_space(6.0);
-                    draw_cycle_summary_and_tables(&mut cols[1], cyc, lang);
+                    draw_cycle_summary_and_tables(&mut cols[1], cyc, lang, false);
                 }
             });
         }
     });
 }
 
-fn draw_cycle_summary_and_tables(ui: &mut Ui, cyc: &CycleResult, lang: Lang) {
-    ui.columns(4, |cols| {
-        if let Some(cop_c) = cyc.cop_cooling {
-            metric_box(
-                &mut cols[0],
+fn draw_cycle_summary_and_tables(ui: &mut Ui, cyc: &CycleResult, lang: Lang, is_compact: bool) {
+    let kpis: [(&str, String, Color32); 4] = if let Some(cop_c) = cyc.cop_cooling {
+        [
+            (
                 lang.pick("냉방 COP", "COP_cool"),
-                &format!("{cop_c:.2}"),
+                format!("{cop_c:.2}"),
                 Color32::from_rgb(96, 185, 255),
-            );
-            metric_box(
-                &mut cols[1],
+            ),
+            (
                 lang.pick("난방 COP", "COP_heat"),
-                &format!("{:.2}", cyc.cop_heating.unwrap_or(cop_c + 1.0)),
+                format!("{:.2}", cyc.cop_heating.unwrap_or(cop_c + 1.0)),
                 Color32::from_rgb(252, 146, 76),
-            );
-        } else {
-            metric_box(
-                &mut cols[0],
+            ),
+            (
+                lang.pick("제2법칙 효율", "2nd-Law Eff"),
+                format!("{:.1} %", cyc.second_law_efficiency * 100.0),
+                Color32::from_rgb(110, 231, 183),
+            ),
+            (
+                lang.pick("엑서지 손실", "Exergy Loss"),
+                format!("{:.1} kW", cyc.total_exergy_destruction_w * 1e-3),
+                Color32::from_rgb(248, 113, 113),
+            ),
+        ]
+    } else {
+        [
+            (
                 lang.pick("제1법칙 열효율", "1st-Law Eff"),
-                &format!("{:.2} %", cyc.thermal_efficiency * 100.0),
+                format!("{:.2} %", cyc.thermal_efficiency * 100.0),
                 Color32::from_rgb(252, 186, 68),
-            );
-            metric_box(
-                &mut cols[1],
+            ),
+            (
                 lang.pick("순 출력", "Net Power"),
-                &format!("{:.1} kW", cyc.net_power_w * 1e-3),
+                format!("{:.1} kW", cyc.net_power_w * 1e-3),
                 Color32::from_rgb(96, 185, 255),
-            );
-        }
-        metric_box(
-            &mut cols[2],
-            lang.pick("제2법칙 효율", "2nd-Law Eff"),
-            &format!("{:.1} %", cyc.second_law_efficiency * 100.0),
-            Color32::from_rgb(110, 231, 183),
-        );
-        metric_box(
-            &mut cols[3],
-            lang.pick("엑서지 손실", "Exergy Loss"),
-            &format!("{:.1} kW", cyc.total_exergy_destruction_w * 1e-3),
-            Color32::from_rgb(248, 113, 113),
-        );
-    });
+            ),
+            (
+                lang.pick("제2법칙 효율", "2nd-Law Eff"),
+                format!("{:.1} %", cyc.second_law_efficiency * 100.0),
+                Color32::from_rgb(110, 231, 183),
+            ),
+            (
+                lang.pick("엑서지 손실", "Exergy Loss"),
+                format!("{:.1} kW", cyc.total_exergy_destruction_w * 1e-3),
+                Color32::from_rgb(248, 113, 113),
+            ),
+        ]
+    };
+
+    if is_compact {
+        ui.columns(2, |cols| {
+            metric_box(&mut cols[0], kpis[0].0, &kpis[0].1, kpis[0].2);
+            metric_box(&mut cols[1], kpis[1].0, &kpis[1].1, kpis[1].2);
+        });
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            metric_box(&mut cols[0], kpis[2].0, &kpis[2].1, kpis[2].2);
+            metric_box(&mut cols[1], kpis[3].0, &kpis[3].1, kpis[3].2);
+        });
+    } else {
+        ui.columns(4, |cols| {
+            for (i, (title, val, col)) in kpis.iter().enumerate() {
+                metric_box(&mut cols[i], title, val, *col);
+            }
+        });
+    }
 
     if let Some(ref p) = cyc.propulsion {
         ui.add_space(6.0);
-        ui.columns(4, |cols| {
-            metric_box(
-                &mut cols[0],
+        let pkpis: [(&str, String, Color32); 4] = [
+            (
                 lang.pick("순 추력 (비추력)", "Thrust (Spec.)"),
-                &format!("{:.1} kN ({:.0})", p.thrust_kn, p.specific_thrust_n_s_kg),
+                format!("{:.1} kN ({:.0})", p.thrust_kn, p.specific_thrust_n_s_kg),
                 Color32::from_rgb(251, 146, 60),
-            );
-            metric_box(
-                &mut cols[1],
+            ),
+            (
                 lang.pick("배기 / 비행 속도", "Jet / Flight Vel"),
-                &format!(
+                format!(
                     "{:.0} / {:.0} m/s",
                     p.exhaust_velocity_m_s, p.flight_velocity_m_s
                 ),
                 Color32::from_rgb(56, 189, 248),
-            );
-            metric_box(
-                &mut cols[2],
+            ),
+            (
                 lang.pick("연료소비율 TSFC", "TSFC"),
-                &format!("{:.1} g/(kN·s)", p.tsfc_g_kn_s),
+                format!("{:.1} g/(kN·s)", p.tsfc_g_kn_s),
                 Color32::from_rgb(253, 224, 71),
-            );
-            metric_box(
-                &mut cols[3],
+            ),
+            (
                 lang.pick("추진 / 종합 효율", "η_p / η_overall"),
-                &format!(
+                format!(
                     "{:.1}% / {:.1}%",
                     p.propulsive_efficiency * 100.0,
                     p.overall_efficiency * 100.0
                 ),
                 Color32::from_rgb(134, 239, 172),
-            );
-        });
+            ),
+        ];
+        if is_compact {
+            ui.columns(2, |cols| {
+                metric_box(&mut cols[0], pkpis[0].0, &pkpis[0].1, pkpis[0].2);
+                metric_box(&mut cols[1], pkpis[1].0, &pkpis[1].1, pkpis[1].2);
+            });
+            ui.add_space(4.0);
+            ui.columns(2, |cols| {
+                metric_box(&mut cols[0], pkpis[2].0, &pkpis[2].1, pkpis[2].2);
+                metric_box(&mut cols[1], pkpis[3].0, &pkpis[3].1, pkpis[3].2);
+            });
+        } else {
+            ui.columns(4, |cols| {
+                for (i, (title, val, col)) in pkpis.iter().enumerate() {
+                    metric_box(&mut cols[i], title, val, *col);
+                }
+            });
+        }
     }
 
     ui.add_space(6.0);
-    egui::Grid::new("cycle_states_grid")
-        .striped(true)
-        .min_col_width(58.0)
+    ScrollArea::horizontal()
+        .id_salt("cycle_states_hscroll")
         .show(ui, |ui| {
-            ui.strong(lang.pick("상태점", "State"));
-            ui.strong("T [°C]");
-            ui.strong("P [kPa]");
-            ui.strong("h [kJ/kg]");
-            ui.strong("s [kJ/kg·K]");
-            ui.strong(lang.pick("건도/상", "Phase"));
-            ui.end_row();
-            for sp in &cyc.states {
-                let s = &sp.state;
-                ui.label(lang.pick(&sp.name_ko, &sp.name_en));
-                ui.monospace(format!("{:.1}", s.t_celsius()));
-                ui.monospace(format!("{:.1}", s.p_kpa()));
-                ui.monospace(format!("{:.1}", s.h_j_kg * 1e-3));
-                ui.monospace(format!("{:.4}", s.s_j_kg_k * 1e-3));
-                ui.label(
-                    s.quality.map(|q| format!("x={q:.3}")).unwrap_or_else(|| {
-                        lang.pick(s.phase.label_ko(), s.phase.label_en()).into()
-                    }),
-                );
-                ui.end_row();
-            }
+            egui::Grid::new("cycle_states_grid")
+                .striped(true)
+                .min_col_width(54.0)
+                .show(ui, |ui| {
+                    ui.strong(lang.pick("상태점", "State"));
+                    ui.strong("T [°C]");
+                    ui.strong("P [kPa]");
+                    ui.strong("h [kJ/kg]");
+                    ui.strong("s [kJ/kg·K]");
+                    ui.strong(lang.pick("건도/상", "Phase"));
+                    ui.end_row();
+                    for sp in &cyc.states {
+                        let s = &sp.state;
+                        ui.label(lang.pick(&sp.name_ko, &sp.name_en));
+                        ui.monospace(format!("{:.1}", s.t_celsius()));
+                        ui.monospace(format!("{:.1}", s.p_kpa()));
+                        ui.monospace(format!("{:.1}", s.h_j_kg * 1e-3));
+                        ui.monospace(format!("{:.4}", s.s_j_kg_k * 1e-3));
+                        ui.label(s.quality.map(|q| format!("x={q:.3}")).unwrap_or_else(|| {
+                            lang.pick(s.phase.label_ko(), s.phase.label_en()).into()
+                        }));
+                        ui.end_row();
+                    }
+                });
         });
 }
 

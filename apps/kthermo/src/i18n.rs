@@ -41,6 +41,15 @@ impl WorkspaceTab {
             Self::KreateMcp => lang.pick("Kreate · MCP 연동", "Kreate & MCP Hub"),
         }
     }
+
+    pub fn short_label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Thermal3D => lang.pick("3D 열해석", "3D FEA"),
+            Self::Cycles => lang.pick("사이클", "Cycles"),
+            Self::PropsAndHx => lang.pick("물성·HX", "Props"),
+            Self::KreateMcp => lang.pick("Kreate", "Kreate"),
+        }
+    }
 }
 
 /// Friendly cooling presets for beginners that translate intuitive airflow descriptions into physical `h` [W/(m^2·K)].

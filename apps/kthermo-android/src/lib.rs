@@ -36,6 +36,18 @@ pub extern "system" fn Java_com_knoxxr_kthermo_KThermoActivity_nativeOnFilePicke
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_knoxxr_kthermo_KThermoActivity_nativeOnSafeInsets(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    top_dp: f32,
+    bottom_dp: f32,
+    left_dp: f32,
+    right_dp: f32,
+) {
+    kthermo::android_bridge::set_safe_area_insets(top_dp, bottom_dp, left_dp, right_dp);
+}
+
 fn invoke_open_mesh_picker(android: &AndroidApp) {
     unsafe {
         let vm = android.vm_as_ptr() as *mut JavaVM;
