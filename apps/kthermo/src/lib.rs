@@ -2,10 +2,12 @@
 //! plus headless full-UI offscreen showcase renderer for automated visual verification & CI!
 
 pub mod android_bridge;
+pub mod gpu_solver;
 pub mod i18n;
 pub mod plots;
 pub mod renderer3d;
 pub mod ui;
+pub mod ui_commercial;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -25,8 +27,9 @@ use kthermo_kreate::local_bridge::{
 };
 
 use crate::i18n::WorkspaceTab;
-use crate::renderer3d::{OffscreenViewport, ThermalRenderer3D};
+use crate::renderer3d::{FieldMode3D, OffscreenViewport, ThermalRenderer3D};
 use crate::ui::{draw_app_ui, install_korean_fonts_and_theme, AppState};
+use crate::ui_commercial::CommercialSubTab;
 
 /// Registers platform HTTPS GET and URL opener hooks (used by Android JNI).
 pub fn register_android_updater_hooks(
@@ -42,11 +45,138 @@ struct GpuSurfaceState {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    adapter_info: String,
     config: wgpu::SurfaceConfiguration,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     thermal_renderer: ThermalRenderer3D,
     offscreen_vp: OffscreenViewport,
+}
+
+/// Synchronizes standard 3D meshes plus Commercial CAE overlays (A/B ΔT Diff, 3D Isosurface,
+/// 3D Navier-Stokes CFD streamlines, 3D SIMP Topology mesh, and WGSL GPU Compute benchmark).
+fn sync_gpu_scene_and_commercial(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    adapter_info: &str,
+    thermal_renderer: &mut ThermalRenderer3D,
+    state: &mut AppState,
+) {
+    if state.cae.gpu_bench_requested {
+        state.cae.gpu_bench_requested = false;
+        let [nx, ny, nz] = state.cae.gpu_bench_dims;
+        let iters = state.cae.gpu_bench_iters;
+        match crate::gpu_solver::run_gpu_thermal_compute(
+            device,
+            queue,
+            nx,
+            ny,
+            nz,
+            iters,
+            adapter_info.to_string(),
+        ) {
+            Ok(bench) => {
+                state.status_toast = format!(
+                    "WGSL GPU Compute 완료: {}×{}×{} ({:.1} ms, {:.1} MCells/s)",
+                    nx, ny, nz, bench.elapsed_ms, bench.throughput_mcells_per_s
+                );
+                state.cae.gpu_bench_result = Some(bench);
+            }
+            Err(e) => {
+                state.status_toast = format!("GPU Compute 오류: {e}");
+            }
+        }
+    }
+
+    if state.cae.topo_dirty_gpu {
+        state.cae.topo_dirty_gpu = false;
+        if state.cae.topo_preview_active {
+            if let Some(ref topo) = state.cae.topo_result {
+                thermal_renderer.upload_topology_preview(device, topo, state.colormap);
+                state.mesh_dirty_gpu = false;
+            }
+        } else {
+            state.mesh_dirty_gpu = true;
+        }
+    }
+
+    if state.mesh_dirty_gpu {
+        if state.cae.topo_preview_active {
+            if let Some(ref topo) = state.cae.topo_result {
+                thermal_renderer.upload_topology_preview(device, topo, state.colormap);
+            }
+        } else if state.field_mode == FieldMode3D::DeltaT {
+            if let (Some(ref sol), Some(ref base)) =
+                (&state.solution_3d, &state.cae.baseline_solution)
+            {
+                let diff =
+                    kthermo_core::post3d::compute_ab_diff(base, sol, &state.cae.baseline_label);
+                thermal_renderer.upload_ab_diff_overlay(device, sol, &diff);
+                state.cae.ab_diff = Some(diff);
+            }
+        } else if let Some(ref sol) = state.solution_3d {
+            let needs_custom = state.warpage_scale > 0.5
+                || state.explode_factor > 1e-3
+                || state.hidden_bodies.iter().any(|&h| h);
+            let display_mesh = if needs_custom {
+                let (m, um) = kthermo_core::solver3d::build_display_mesh(
+                    &state.scene_3d,
+                    sol,
+                    state.warpage_scale,
+                    state.explode_factor,
+                    &state.hidden_bodies,
+                );
+                state.last_warpage_um = um;
+                Some(m)
+            } else {
+                None
+            };
+            let manual_range = state
+                .lock_color_range
+                .then_some((state.manual_color_min, state.manual_color_max));
+            thermal_renderer.upload_solution_with_mesh_ex(
+                device,
+                sol,
+                display_mesh.as_ref(),
+                state.colormap,
+                state.field_mode,
+                state.transient_frame_idx,
+                manual_range,
+            );
+            state.cached_display_mesh = display_mesh;
+            if state.cae.show_isosurface {
+                state.cae.iso_dirty_gpu = true;
+            }
+        }
+        state.mesh_dirty_gpu = false;
+        state.flow_dirty_gpu = false;
+    } else if state.flow_dirty_gpu {
+        if let Some(ref sol) = state.solution_3d {
+            thermal_renderer.rebuild_flow_geometry(device, sol, state.flow_style);
+        }
+        state.flow_dirty_gpu = false;
+    }
+
+    if state.cae.iso_dirty_gpu {
+        state.cae.iso_dirty_gpu = false;
+        if state.cae.show_isosurface {
+            if let Some(ref sol) = state.solution_3d {
+                let iso =
+                    kthermo_core::post3d::extract_isosurface(sol, state.cae.iso_temp_c + 273.15);
+                thermal_renderer.upload_isosurface(device, Some(&iso), [0.35, 0.90, 1.0]);
+            }
+        } else {
+            thermal_renderer.upload_isosurface(device, None, [0.35, 0.90, 1.0]);
+        }
+    }
+
+    if state.cae.cfd3d_dirty_gpu {
+        state.cae.cfd3d_dirty_gpu = false;
+        if let Some(ref cfd3d) = state.cae.cfd3d_result {
+            thermal_renderer.upload_cfd_3d_streamlines(device, cfd3d, state.flow_style);
+            state.show_cfd_arrows = true;
+        }
+    }
 }
 
 pub struct KThermoApp {
@@ -230,41 +360,13 @@ impl KThermoApp {
             return;
         }
 
-        if self.state.mesh_dirty_gpu {
-            if let Some(ref sol) = self.state.solution_3d {
-                let needs_custom = self.state.warpage_scale > 0.5
-                    || self.state.explode_factor > 1e-3
-                    || self.state.hidden_bodies.iter().any(|&h| h);
-                let display_mesh = if needs_custom {
-                    let (m, um) = kthermo_core::solver3d::build_display_mesh(
-                        &self.state.scene_3d,
-                        sol,
-                        self.state.warpage_scale,
-                        self.state.explode_factor,
-                        &self.state.hidden_bodies,
-                    );
-                    self.state.last_warpage_um = um;
-                    Some(m)
-                } else {
-                    None
-                };
-                let manual_range = self
-                    .state
-                    .lock_color_range
-                    .then_some((self.state.manual_color_min, self.state.manual_color_max));
-                g.thermal_renderer.upload_solution_with_mesh_ex(
-                    &g.device,
-                    sol,
-                    display_mesh.as_ref(),
-                    self.state.colormap,
-                    self.state.field_mode,
-                    self.state.transient_frame_idx,
-                    manual_range,
-                );
-                self.state.cached_display_mesh = display_mesh;
-            }
-            self.state.mesh_dirty_gpu = false;
-        }
+        sync_gpu_scene_and_commercial(
+            &g.device,
+            &g.queue,
+            &g.adapter_info,
+            &mut g.thermal_renderer,
+            &mut self.state,
+        );
 
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
@@ -295,48 +397,13 @@ impl KThermoApp {
             g.offscreen_vp
                 .ensure_size(&g.device, &mut g.egui_renderer, vw, vh);
         }
-        if self.state.mesh_dirty_gpu {
-            if let Some(ref sol) = self.state.solution_3d {
-                let needs_custom = self.state.warpage_scale > 0.5
-                    || self.state.explode_factor > 1e-3
-                    || self.state.hidden_bodies.iter().any(|&h| h);
-                let display_mesh = if needs_custom {
-                    let (m, um) = kthermo_core::solver3d::build_display_mesh(
-                        &self.state.scene_3d,
-                        sol,
-                        self.state.warpage_scale,
-                        self.state.explode_factor,
-                        &self.state.hidden_bodies,
-                    );
-                    self.state.last_warpage_um = um;
-                    Some(m)
-                } else {
-                    None
-                };
-                let manual_range = self
-                    .state
-                    .lock_color_range
-                    .then_some((self.state.manual_color_min, self.state.manual_color_max));
-                g.thermal_renderer.upload_solution_with_mesh_ex(
-                    &g.device,
-                    sol,
-                    display_mesh.as_ref(),
-                    self.state.colormap,
-                    self.state.field_mode,
-                    self.state.transient_frame_idx,
-                    manual_range,
-                );
-                self.state.cached_display_mesh = display_mesh;
-            }
-            self.state.mesh_dirty_gpu = false;
-            self.state.flow_dirty_gpu = false;
-        } else if self.state.flow_dirty_gpu {
-            if let Some(ref sol) = self.state.solution_3d {
-                g.thermal_renderer
-                    .rebuild_flow_geometry(&g.device, sol, self.state.flow_style);
-            }
-            self.state.flow_dirty_gpu = false;
-        }
+        sync_gpu_scene_and_commercial(
+            &g.device,
+            &g.queue,
+            &g.adapter_info,
+            &mut g.thermal_renderer,
+            &mut self.state,
+        );
 
         let mut encoder = g
             .device
@@ -471,6 +538,7 @@ impl ApplicationHandler for KThermoApp {
             force_fallback_adapter: false,
         }))
         .expect("no compatible GPU adapter found");
+        let adapter_info = adapter.get_info().name;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("kthermo device"),
@@ -547,6 +615,7 @@ impl ApplicationHandler for KThermoApp {
             surface,
             device,
             queue,
+            adapter_info,
             config,
             egui_state,
             egui_renderer,
@@ -610,6 +679,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         compatible_surface: None,
         force_fallback_adapter: false,
     }))?;
+    let adapter_info = adapter.get_info().name;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("kthermo headless device"),
         required_features: wgpu::Features::empty(),
@@ -653,6 +723,9 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         (WorkspaceTab::Cycles, "kthermo_ui_cycles.png"),
         (WorkspaceTab::PropsAndHx, "kthermo_ui_psychro_hx.png"),
         (WorkspaceTab::KreateMcp, "kthermo_ui_kreate_mcp.png"),
+        (WorkspaceTab::CommercialCae, "kthermo_ui_commercial_opt.png"),
+        (WorkspaceTab::CommercialCae, "kthermo_ui_commercial_mp.png"),
+        (WorkspaceTab::Thermal3D, "kthermo_ui_topo_3d.png"),
         (WorkspaceTab::Thermal3D, "kthermo_ui_updater.png"),
     ]
     .into_iter()
@@ -661,6 +734,8 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         state.tab = tab;
         state.update_modal_open = false;
         state.xray_mode = false;
+        state.cae.topo_preview_active = false;
+        state.cae.show_isosurface = false;
         if idx == 1 {
             // Showcase Conjugate CFD curved 3D streamtubes + Transient 0->60s heating + Contact R
             state.scene_3d.cfd.enabled = true;
@@ -683,7 +758,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 );
             }
         } else if idx == 2 {
-            // Showcase v0.9.1: Fresnel X-Ray + 3D Heat-Flux Streamtubes + 3D CFD Coolant Streamtubes together!
+            // Showcase v0.9.2: Fresnel X-Ray + 3D Heat-Flux Streamtubes + 3D CFD Coolant Streamtubes + Particles!
             state.xray_mode = true;
             state.show_flux_arrows = true;
             state.show_cfd_arrows = true;
@@ -720,7 +795,71 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::CombinedCycle);
             state.run_cycle_solver();
         } else if idx == 8 {
-            // Showcase v0.8.2: Auto-Update Center Modal with verified release notes
+            // Showcase v1.0.0: Commercial CAE Studio — Pareto + Monte Carlo UQ + Tornado + 3D SIMP Topology
+            state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
+            state.cae.pareto_result = Some(kthermo_core::optimize_uq::run_pareto_optimization(
+                &state.cae.pareto_cfg,
+            ));
+            state.cae.uq_result = Some(kthermo_core::optimize_uq::run_monte_carlo_uq(
+                &state.cae.uq_cfg,
+            ));
+            state.cae.topo_result =
+                kthermo_core::topology_opt::run_thermal_topology_opt(&state.cae.topo_cfg).ok();
+        } else if idx == 9 {
+            // Showcase v1.0.0: Commercial CAE Studio — 3D Navier-Stokes CFD + S2S Radiosity + Battery Runaway + PCB/Joule + DELPHI
+            state.cae.sub_tab = CommercialSubTab::Multiphysics;
+            state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
+            state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
+            state.sync_hidden_bodies_len();
+            state.run_3d_solver();
+            if let Some(ref sol) = state.solution_3d {
+                state.cae.cfd3d_result =
+                    kthermo_core::cfd3d::solve_cfd_3d_navier_stokes(sol, &state.cae.cfd3d_cfg).ok();
+                state.cae.s2s_result = Some(
+                    kthermo_core::radiation_s2s::analyze_scene_s2s_radiation(&state.scene_3d, sol),
+                );
+                state.cae.delphi_ctm = Some(kthermo_core::industry_physics::extract_delphi_ctm(
+                    &state.scene_3d,
+                    sol,
+                ));
+            }
+            state.cae.battery_result = Some(
+                kthermo_core::industry_physics::simulate_battery_thermal_runaway(
+                    &state.cae.battery_cfg,
+                ),
+            );
+            if let Ok(bench) = crate::gpu_solver::run_gpu_thermal_compute(
+                &device,
+                &queue,
+                32,
+                32,
+                16,
+                60,
+                adapter_info.clone(),
+            ) {
+                state.cae.gpu_bench_result = Some(bench);
+            }
+        } else if idx == 10 {
+            // Showcase v1.0.0: 3D SIMP Organic Topology Heatsink Mesh Preview + Commercial 3D Toolbar
+            if state.cae.topo_result.is_none() {
+                state.cae.topo_result =
+                    kthermo_core::topology_opt::run_thermal_topology_opt(&state.cae.topo_cfg).ok();
+            }
+            state.cae.topo_preview_active = true;
+            state.cae.topo_dirty_gpu = true;
+            state.show_flux_arrows = false;
+            state.show_cfd_arrows = false;
+            state.show_wireframe = false;
+            if let Some(ref topo) = state.cae.topo_result {
+                let (mn, mx) = topo.extracted_mesh.bounds();
+                state.camera.fit_bounds(mn, mx);
+                state.camera.yaw = -0.68;
+                state.camera.pitch = 0.52;
+            }
+        } else if idx == 11 {
+            // Showcase v1.0.0: Auto-Update Center Modal with verified release notes
+            state.cae.topo_preview_active = false;
+            state.mesh_dirty_gpu = true;
             state.show_flux_arrows = false;
             state.update_modal_open = true;
             state.update_status = crate::ui::UpdateUiStatus::Available;
@@ -729,22 +868,22 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 current_version: kthermo_core::updater::CURRENT_VERSION.to_string(),
                 platform: plat,
                 latest: kthermo_core::updater::ReleaseInfo {
-                    tag_name: "v0.9.5".to_string(),
-                    version: kthermo_core::updater::SemVer::parse("0.9.5").unwrap(),
-                    name: "KThermo v0.9.5 (Preview)".to_string(),
-                    body: "## 주요 변경사항\n- 5대 플랫폼 자동 업데이트(GitHub Releases + SHA-256 무결성 검증)\n- 모바일 전용 터치 UI 및 3D 곡선 유선관(Streamtube) · 발광 흐름 펄스 시각화\n- 제트엔진 터보제트 추진 사이클 및 3D 고압 터빈 블레이드(Inconel 718 + YSZ TBC)".to_string(),
-                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v0.9.5".to_string(),
-                    published_at: "2026-12-03T10:00:00Z".to_string(),
+                    tag_name: "v1.0.1".to_string(),
+                    version: kthermo_core::updater::SemVer::parse("1.0.1").unwrap(),
+                    name: "KThermo v1.0.1 (Preview)".to_string(),
+                    body: "## 주요 변경사항\n- 상용 CAE 스튜디오: 3D Navier-Stokes CFD · S2S 복사 · EV 열폭주 · PCB/Joule · DELPHI\n- NSGA-II 파레토 최적화 · Monte Carlo UQ · 3D SIMP 위상 최적화 · WGSL GPU Compute\n- VTK/FMI 2.0/PDF/FLIR CSV · 5대 플랫폼 자동 업데이트 & 영구 서명 Android APK".to_string(),
+                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v1.0.1".to_string(),
+                    published_at: "2026-12-03T16:00:00Z".to_string(),
                     prerelease: false,
                     asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "kthermo-linux-x86_64.tar.gz".to_string(),
-                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v0.9.5/kthermo-linux-x86_64.tar.gz".to_string(),
-                        size: 35_120_000,
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.0.1/kthermo-linux-x86_64.tar.gz".to_string(),
+                        size: 36_200_000,
                         content_type: "application/gzip".to_string(),
                     }),
                     checksum_asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "SHA256SUMS.txt".to_string(),
-                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v0.9.5/SHA256SUMS.txt".to_string(),
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.0.1/SHA256SUMS.txt".to_string(),
                         size: 512,
                         content_type: "text/plain".to_string(),
                     }),
@@ -755,6 +894,13 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 checked_at_unix: kthermo_core::updater::now_unix_secs(),
             });
         }
+        sync_gpu_scene_and_commercial(
+            &device,
+            &queue,
+            &adapter_info,
+            &mut thermal_renderer,
+            &mut state,
+        );
         // Run two passes so egui layout settles exact sizes and textures
         for _ in 0..2 {
             let raw = egui::RawInput {
@@ -773,6 +919,13 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             if let Some((vw, vh)) = wanted {
                 vp_3d.ensure_size(&device, &mut egui_renderer, vw, vh);
             }
+            sync_gpu_scene_and_commercial(
+                &device,
+                &queue,
+                &adapter_info,
+                &mut thermal_renderer,
+                &mut state,
+            );
 
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("headless showcase enc"),

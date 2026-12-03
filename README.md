@@ -24,7 +24,24 @@
 - **간이 CFD 채널 유동·압력강하 연동**: 실제유체 물성 기반 유로 단면적·수력직경 $D_h$, 층류(Shah-London)/난류(Gnielinski) 마찰계수·압력강하 $\Delta P$·팬/펌프 동력, 발달 대류계수 $h(x)$, 유동 방향 유체 온도 상승 $T_{\text{fluid}}(x)$ 연성 해석 및 **3D CFD 속도 벡터 오버레이**
 - **다중 물리(Multiphysics)**: 온도 의존 열전도도 $k(T)$, 비선형 복사($\varepsilon \sigma (T^4 - T_\infty^4)$ 뉴턴 반복), 열응력(von Mises), 3D 열유속 벡터($\vec{q} = -k \nabla T$), 에너지 보존 오차 검증
 - **엔지니어링 보고서 내보내기**: 3D 스냅샷 + SVG 과도/CFD/JEDEC 디레이팅 그래프 + **설계 기준 판정표 + 가상 열전대 계측표 + JEDEC JESD51 열저항 규격표** + 부품 안전성 표가 포함된 **HTML 보고서** 및 Excel 호환 UTF-8 **CSV**
-- **고속 병렬 선형 솔버**: CSR 희소 행렬 + Rayon 병렬 Jacobi-PCG (최대 격자 해상도 104, 협력 취소·진행률 콜백 지원)
+- **고속 병렬 선형 솔버 (v1.0.0 업그레이드)**: CSR 희소 행렬 + **SSOR-PCG (`ω=1.25`) + 2-레벨 AMG-SSOR V-Cycle 프리컨디셔너** (3×~6× 수렴 가속), **경계 스냅 비균일 Stretched Grid**, 협력 취소·진행률 콜백, **원자적 저장 + 자동 크래시 복구(`.kthermo` 스키마 v2)**
+
+### 1-B. 상용 CAE 멀티피직스 · 최적화 스튜디오 (`v1.0.0` Enterprise CAE)
+- **실제 3D Navier-Stokes + Boussinesq 자연대류 CFD (`kthermo-core::cfd3d`)**: 3D 비압축성 Chorin 투영법(Upwind 이류, 혼합길이 난류점성, `+Z` 열부력 플룸, 3D 압력 포아송 SSOR-PCG `∇·u=0`), 3D 유체 에너지 수송, RK2 3D 유선 오버레이
+- **면대면(S2S) View-Factor 복사 & 폐공간 Radiosity (`kthermo-core::radiation_s2s`)**: Ray-AABB 차폐 검사 기반 형상계수 $F_{ij}$ 계산 및 Gray-Diffuse 폐공간 복사 열전달 연립 해석
+- **산업 특화 멀티피직스 (`kthermo-core::industry_physics`)**:
+  - **PCB 동박률·써멀 비아(Thermal Via) 이방성 $k_{xy}/k_z$ 자동 계산기**
+  - **전기-열(Electro-Thermal) 버스바 줄 발열($I^2 R(T)$) 연성 솔버**
+  - **EV/ESS 리튬이온 배터리 열폭주(Thermal Runaway) Arrhenius 연쇄 전파 시뮬레이터** (UL 9540A / GB 38031 — 에어로젤/마이카 단열패드 전파 차단 판정)
+  - **JEDEC JESD15-14 2-Resistor & DELPHI Compact Thermal Model (CTM)** 추출
+- **고급 설계 최적화 & 불확실성 정량화 (`kthermo-core::optimize_uq`, `topology_opt`)**:
+  - **NSGA-II 다목적 파레토 프론티어 최적화** (최고온도 $T_{\max}$ vs 질량 vs 팬 압력강하 $\Delta P$, 원클릭 3D 적용)
+  - **Monte Carlo 불확실성 정량화(UQ)** ($3\sigma$, P50/P95/P99, $C_{pk}$, 합격확률 %) + **$\pm 2\sigma$ 토네이도 민감도 차트**
+  - **3D SIMP 열 위상 최적화 (`p=3`, Cone Filter, OC 이분법)**: 유기적 고전도 방열 구조 자동 도출 + 3D 뷰포트 실시간 미리보기 + Kreate CAD 전송
+- **상용 후처리·표준 호환 & WGSL GPU Compute (`kthermo-core::post3d`, `export_cae`, `apps/kthermo::gpu_solver`)**:
+  - **3D 등온면(Marching Tetrahedra Isosurface)**, **A/B 베이스라인 $\Delta T$ 3D 차분 오버레이**, **2D 단면 등온선 슬라이스**, **3D 면 직접 클릭 경계조건(Face-Pick BC)**
+  - **ParaView VTK 3D 볼륨(`.vtk`)**, **FMI 2.0 Co-Simulation FMU (`modelDescription.xml` + C 소스)**, **순수 Rust 네이티브 승인용 PDF 1.4 보고서**, **FLIR 열화상 CSV 중첩 오차 비교(MAE/RMSE)**
+  - **`wgpu` WGSL `@compute @workgroup_size(4,4,4)` 3D GPU Compute 열확산 솔버 & 처리량(MCells/s) 벤치마크**
 
 ### 2. 실제 유체 열역학 사이클 · 습공기선도(HVAC) & 물성 솔버 (`kthermo-core::fluids`, `cycles`, `psychrometrics`, `hx`)
 - **실제 유체 10종**: Water/Steam (IAPWS Wagner $P_{\text{sat}}$), Air, R134a, R410A, R1234yf, CO₂, Ammonia, Nitrogen, Hydrogen, Methane — Peng-Robinson 상태방정식 이탈 함수 + Lee-Kesler 포화곡선
@@ -48,9 +65,9 @@
 
 ### 5. 초보자 & 전문가 듀얼 모드 + 크로스 플랫폼 배포
 - **초보자 모드(Beginner)**: 직관적인 한국어/영어 가이드, 프리셋 원클릭 해석, 핵심 요약 지표 및 `PASS`/`MARGINAL`/`FAIL` 자동 판정 배너
-- **전문가 모드(Expert)**: 격자 해상도, Newton/PCG 수렴 허용오차, 이방성/PCM/히트파이프 물성, 펄스/PWM 과도 발열, 3D 표면 Ray-Picking & 열변형 시각화, Foster/Cauer RC + SPICE, 팬 P-Q & 병렬 유로, NAFEMS V&V 인증, ASME GCI, IEC/JEDEC JESD51, DOE 매트릭스, CFD 유동 연성
-- **지원 플랫폼 & 패키징**: Windows (`.zip` + `-setup.exe` 인스톨러), macOS Apple Silicon & Intel (`.dmg` + `.tar.gz`), Linux (`.tar.gz`), Android (서명·정렬된 `arm64-v8a` APK) + **`SHA256SUMS.txt` 무결성 체크섬 매니페스트**
-- **모바일 전용 터치 UI (v0.9.0)**: 스마트폰 세로/가로 및 태블릿 자동 대응 — **하단 4탭 네비게이션 바**, **Android 노치·상태바·제스처바 안전영역(WindowInsets) 자동 보정**, **3D 풀스크린 뷰포트 + 플로팅 열판정 배지/빠른 뷰 전환/엄지 FAB(`▶ 해석` · `회전/온도찍기` · `설정`)**, **세로형 반열림(44%)/전체(74%) 바텀시트 인스펙터**, **더블탭 카메라 리셋 & 멀티터치 핀치줌/2손가락 팬**, **모바일 빠른 설정 메뉴**, **2×2 KPI 카드 & 가로 스크롤 상태표**, 데스크톱 상단 `모바일` 미리보기 전환 지원
+- **전문가 모드(Expert)**: 격자 해상도, Newton/PCG 수렴 허용오차, 이방성/PCM/히트파이프 물성, 펄스/PWM 과도 발열, 3D 표면 Ray-Picking & 열변형 시각화, Foster/Cauer RC + SPICE, 팬 P-Q & 병렬 유로, NAFEMS V&V 인증, ASME GCI, IEC/JEDEC JESD51, DOE 매트릭스, CFD 유동 연성, 상용 CAE 스튜디오
+- **지원 플랫폼 & 패키징**: Windows (`.zip` + `-setup.exe` 인스톨러), macOS Apple Silicon & Intel (`.dmg` + `.tar.gz`), Linux (`.tar.gz`), Android (영구 서명 키스토어 기반 `arm64-v8a` APK + 단조 증가 SemVer `versionCode`) + **`SHA256SUMS.txt` 무결성 체크섬 매니페스트**
+- **모바일 전용 터치 UI**: 스마트폰 세로/가로 및 태블릿 자동 대응 — **하단 5탭 네비게이션 바(`3D`·`T-s`·`HX`·`CAE`·`CAD`)**, **Android 노치·상태바·제스처바 안전영역(WindowInsets) 자동 보정**, **3D 풀스크린 뷰포트 + 플로팅 열판정 배지/빠른 뷰 전환/엄지 FAB**, **세로형 반열림(44%)/전체(74%) 바텀시트 인스펙터**, **더블탭 카메라 리셋 & 멀티터치 핀치줌/2손가락 팬**, 데스크톱 상단 `모바일` 미리보기 전환 지원
 - **5대 플랫폼 자동 업데이트 (`kthermo-core::updater`)**: 앱 시작 시 백그라운드 GitHub Releases 최신 버전 자동 확인(12시간 주기, 프리릴리즈 옵션, 버전 건너뛰기), 상단 버전 배지 및 **자동 업데이트 센터 모달**, **FIPS 180-4 SHA-256 무결성 검증**, 데스크톱(`kthermo`, `kthermo-cli`, `kthermo-mcp`, macOS `.app` 번들 포함) **원자적 인플레이스 교체 + 자동 롤백 + 원클릭 재시작**, Android 네이티브 JNI HTTPS 확인 및 서명 APK 다운로드 실행, CLI(`kthermo-cli update --apply`) 지원
 
 ---
@@ -69,7 +86,7 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 }
 ```
 
-### 제공 MCP 도구 (30개)
+### 제공 MCP 도구 (37개)
 - `fluid_state` — 실제 유체 상태량(PT/PH/PS/PX/TX) 계산
 - `estimate_convection` — 대류 열전달 계수 $h$, Re, Pr, Nu 계산
 - `solve_cycle` — 10종 열역학 사이클(Turbojet·CCGT·sCO₂·ORC 포함) 및 엑서지 해석
@@ -79,6 +96,13 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 - `optimize_heatsink` — 목표 접합 온도 기반 방열판 핀 형상 해석적 최적화
 - `optimize_3d_heatsink_loop` — 3D FVM+CFD 반복 폐루프 방열판 자동 최적화 및 Kreate 자동 전송
 - `solve_3d_thermal` — 3D 열전달 FVM + 이방성/PCM/히트파이프 + STEP/IGES/STL/OBJ 멀티바디 + 접촉열저항 + 면별 BC + 간이 CFD 연성 해석 + 프로브·설계 판정·JEDEC 지표
+- `run_cfd_3d_navier_stokes` — 3D 비압축성 Navier-Stokes + Boussinesq 자연대류 CFD 유동·압력강하·유선 해석
+- `run_s2s_radiation` — 면대면(S2S) View-Factor 복사 Radiosity + PCB 이방성 $k$ · 버스바 줄 발열 · DELPHI CTM 추출
+- `run_battery_thermal_runaway` — EV/ESS 리튬이온 배터리 열폭주 Arrhenius 연쇄 전파 및 단열패드 차단 시뮬레이션
+- `run_pareto_optimization` — NSGA-II 다목적 파레토 프론티어 방열판 최적화 ($T_{\max}$ · 질량 · $\Delta P$)
+- `run_monte_carlo_uq` — Monte Carlo $3\sigma$ 불확실성 정량화($C_{pk}$·합격률 %) 및 $\pm 2\sigma$ 토네이도 민감도 분석
+- `run_topology_optimization` — 3D SIMP 열 위상 최적화 및 유기적 방열 구조 3D 메쉬 추출
+- `export_cae_artifacts` — ParaView VTK 3D 볼륨(`.vtk`) · FMI 2.0 FMU(`modelDescription.xml`+C) · 네이티브 승인용 PDF 1.4 보고서 내보내기
 - `mesh_convergence_study` — ASME V&V 20 다중 격자 수렴성 검증 (Richardson 외삽 $T_{\max,\infty}$ & `GCI_fine %`)
 - `sample_thermal_probes` — 3D 가상 열전대 프로브 계측 및 1D 중심선 온도 분포 $T(x/y/z)$ 추출
 - `audit_thermal_design` — 온도 한계·안전 마진·열응력 FoS·CFD $\Delta P$·에너지 보존 `PASS`/`MARGINAL`/`FAIL` 자동 검수

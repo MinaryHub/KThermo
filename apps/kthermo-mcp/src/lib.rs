@@ -12,6 +12,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use kthermo_core::benchmarks::{export_vv_certificate_html, run_vv_benchmarks};
+use kthermo_core::cfd3d::{solve_cfd_3d_navier_stokes, Cfd3DConfig};
 use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::cycles::{
     solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleSweepParam,
@@ -19,6 +20,7 @@ use kthermo_core::cycles::{
 use kthermo_core::doe::{
     build_doe_template_scenarios, export_doe_csv, export_doe_html, run_doe_matrix, DoeTemplate,
 };
+use kthermo_core::export_cae::{export_fmi2_model, export_pdf_report, export_vtk_volume};
 use kthermo_core::flow_network::{default_ev_manifold_branches, solve_parallel_flow_network};
 use kthermo_core::fluids::{
     estimate_convection_h, state_ph, state_ps, state_pt, state_px, state_tx, FluidKind,
@@ -27,6 +29,10 @@ use kthermo_core::hx::{
     evaluate_heatsink, optimize_heatsink, solve_heat_exchanger, HeatExchangerSpec, HeatsinkParams,
     HxFlowArrangement,
 };
+use kthermo_core::industry_physics::{
+    compute_pcb_effective_k, extract_delphi_ctm, simulate_battery_thermal_runaway,
+    solve_joule_heating, BatteryRunawayConfig, JouleHeatingSpec, PcbViaSpec,
+};
 use kthermo_core::jedec::export_jedec_csv;
 use kthermo_core::materials::{SolidMaterial, SolidMaterialId};
 use kthermo_core::mesh3d::{
@@ -34,10 +40,14 @@ use kthermo_core::mesh3d::{
     BodyPart, CadLengthUnit, FaceBoundaryKind, FaceBoundaryPatch, FaceSide, HeatLoadProfile,
     ThermalPreset3D, ThermalProbe, ThermalScene3D, VolumeShape,
 };
+use kthermo_core::optimize_uq::{
+    run_monte_carlo_uq, run_pareto_optimization, MonteCarloUqConfig, ParetoOptConfig,
+};
 use kthermo_core::psychrometrics::{
     psychro_from_tdb_rh, psychro_from_tdb_twb, psychro_from_tdb_w, solve_hvac_adiabatic_mixing,
     solve_hvac_coil,
 };
+use kthermo_core::radiation_s2s::analyze_scene_s2s_radiation;
 use kthermo_core::reliability::{
     calibrate_thermal_model, export_spice_netlist, extract_rc_thermal_network,
     solve_fan_operating_point, FanCurvePreset, MeasuredProbePoint,
@@ -47,6 +57,7 @@ use kthermo_core::solver3d::{
     closed_loop_heatsink_optimize, run_mesh_convergence_study, sample_line_profile,
     solve_thermal_3d,
 };
+use kthermo_core::topology_opt::{run_thermal_topology_opt, TopologyOptConfig};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::infer_material_from_name;
 use kthermo_kreate::bridge_client::{
@@ -60,13 +71,11 @@ use kthermo_kreate::local_bridge::try_call_live_kthermo_gui;
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const KNOWN_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "KThermo is an expert thermodynamics, ASHRAE HVAC psychrometrics, & 3D heat-transfer FEA/FVM + CFD simulator integrated with Kreate 3D CAD. \
+const INSTRUCTIONS: &str = "KThermo is an enterprise-grade thermodynamics, ASHRAE HVAC psychrometrics, 3D FEA/FVM + 3D Navier-Stokes CFD, S2S radiation, EV battery runaway, NSGA-II Pareto optimization, Monte Carlo UQ, and 3D SIMP thermal topology optimization simulator integrated with Kreate 3D CAD. \
 All inputs and outputs use SI units (Pa, K, m, W, J/kg, J/(kg·K)) alongside Celsius convenience fields. \
-Use `fluid_state` for real-fluid properties (Water/Steam, Air, R134a, R410A, R1234yf, CO2, Ammonia, N2, H2, CH4), \
-`solve_cycle` & `parametric_cycle_sweep` for 9 power & heat-pump cycles (Rankine, Brayton, CombinedCycle CCGT, SupercriticalCo2 sCO2, OrganicRankine ORC, VaporCompression, Otto, Diesel, Stirling) with 2nd-law exergy destruction, \
-`psychrometric_state` for ASHRAE moist-air properties, comfort checks, and HVAC cooling/dehumidification coils, \
-`design_heat_exchanger` for epsilon-NTU/LMTD, `optimize_heatsink` / `optimize_3d_heatsink_loop` / `push_heatsink_to_kreate` to design and auto-sync 3D heatsinks inside Kreate, \
-and `pull_kreate_and_solve` or `solve_3d_thermal` for 3D conduction + conjugate CFD + T^4 radiation + thermal stress analysis.";
+Use `fluid_state` for real-fluid properties, `solve_cycle` & `parametric_cycle_sweep` for 10 power/propulsion/heat-pump cycles, \
+`solve_3d_thermal`, `run_cfd_3d_navier_stokes`, `run_s2s_radiation`, `run_battery_thermal_runaway`, \
+`run_pareto_optimization`, `run_monte_carlo_uq`, `run_topology_optimization`, and `export_cae_artifacts` (VTK/FMI 2.0/PDF).";
 
 pub fn tools() -> Value {
     json!([
@@ -608,6 +617,109 @@ pub fn tools() -> Value {
                 }
             },
             "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "run_cfd_3d_navier_stokes",
+            "description": "Runs the true 3D Incompressible Navier-Stokes Chorin Projection solver with Boussinesq natural-convection buoyancy, 3D Pressure Poisson SSOR-PCG (div u = 0), fluid energy transport, and RK2 streamlines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "default": "CpuFinnedHeatsink" },
+                    "inlet_velocity_m_s": { "type": "number", "default": 1.8, "description": "0.0 for pure buoyancy-driven natural convection" },
+                    "enable_buoyancy": { "type": "boolean", "default": true },
+                    "axis": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY"], "default": "PosY" },
+                    "grid_resolution": { "type": "integer", "default": 24 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "run_s2s_radiation",
+            "description": "Computes Surface-to-Surface (S2S) ray-occluded view factors F_ij and solves the Gray-Diffuse Enclosure Radiosity linear system for a 3D thermal scene, plus optional PCB orthotropic k, busbar Joule heating, and JEDEC DELPHI CTM.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "default": "MultiChipPcb" },
+                    "grid_resolution": { "type": "integer", "default": 24 },
+                    "include_industry_extras": { "type": "boolean", "default": true }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "run_battery_thermal_runaway",
+            "description": "Simulates EV/ESS Li-Ion multi-cell thermal runaway Arrhenius propagation (UL 9540A / GB 38031) across stacked cells separated by thermal barrier pads (aerogel/mica/silicone) to check whether propagation is arrested.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "n_cells": { "type": "integer", "minimum": 3, "maximum": 10, "default": 5 },
+                    "barrier_thickness_mm": { "type": "number", "default": 2.0 },
+                    "barrier_k_w_m_k": { "type": "number", "default": 0.024 },
+                    "cooling_g_w_k": { "type": "number", "default": 1.8 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "run_pareto_optimization",
+            "description": "Runs NSGA-II multi-objective genetic optimization over finned heatsink design variables (fin count, height, thickness, air velocity) to discover the non-dominated Pareto frontier minimizing peak temperature, metal mass, and fan pressure drop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "heat_load_w": { "type": "number", "default": 75.0 },
+                    "max_temp_limit_c": { "type": "number", "default": 80.0 },
+                    "population_size": { "type": "integer", "default": 48 },
+                    "generations": { "type": "integer", "default": 28 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "run_monte_carlo_uq",
+            "description": "Performs Monte Carlo Uncertainty Quantification (3-sigma bounds, P50/P95/P99, Cpk, Pass Probability %) and +/-2-sigma Tornado sensitivity ranking across power, TIM resistance, airflow, conductivity, and ambient temperature tolerances.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "nominal_power_w": { "type": "number", "default": 65.0 },
+                    "nominal_r_theta_k_w": { "type": "number", "default": 0.62 },
+                    "nominal_r_tim_k_w": { "type": "number", "default": 0.14 },
+                    "target_max_temp_c": { "type": "number", "default": 85.0 },
+                    "n_samples": { "type": "integer", "default": 1000 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "run_topology_optimization",
+            "description": "Runs 3D SIMP (Solid Isotropic Material with Penalization, p=3) thermal compliance topology optimization with cone sensitivity filter and OC bisection, returning compliance reduction, peak temperature, and extracted 3D organic mesh stats.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "volume_fraction": { "type": "number", "default": 0.35 },
+                    "heat_load_w": { "type": "number", "default": 80.0 },
+                    "k_solid_w_m_k": { "type": "number", "default": 200.0 },
+                    "nx": { "type": "integer", "default": 12 },
+                    "ny": { "type": "integer", "default": 12 },
+                    "nz": { "type": "integer", "default": 6 }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "export_cae_artifacts",
+            "description": "Exports commercial CAE interoperability artifacts for a 3D thermal scene: ParaView Legacy VTK 3D volume (.vtk), FMI 2.0 Co-Simulation FMU (modelDescription.xml + C source), and/or Pure-Rust native Engineering Approval PDF report (.pdf).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "default": "CpuFinnedHeatsink" },
+                    "grid_resolution": { "type": "integer", "default": 24 },
+                    "vtk_path": { "type": "string", "description": "Optional output path for ParaView .vtk volume file" },
+                    "fmu_dir": { "type": "string", "description": "Optional output directory for FMI 2.0 modelDescription.xml & C FMU source" },
+                    "pdf_path": { "type": "string", "description": "Optional output path for native PDF 1.4 approval report" },
+                    "doc_number": { "type": "string", "default": "KT-2026-001" },
+                    "engineer_name": { "type": "string", "default": "Thermal Lead" }
+                }
+            }
         }
     ])
 }
@@ -2460,6 +2572,225 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             text_ok(serde_json::to_value(&chk).unwrap_or_default())
         }
+        "run_cfd_3d_navier_stokes" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let mut scene = ThermalScene3D::from_preset(preset);
+            scene.grid_resolution = args
+                .get("grid_resolution")
+                .and_then(Value::as_u64)
+                .unwrap_or(24) as usize;
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let mut cfg = Cfd3DConfig::default();
+            if let Some(v) = args.get("inlet_velocity_m_s").and_then(Value::as_f64) {
+                cfg.inlet_velocity_m_s = v.max(0.0);
+            }
+            if let Some(b) = args.get("enable_buoyancy").and_then(Value::as_bool) {
+                cfg.enable_buoyancy = b;
+            }
+            if let Some(ax) = args.get("axis").and_then(Value::as_str) {
+                cfg.axis = match ax {
+                    "PosX" => CfdFlowAxis::PosX,
+                    "NegX" => CfdFlowAxis::NegX,
+                    "NegY" => CfdFlowAxis::NegY,
+                    _ => CfdFlowAxis::PosY,
+                };
+            }
+            let cfd =
+                solve_cfd_3d_navier_stokes(&sol, &cfg).map_err(ProtocolOrToolErr::ToolFailed)?;
+            text_ok(json!({
+                "dims": cfd.dims,
+                "max_speed_m_s": cfd.max_speed_m_s,
+                "max_buoyancy_w_m_s": cfd.max_buoyancy_w_m_s,
+                "pressure_drop_pa": cfd.pressure_drop_pa,
+                "t_outlet_max_c": cfd.t_outlet_max_c,
+                "max_divergence": cfd.max_divergence,
+                "streamlines_count": cfd.streamlines.len()
+            }))
+        }
+        "run_s2s_radiation" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("MultiChipPcb")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "CpuFinnedHeatsink" => ThermalPreset3D::CpuFinnedHeatsink,
+                "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
+                _ => ThermalPreset3D::MultiChipPcb,
+            };
+            let mut scene = ThermalScene3D::from_preset(preset);
+            scene.grid_resolution = args
+                .get("grid_resolution")
+                .and_then(Value::as_u64)
+                .unwrap_or(24) as usize;
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let s2s = analyze_scene_s2s_radiation(&scene, &sol);
+            let extras = if args
+                .get("include_industry_extras")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                let pcb = compute_pcb_effective_k(&PcbViaSpec::default());
+                let joule = solve_joule_heating(&JouleHeatingSpec::default());
+                let delphi = extract_delphi_ctm(&scene, &sol);
+                Some(json!({
+                    "pcb_effective_k": pcb,
+                    "joule_heating": joule,
+                    "delphi_ctm": delphi
+                }))
+            } else {
+                None
+            };
+            text_ok(json!({
+                "s2s_radiation": s2s,
+                "industry_extras": extras
+            }))
+        }
+        "run_battery_thermal_runaway" => {
+            let mut cfg = BatteryRunawayConfig::default();
+            if let Some(n) = args.get("n_cells").and_then(Value::as_u64) {
+                cfg.n_cells = (n as usize).clamp(3, 10);
+            }
+            if let Some(t) = args.get("barrier_thickness_mm").and_then(Value::as_f64) {
+                cfg.barrier_thickness_mm = t.max(0.2);
+            }
+            if let Some(k) = args.get("barrier_k_w_m_k").and_then(Value::as_f64) {
+                cfg.barrier_k_w_m_k = k.max(0.005);
+            }
+            if let Some(g) = args.get("cooling_g_w_k").and_then(Value::as_f64) {
+                cfg.cooling_g_w_k = g.max(0.1);
+            }
+            let res = simulate_battery_thermal_runaway(&cfg);
+            text_ok(serde_json::to_value(&res).unwrap_or_default())
+        }
+        "run_pareto_optimization" => {
+            let mut cfg = ParetoOptConfig::default();
+            if let Some(q) = args.get("heat_load_w").and_then(Value::as_f64) {
+                cfg.heat_load_w = q.max(5.0);
+            }
+            if let Some(t) = args.get("max_temp_limit_c").and_then(Value::as_f64) {
+                cfg.max_temp_limit_c = t;
+            }
+            if let Some(p) = args.get("population_size").and_then(Value::as_u64) {
+                cfg.population_size = (p as usize).clamp(16, 120);
+            }
+            if let Some(g) = args.get("generations").and_then(Value::as_u64) {
+                cfg.generations = (g as usize).clamp(8, 80);
+            }
+            let res = run_pareto_optimization(&cfg);
+            text_ok(serde_json::to_value(&res).unwrap_or_default())
+        }
+        "run_monte_carlo_uq" => {
+            let mut cfg = MonteCarloUqConfig::default();
+            if let Some(v) = args.get("nominal_power_w").and_then(Value::as_f64) {
+                cfg.nominal_power_w = v;
+            }
+            if let Some(v) = args.get("nominal_r_theta_k_w").and_then(Value::as_f64) {
+                cfg.nominal_r_theta_k_w = v;
+            }
+            if let Some(v) = args.get("nominal_r_tim_k_w").and_then(Value::as_f64) {
+                cfg.nominal_r_tim_k_w = v;
+            }
+            if let Some(v) = args.get("target_max_temp_c").and_then(Value::as_f64) {
+                cfg.target_max_temp_c = v;
+            }
+            if let Some(n) = args.get("n_samples").and_then(Value::as_u64) {
+                cfg.n_samples = (n as usize).clamp(100, 10_000);
+            }
+            let res = run_monte_carlo_uq(&cfg);
+            text_ok(serde_json::to_value(&res).unwrap_or_default())
+        }
+        "run_topology_optimization" => {
+            let mut cfg = TopologyOptConfig::default();
+            if let Some(vf) = args.get("volume_fraction").and_then(Value::as_f64) {
+                cfg.volume_fraction = vf.clamp(0.15, 0.70);
+            }
+            if let Some(q) = args.get("heat_load_w").and_then(Value::as_f64) {
+                cfg.heat_load_w = q.max(5.0);
+            }
+            if let Some(k) = args.get("k_solid_w_m_k").and_then(Value::as_f64) {
+                cfg.k_solid_w_m_k = k.max(10.0);
+            }
+            let nx = args.get("nx").and_then(Value::as_u64).unwrap_or(12) as usize;
+            let ny = args.get("ny").and_then(Value::as_u64).unwrap_or(12) as usize;
+            let nz = args.get("nz").and_then(Value::as_u64).unwrap_or(6) as usize;
+            cfg.dims = [nx.clamp(6, 20), ny.clamp(6, 20), nz.clamp(4, 12)];
+            let res = run_thermal_topology_opt(&cfg).map_err(ProtocolOrToolErr::ToolFailed)?;
+            text_ok(json!({
+                "dims": res.dims,
+                "initial_compliance": res.initial_compliance,
+                "final_compliance": res.final_compliance,
+                "compliance_reduction_pct": res.compliance_reduction_pct,
+                "achieved_volume_fraction": res.achieved_volume_fraction,
+                "t_max_c": res.t_max_c,
+                "extracted_vertices": res.extracted_mesh.positions.len(),
+                "extracted_triangles": res.extracted_mesh.indices.len() / 3
+            }))
+        }
+        "export_cae_artifacts" => {
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let mut scene = ThermalScene3D::from_preset(preset);
+            scene.grid_resolution = args
+                .get("grid_resolution")
+                .and_then(Value::as_u64)
+                .unwrap_or(24) as usize;
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let mut exported = json!({
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "vtk_exported": Value::Null,
+                "fmu_exported": Value::Null,
+                "pdf_exported": Value::Null
+            });
+            if let Some(vtk) = args.get("vtk_path").and_then(Value::as_str) {
+                export_vtk_volume(&sol, Path::new(vtk)).map_err(ProtocolOrToolErr::ToolFailed)?;
+                exported["vtk_exported"] = json!(vtk);
+            }
+            if let Some(fmu_dir) = args.get("fmu_dir").and_then(Value::as_str) {
+                let rc = extract_rc_thermal_network(&scene, Some(&sol), 4)
+                    .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+                let (xml, c_src) = export_fmi2_model(&scene.title, &rc, Path::new(fmu_dir))
+                    .map_err(ProtocolOrToolErr::ToolFailed)?;
+                exported["fmu_exported"] = json!({ "xml": xml, "c_source": c_src });
+            }
+            if let Some(pdf) = args.get("pdf_path").and_then(Value::as_str) {
+                let doc = args
+                    .get("doc_number")
+                    .and_then(Value::as_str)
+                    .unwrap_or("KT-2026-001");
+                let eng = args
+                    .get("engineer_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Thermal Lead");
+                export_pdf_report(&scene, &sol, doc, eng, Path::new(pdf))
+                    .map_err(ProtocolOrToolErr::ToolFailed)?;
+                exported["pdf_exported"] = json!(pdf);
+            }
+            text_ok(exported)
+        }
         unknown => Err(ProtocolOrToolErr::UnknownTool(unknown.to_string())),
     }
 }
@@ -2485,7 +2816,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 30);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 37);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",
@@ -2671,5 +3002,69 @@ mod tests {
         assert_eq!(vv["result"]["isError"], false);
         let vv_txt = vv["result"]["content"][0]["text"].as_str().unwrap();
         assert!(vv_txt.contains("\"all_passed\": true"));
+
+        let pareto = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "run_pareto_optimization",
+                "arguments": { "population_size": 24, "generations": 12 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(pareto["result"]["isError"], false);
+        assert!(pareto["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pareto_front"));
+
+        let uq = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "run_monte_carlo_uq",
+                "arguments": { "n_samples": 400 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(uq["result"]["isError"], false);
+        assert!(uq["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pass_probability_pct"));
+
+        let bat_run = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "run_battery_thermal_runaway",
+                "arguments": { "n_cells": 5, "barrier_thickness_mm": 2.5, "barrier_k_w_m_k": 0.020 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(bat_run["result"]["isError"], false);
+        assert!(bat_run["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("propagation_arrested"));
+
+        let topo = handle_mcp_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "run_topology_optimization",
+                "arguments": { "nx": 8, "ny": 8, "nz": 4 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(topo["result"]["isError"], false);
+        assert!(topo["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("extracted_triangles"));
     }
 }

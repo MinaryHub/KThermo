@@ -14,7 +14,7 @@ use crate::materials::SolidMaterialId;
 use crate::mesh3d::{BatteryColdplateSpec, ThermalScene3D};
 use crate::ColormapKind;
 
-pub const PROJECT_SCHEMA_VERSION: u32 = 1;
+pub const PROJECT_SCHEMA_VERSION: u32 = 2;
 
 /// Per-object thermal properties assigned to a Kreate 3D CAD object by name (persisted across live syncs).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,7 +62,10 @@ pub fn save_project(path: &Path, project: &KThermoProject) -> anyhow::Result<()>
         }
     }
     let json = serde_json::to_string_pretty(project)?;
-    std::fs::write(path, json)?;
+    // Crash-safe atomic temp write + rename
+    let tmp = path.with_extension("kthermo.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -70,6 +73,32 @@ pub fn load_project(path: &Path) -> anyhow::Result<KThermoProject> {
     let text = std::fs::read_to_string(path)?;
     let proj: KThermoProject = serde_json::from_str(&text)?;
     Ok(proj)
+}
+
+/// Returns the default crash-recovery autosave path (`~/.kthermo/autosave.kthermo`).
+pub fn autosave_path() -> std::path::PathBuf {
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(".kthermo").join("autosave.kthermo")
+}
+
+/// Atomically writes the current workspace state to the crash-recovery autosave slot.
+pub fn write_autosave(project: &KThermoProject) -> anyhow::Result<std::path::PathBuf> {
+    let p = autosave_path();
+    save_project(&p, project)?;
+    Ok(p)
+}
+
+/// Loads the crash-recovery autosave if present and valid.
+pub fn load_autosave() -> Option<KThermoProject> {
+    let p = autosave_path();
+    if p.exists() {
+        load_project(&p).ok()
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

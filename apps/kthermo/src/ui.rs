@@ -82,8 +82,12 @@ use crate::plots::{
     draw_psychrometric_chart, draw_transient_curve, DiagramKind,
 };
 use crate::renderer3d::{
-    pick_surface_point_ex, CameraViewPreset, FieldMode3D, FlowVizSettings, OrbitCamera,
-    PickedSurfacePoint, SliceAxis,
+    pick_body_face, pick_surface_point_ex, CameraViewPreset, FieldMode3D, FlowVizSettings,
+    OrbitCamera, PickedSurfacePoint, SliceAxis,
+};
+use crate::ui_commercial::{
+    draw_3d_commercial_toolbar_extras, draw_commercial_cae_tab, draw_picked_face_bc_bar,
+    CommercialCaeState,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +199,7 @@ pub struct AppState {
     pub flow_dirty_gpu: bool,
     pub flow_anim_time: f32,
     pub last_flow_tick: Option<Instant>,
+    pub cae: CommercialCaeState,
     pub transient_frame_idx: Option<usize>,
     pub transient_playing: bool,
     pub transient_play_speed: f32,
@@ -359,6 +364,7 @@ impl Default for AppState {
             flow_dirty_gpu: false,
             flow_anim_time: 0.35,
             last_flow_tick: None,
+            cae: CommercialCaeState::default(),
             transient_frame_idx: None,
             transient_playing: false,
             transient_play_speed: 1.0,
@@ -1638,6 +1644,7 @@ pub fn draw_app_ui(
                         WorkspaceTab::Cycles,
                         WorkspaceTab::PropsAndHx,
                         WorkspaceTab::KreateMcp,
+                        WorkspaceTab::CommercialCae,
                     ] {
                         let selected = state.tab == t;
                         let btn = egui::Button::new(
@@ -1870,11 +1877,12 @@ pub fn draw_app_ui(
                     }),
             )
             .show(root_ui, |ui| {
-                ui.columns(4, |cols| {
+                ui.columns(5, |cols| {
                     let tabs = [
                         (WorkspaceTab::Thermal3D, "3D"),
                         (WorkspaceTab::Cycles, "T-s"),
                         (WorkspaceTab::PropsAndHx, "HX"),
+                        (WorkspaceTab::CommercialCae, "CAE"),
                         (WorkspaceTab::KreateMcp, "CAD"),
                     ];
                     for (i, (t, badge)) in tabs.into_iter().enumerate() {
@@ -1897,7 +1905,7 @@ pub fn draw_app_ui(
                             };
                             let btn = egui::Button::new(
                                 RichText::new(format!("{}\n{}", badge, t.short_label(state.lang)))
-                                    .size(11.0)
+                                    .size(10.5)
                                     .strong()
                                     .color(fg),
                             )
@@ -1908,7 +1916,7 @@ pub fn draw_app_ui(
                                 Stroke::NONE
                             })
                             .corner_radius(8.0)
-                            .min_size(Vec2::new(ui.available_width() - 4.0, 44.0));
+                            .min_size(Vec2::new(ui.available_width() - 3.0, 44.0));
                             if ui.add(btn).clicked() {
                                 state.tab = t;
                                 state.mobile_menu_open = false;
@@ -1966,6 +1974,11 @@ pub fn draw_app_ui(
         WorkspaceTab::PropsAndHx => {
             egui::CentralPanel::default().show(root_ui, |ui| {
                 draw_props_and_hx_tab(ui, state, is_compact);
+            });
+        }
+        WorkspaceTab::CommercialCae => {
+            egui::CentralPanel::default().show(root_ui, |ui| {
+                draw_commercial_cae_tab(ui, state);
             });
         }
         WorkspaceTab::KreateMcp => {
@@ -4958,6 +4971,8 @@ fn draw_thermal_3d_tab(
                                 state.mesh_dirty_gpu = true;
                             }
                         }
+
+                        draw_3d_commercial_toolbar_extras(ui, state, lang);
                     });
 
                     // Row 3 (Contextual): Flow Visualization Controls (Particle Advection, Density, Width, Speed)
@@ -5097,6 +5112,8 @@ fn draw_thermal_3d_tab(
                 });
             } // end if !is_mobile desktop toolbar
 
+            draw_picked_face_bc_bar(ui, state, lang);
+
             // Compact Viewport Transient Timeline & CFD Telemetry Strip
             if let Some(ref sol) = state.solution_3d.clone() {
                 let has_trans = sol.transient_frames.len() >= 2;
@@ -5193,22 +5210,33 @@ fn draw_thermal_3d_tab(
             // v0.8.0 Clip-Plane & Display-Mesh Aware 3D Surface Ray-Picking (Click / Mobile Probe + Live Hover Tooltip)
             let do_pick = resp.clicked() || (probe_drag_mode && resp.dragged_by(egui::PointerButton::Primary));
             if do_pick {
-                if let (Some(pos), Some(ref sol)) = (resp.interact_pointer_pos(), &state.solution_3d)
-                {
+                if let Some(pos) = resp.interact_pointer_pos() {
                     let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
                     let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                     let aspect = rect.width().max(1.0) / rect.height().max(1.0);
-                    state.picked_point = pick_surface_point_ex(
-                        &state.camera,
-                        aspect,
-                        nx,
-                        ny,
-                        sol,
-                        state.cached_display_mesh.as_ref(),
-                        state.transient_frame_idx,
-                        state.slice_axis,
-                        state.slice_frac,
-                    );
+                    if state.cae.face_pick_mode && resp.clicked() {
+                        state.cae.picked_face =
+                            pick_body_face(&state.camera, aspect, nx, ny, &state.scene_3d);
+                        if let Some(ref pf) = state.cae.picked_face {
+                            state.status_toast = format!(
+                                "면 선택 완료: {} ({:?})",
+                                pf.body_name, pf.face_side
+                            );
+                        }
+                    }
+                    if let Some(ref sol) = state.solution_3d {
+                        state.picked_point = pick_surface_point_ex(
+                            &state.camera,
+                            aspect,
+                            nx,
+                            ny,
+                            sol,
+                            state.cached_display_mesh.as_ref(),
+                            state.transient_frame_idx,
+                            state.slice_axis,
+                            state.slice_frac,
+                        );
+                    }
                 }
             } else if !is_mobile && resp.hovered() && !resp.dragged() {
                 if let (Some(pos), Some(ref sol)) = (resp.hover_pos(), &state.solution_3d) {
@@ -5255,6 +5283,7 @@ fn draw_thermal_3d_tab(
                 FieldMode3D::Temperature => "°C",
                 FieldMode3D::HeatFlux => "",
                 FieldMode3D::ThermalStress => "MPa",
+                FieldMode3D::DeltaT => "ΔT°C",
             };
             draw_colorbar_overlay(
                 ui.painter(),
@@ -5484,11 +5513,12 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                 .inner_margin(egui::Margin::symmetric(6, 4))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        // Cycle Field Mode (Temp -> Flux -> Stress)
+                        // Cycle Field Mode (Temp -> Flux -> Stress -> ΔT)
                         let field_lbl = match state.field_mode {
                             FieldMode3D::Temperature => lang.pick("온도", "Temp"),
                             FieldMode3D::HeatFlux => lang.pick("열유속", "Flux"),
                             FieldMode3D::ThermalStress => lang.pick("응력", "Stress"),
+                            FieldMode3D::DeltaT => "ΔT",
                         };
                         if ui
                             .add(
@@ -5506,7 +5536,14 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                             state.field_mode = match state.field_mode {
                                 FieldMode3D::Temperature => FieldMode3D::HeatFlux,
                                 FieldMode3D::HeatFlux => FieldMode3D::ThermalStress,
-                                FieldMode3D::ThermalStress => FieldMode3D::Temperature,
+                                FieldMode3D::ThermalStress => {
+                                    if state.cae.baseline_solution.is_some() {
+                                        FieldMode3D::DeltaT
+                                    } else {
+                                        FieldMode3D::Temperature
+                                    }
+                                }
+                                FieldMode3D::DeltaT => FieldMode3D::Temperature,
                             };
                             state.mesh_dirty_gpu = true;
                         }

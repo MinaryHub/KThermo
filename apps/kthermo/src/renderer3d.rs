@@ -17,6 +17,7 @@ pub enum FieldMode3D {
     Temperature,
     HeatFlux,
     ThermalStress,
+    DeltaT,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +329,92 @@ pub fn pick_surface_point_ex(
     best_hit
 }
 
+/// Result of directly clicking a 3D body face in the viewport for interactive Boundary Condition assignment.
+#[derive(Clone, Debug)]
+pub struct PickedBodyFace {
+    pub body_idx: usize,
+    pub body_name: String,
+    pub face_side: kthermo_core::mesh3d::FaceSide,
+    pub pos_m: [f32; 3],
+}
+
+/// Ray-casts against all individual bodies in `scene` and identifies the exact clicked `(body_idx, FaceSide)`.
+pub fn pick_body_face(
+    camera: &OrbitCamera,
+    aspect: f32,
+    nx: f32,
+    ny: f32,
+    scene: &kthermo_core::mesh3d::ThermalScene3D,
+) -> Option<PickedBodyFace> {
+    let (ray_o, ray_d) = camera.screen_ray(aspect, nx, ny);
+    let mut best_t = f32::INFINITY;
+    let mut best: Option<PickedBodyFace> = None;
+
+    for (bi, body) in scene.bodies.iter().enumerate() {
+        let mesh = &body.mesh;
+        for &[i0, i1, i2] in &mesh.indices {
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                mesh.positions.get(i0 as usize),
+                mesh.positions.get(i1 as usize),
+                mesh.positions.get(i2 as usize),
+            ) else {
+                continue;
+            };
+            let v0 = Vec3::from_array(p0);
+            let v1 = Vec3::from_array(p1);
+            let v2 = Vec3::from_array(p2);
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let pvec = ray_d.cross(e2);
+            let det = e1.dot(pvec);
+            if det.abs() < 1e-10 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let tvec = ray_o - v0;
+            let u = tvec.dot(pvec) * inv_det;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let qvec = tvec.cross(e1);
+            let v = ray_d.dot(qvec) * inv_det;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = e2.dot(qvec) * inv_det;
+            if t > 1e-5 && t < best_t {
+                best_t = t;
+                let n = e1.cross(e2).normalize_or_zero();
+                let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
+                let face_side = if ax >= ay && ax >= az {
+                    if n.x >= 0.0 {
+                        kthermo_core::mesh3d::FaceSide::PosX
+                    } else {
+                        kthermo_core::mesh3d::FaceSide::NegX
+                    }
+                } else if ay >= ax && ay >= az {
+                    if n.y >= 0.0 {
+                        kthermo_core::mesh3d::FaceSide::PosY
+                    } else {
+                        kthermo_core::mesh3d::FaceSide::NegY
+                    }
+                } else if n.z >= 0.0 {
+                    kthermo_core::mesh3d::FaceSide::PosZ
+                } else {
+                    kthermo_core::mesh3d::FaceSide::NegZ
+                };
+                best = Some(PickedBodyFace {
+                    body_idx: bi,
+                    body_name: body.name.clone(),
+                    face_side,
+                    pos_m: (ray_o + ray_d * t).to_array(),
+                });
+            }
+        }
+    }
+    best
+}
+
 const SHADER_WGSL: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -632,6 +719,9 @@ pub struct ThermalRenderer3D {
     cfd_tube_icount: u32,
     flux_particle_vbuf: wgpu::Buffer,
     cfd_particle_vbuf: wgpu::Buffer,
+    iso_vbuf: Option<wgpu::Buffer>,
+    iso_ibuf: Option<wgpu::Buffer>,
+    iso_icount: u32,
     cached_flux_curves: Vec<CachedFlowCurve>,
     cached_cfd_curves: Vec<CachedFlowCurve>,
     flow_ext: f32,
@@ -1208,6 +1298,9 @@ impl ThermalRenderer3D {
             cfd_tube_icount: 0,
             flux_particle_vbuf,
             cfd_particle_vbuf,
+            iso_vbuf: None,
+            iso_ibuf: None,
+            iso_icount: 0,
             cached_flux_curves: Vec::new(),
             cached_cfd_curves: Vec::new(),
             flow_ext: 0.08,
@@ -1273,6 +1366,7 @@ impl ThermalRenderer3D {
             }
             FieldMode3D::HeatFlux => sol.vertex_flux_w_m2.clone(),
             FieldMode3D::ThermalStress => sol.vertex_stress_mpa.clone(),
+            FieldMode3D::DeltaT => vec![0.0; mesh.positions.len()],
         };
 
         // Keep color legend fixed across the full transient range during animation playback
@@ -1712,6 +1806,256 @@ impl ThermalRenderer3D {
         }
     }
 
+    /// Uploads (or clears) a watertight 3D Marching-Tetrahedra isosurface shell (`T == iso_temp_c`).
+    pub fn upload_isosurface(
+        &mut self,
+        device: &wgpu::Device,
+        mesh: Option<&kthermo_core::mesh3d::TriMesh>,
+        color: [f32; 3],
+    ) {
+        let Some(m) = mesh else {
+            self.iso_vbuf = None;
+            self.iso_ibuf = None;
+            self.iso_icount = 0;
+            return;
+        };
+        if m.positions.is_empty() || m.indices.is_empty() {
+            self.iso_vbuf = None;
+            self.iso_ibuf = None;
+            self.iso_icount = 0;
+            return;
+        }
+        let verts: Vec<ThermalVertex> = m
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, &pos)| ThermalVertex {
+                pos,
+                normal: m.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
+                color,
+                scalar_norm: 0.5,
+            })
+            .collect();
+        let flat: Vec<u32> = m.indices.iter().flatten().copied().collect();
+        self.iso_icount = flat.len() as u32;
+        self.iso_vbuf = Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kthermo isosurface vbuf"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+        );
+        self.iso_ibuf = Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kthermo isosurface ibuf"),
+                contents: bytemuck::cast_slice(&flat),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+        );
+    }
+
+    /// Uploads an A/B Baseline `ΔT` diverging Cool-Warm surface color map (`Blue = Cooled, Red = Heated`).
+    pub fn upload_ab_diff_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        sol: &ThermalSolution3D,
+        diff: &kthermo_core::post3d::AbDiffSummary,
+    ) {
+        let mesh = &sol.combined_mesh;
+        let max_abs = diff
+            .min_vertex_dt_c
+            .abs()
+            .max(diff.max_vertex_dt_c.abs())
+            .max(0.5);
+        self.scalar_range = (-max_abs, max_abs);
+        let verts: Vec<ThermalVertex> = mesh
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, &pos)| {
+                let dt = diff.vertex_delta_t_c.get(i).copied().unwrap_or(0.0);
+                let norm = ((dt + max_abs) / (2.0 * max_abs)).clamp(0.0, 1.0);
+                let col = ColormapKind::Coolwarm.sample(norm);
+                ThermalVertex {
+                    pos,
+                    normal: mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
+                    color: col,
+                    scalar_norm: norm,
+                }
+            })
+            .collect();
+        let flat: Vec<u32> = mesh.indices.iter().flatten().copied().collect();
+        self.index_count = flat.len() as u32;
+        if !verts.is_empty() && !flat.is_empty() {
+            self.vertex_buf = Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo ab diff vbuf"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            );
+            self.index_buf = Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo ab diff ibuf"),
+                    contents: bytemuck::cast_slice(&flat),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+            );
+        }
+    }
+
+    /// Uploads True 3D Navier-Stokes + Boussinesq Natural Convection streamlines directly into the
+    /// 8-sided streamtube & optical particle advection renderer!
+    pub fn upload_cfd_3d_streamlines(
+        &mut self,
+        device: &wgpu::Device,
+        cfd3d: &kthermo_core::cfd3d::Cfd3DSolution,
+        style: FlowVizSettings,
+    ) {
+        self.flow_style = style;
+        let mn = Vec3::from_array(cfd3d.grid_min);
+        let mx = Vec3::from_array(cfd3d.grid_max);
+        let ext = (mx - mn).max_element().max(0.04) * 0.72;
+        self.flow_ext = ext;
+
+        let mut cfd_verts: Vec<FlowVertex> = Vec::new();
+        let mut cfd_indices: Vec<u32> = Vec::new();
+        self.cached_cfd_curves.clear();
+
+        let thickness = style.thickness.clamp(0.45, 2.20);
+        let base_r = (ext * 0.0028 * thickness).max(0.00010);
+        let max_u = cfd3d.max_speed_m_s.max(0.05) as f32;
+        let mut t_lo = f32::INFINITY;
+        let mut t_hi = f32::NEG_INFINITY;
+        for sl in &cfd3d.streamlines {
+            for pt in &sl.points {
+                t_lo = t_lo.min(pt.t_fluid_k);
+                t_hi = t_hi.max(pt.t_fluid_k);
+            }
+        }
+        let dt_span = (t_hi - t_lo).abs().max(1.0);
+        let keep_frac = (style.density.clamp(0.35, 1.50) / 1.50).clamp(0.25, 1.0);
+        let selected = select_evenly_spaced(cfd3d.streamlines.len(), keep_frac, 6);
+
+        for (out_idx, sl_idx) in selected.into_iter().enumerate() {
+            let sl = &cfd3d.streamlines[sl_idx];
+            let mut u_mean = 0.0_f32;
+            let raw: Vec<StreamNode> = sl
+                .points
+                .iter()
+                .map(|pt| {
+                    let tf = ((pt.t_fluid_k - t_lo) / dt_span).clamp(0.0, 1.0);
+                    let uf = (pt.speed_m_s / max_u).clamp(0.0, 1.0);
+                    u_mean += uf;
+                    StreamNode {
+                        pos: Vec3::from_array(pt.pos),
+                        radius: base_r * (0.72 + 0.48 * uf),
+                        color: cfd_fluid_color(tf, uf),
+                        arc_norm: pt.arc_norm,
+                    }
+                })
+                .collect();
+            u_mean /= sl.points.len().max(1) as f32;
+            let smooth = chaikin_smooth_nodes(&raw, 3);
+            let total_len = polyline_length(&smooth);
+            let stations: &[f32] = if total_len < ext * 0.30 {
+                &[0.52]
+            } else if total_len < ext * 0.70 {
+                &[0.32, 0.72]
+            } else {
+                &[0.18, 0.50, 0.82]
+            };
+            let phase_off = (out_idx as f32 * 0.618_034).fract();
+            append_streamtube(
+                &smooth,
+                phase_off * 0.48,
+                stations,
+                &mut cfd_verts,
+                &mut cfd_indices,
+            );
+            self.cached_cfd_curves.push(CachedFlowCurve {
+                nodes: smooth,
+                total_len,
+                speed_scale: 0.70 + 0.80 * u_mean,
+                phase_offset: phase_off,
+            });
+        }
+
+        self.cfd_tube_icount = cfd_indices.len() as u32;
+        if !cfd_indices.is_empty() {
+            self.cfd_tube_vbuf = Some(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo 3d ns cfd vbuf"),
+                    contents: bytemuck::cast_slice(&cfd_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            ));
+            self.cfd_tube_ibuf = Some(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo 3d ns cfd ibuf"),
+                    contents: bytemuck::cast_slice(&cfd_indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                },
+            ));
+        }
+    }
+
+    /// Uploads a 3D SIMP Topology Optimization organic mesh for live 3D inspection in the viewport.
+    pub fn upload_topology_preview(
+        &mut self,
+        device: &wgpu::Device,
+        topo: &kthermo_core::topology_opt::TopologyOptResult,
+        colormap: ColormapKind,
+    ) {
+        let m = &topo.extracted_mesh;
+        if m.positions.is_empty() || m.indices.is_empty() {
+            return;
+        }
+        let (mn, mx) = m.bounds();
+        self.scene_bounds = (mn, mx);
+        let z_span = (mx[2] - mn[2]).max(1e-4);
+        let t_lo = topo.temps_c.iter().copied().fold(f32::INFINITY, f32::min);
+        let t_hi = topo
+            .temps_c
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max)
+            .max(t_lo + 1.0);
+        self.scalar_range = (t_lo, t_hi);
+
+        let verts: Vec<ThermalVertex> = m
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, &pos)| {
+                // Bottom heat source = hot (1.0) -> Top cold sink perimeter = cool (0.0)
+                let norm = (1.0 - (pos[2] - mn[2]) / z_span).clamp(0.0, 1.0);
+                ThermalVertex {
+                    pos,
+                    normal: m.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
+                    color: colormap.sample(norm),
+                    scalar_norm: norm,
+                }
+            })
+            .collect();
+        let flat: Vec<u32> = m.indices.iter().flatten().copied().collect();
+        self.index_count = flat.len() as u32;
+        self.vertex_buf = Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kthermo topo vbuf"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+        );
+        self.index_buf = Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kthermo topo ibuf"),
+                contents: bytemuck::cast_slice(&flat),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
@@ -1954,6 +2298,16 @@ impl ThermalRenderer3D {
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..self.index_count, 0, 0..1);
+            }
+        }
+
+        // Optional 3D Temperature Isosurface Shell (Marching Tetrahedra)
+        if let (Some(ivbuf), Some(iibuf)) = (&self.iso_vbuf, &self.iso_ibuf) {
+            if self.iso_icount > 0 {
+                pass.set_pipeline(&self.xray_mesh_pipeline);
+                pass.set_vertex_buffer(0, ivbuf.slice(..));
+                pass.set_index_buffer(iibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.iso_icount, 0, 0..1);
             }
         }
 

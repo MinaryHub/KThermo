@@ -30,15 +30,17 @@ pub enum WorkspaceTab {
     Cycles,
     PropsAndHx,
     KreateMcp,
+    CommercialCae,
 }
 
 impl WorkspaceTab {
     pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Thermal3D => lang.pick("3D 열전달 · 방열", "3D Thermal FEA"),
-            Self::Cycles => lang.pick("열역학 사이클 · 선도", "Thermo Cycles"),
-            Self::PropsAndHx => lang.pick("상태량 · 열교환기", "EOS & Heat Exchanger"),
-            Self::KreateMcp => lang.pick("Kreate · MCP 연동", "Kreate & MCP Hub"),
+            Self::Thermal3D => lang.pick("3D 열전달", "3D Thermal"),
+            Self::Cycles => lang.pick("사이클 · 선도", "Cycles"),
+            Self::PropsAndHx => lang.pick("물성 · 열교환기", "EOS & HX"),
+            Self::KreateMcp => lang.pick("Kreate · MCP", "Kreate & MCP"),
+            Self::CommercialCae => lang.pick("상용 CAE · 최적화", "Enterprise CAE"),
         }
     }
 
@@ -48,6 +50,7 @@ impl WorkspaceTab {
             Self::Cycles => lang.pick("사이클", "Cycles"),
             Self::PropsAndHx => lang.pick("물성·HX", "Props"),
             Self::KreateMcp => lang.pick("Kreate", "Kreate"),
+            Self::CommercialCae => lang.pick("CAE·최적", "CAE Opt"),
         }
     }
 }

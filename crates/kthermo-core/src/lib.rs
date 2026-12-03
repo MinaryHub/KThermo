@@ -2,20 +2,28 @@
 
 pub mod benchmarks;
 pub mod cad_step_iges;
+pub mod cfd3d;
 pub mod cfd_channel;
 pub mod cycles;
 pub mod doe;
+pub mod export_cae;
 pub mod flow_network;
 pub mod fluids;
 pub mod hx;
+pub mod industry_physics;
 pub mod jedec;
 pub mod materials;
 pub mod mesh3d;
+pub mod optimize_uq;
+pub mod post3d;
 pub mod project;
 pub mod psychrometrics;
+pub mod radiation_s2s;
 pub mod reliability;
 pub mod report;
 pub mod solver3d;
+pub mod solver_accel;
+pub mod topology_opt;
 pub mod updater;
 
 use serde::{Deserialize, Serialize};
