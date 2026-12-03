@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use egui::{Color32, RichText, ScrollArea, Sense, Slider, Stroke, Ui, Vec2};
@@ -39,7 +41,7 @@ use kthermo_core::mesh3d::export_thermal_glb;
 use kthermo_core::mesh3d::{
     import_cad_assembly_with_unit, BatteryColdplateSpec, BodyPart, CadLengthUnit, FaceBoundaryKind,
     FaceBoundaryPatch, FaceSide, HeatLoadProfile, ThermalPreset3D, ThermalProbe, ThermalScene3D,
-    VolumeShape,
+    TriMesh, VolumeShape,
 };
 #[cfg(not(target_os = "android"))]
 use kthermo_core::project::{load_project, save_project};
@@ -55,7 +57,8 @@ use kthermo_core::reliability::{
 use kthermo_core::report::export_thermal_csv;
 use kthermo_core::solver3d::{
     closed_loop_heatsink_optimize, run_mesh_convergence_study, sample_line_profile,
-    solve_thermal_3d, AuditVerdict, MeshConvergenceStudy, ThermalSolution3D,
+    solve_thermal_3d, solve_thermal_3d_with_progress, AuditVerdict, MeshConvergenceStudy,
+    ThermalSolution3D,
 };
 use kthermo_core::ColormapKind;
 use kthermo_kreate::ai_connect::{locate_sibling_mcp_binary, AiClientApp, ConnectStatus};
@@ -74,7 +77,8 @@ use crate::plots::{
     draw_psychrometric_chart, draw_transient_curve, DiagramKind,
 };
 use crate::renderer3d::{
-    pick_surface_point, FieldMode3D, OrbitCamera, PickedSurfacePoint, SliceAxis,
+    pick_surface_point_ex, CameraViewPreset, FieldMode3D, OrbitCamera, PickedSurfacePoint,
+    SliceAxis,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,10 +90,37 @@ pub enum FlashPairUi {
     TX,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sidebar3DTab {
+    Geometry,
+    Boundary,
+    Analysis,
+    Verify,
+}
+
+pub enum AsyncJobOutput {
+    Thermal3D(Result<Box<ThermalSolution3D>, String>),
+    MeshConvergence(Result<MeshConvergenceStudy, String>),
+    DoeMatrix(Result<DoeMatrixResult, String>),
+    RcNetwork(Result<ThermalRcNetwork, String>),
+    VvBenchmarks(Result<BenchmarkSuiteResult, String>),
+}
+
+pub struct ActiveAsyncJob {
+    pub label_ko: String,
+    pub label_en: String,
+    pub progress_pct: Arc<AtomicU8>,
+    pub stage_text: Arc<Mutex<String>>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub rx: mpsc::Receiver<AsyncJobOutput>,
+    pub started_at: Instant,
+}
+
 pub struct AppState {
     pub lang: Lang,
     pub ux_level: UxLevel,
     pub tab: WorkspaceTab,
+    pub sidebar_3d_tab: Sidebar3DTab,
     pub ui_scale: f32,
     pub mobile_drawer_open: bool,
 
@@ -107,6 +138,15 @@ pub struct AppState {
     pub slice_axis: SliceAxis,
     pub slice_frac: f32,
     pub show_isotherms: bool,
+    pub show_wireframe: bool,
+    pub xray_mode: bool,
+    pub explode_factor: f32,
+    pub hidden_bodies: Vec<bool>,
+    pub lock_color_range: bool,
+    pub manual_color_min: f32,
+    pub manual_color_max: f32,
+    pub cached_display_mesh: Option<TriMesh>,
+    pub hover_point: Option<PickedSurfacePoint>,
     pub show_flux_arrows: bool,
     pub show_cfd_arrows: bool,
     pub transient_frame_idx: Option<usize>,
@@ -115,6 +155,11 @@ pub struct AppState {
     pub transient_accum_s: f64,
     pub last_anim_instant: Option<Instant>,
     pub pending_html_report_path: Option<PathBuf>,
+
+    // Async background solver & Undo/Redo history (v0.8.0)
+    pub active_job: Option<ActiveAsyncJob>,
+    pub undo_stack: Vec<ThermalScene3D>,
+    pub redo_stack: Vec<ThermalScene3D>,
 
     // Face BC builder UI state
     pub new_bc_side: FaceSide,
@@ -192,11 +237,15 @@ impl Default for AppState {
         let heatsink_params = HeatsinkParams::default();
         let battery_spec = BatteryColdplateSpec::default();
         let scene_3d = ThermalScene3D::from_heatsink(&heatsink_params);
+        let hidden_bodies = vec![false; scene_3d.bodies.len()];
         let solution_3d = solve_thermal_3d(&scene_3d).ok();
         let mut camera = OrbitCamera::default();
-        if let Some(ref sol) = solution_3d {
+        let (init_min_c, init_max_c) = if let Some(ref sol) = solution_3d {
             camera.fit_bounds(sol.grid_min, sol.grid_max);
-        }
+            ((sol.t_min_k - 273.15) as f32, (sol.t_max_k - 273.15) as f32)
+        } else {
+            (25.0, 85.0)
+        };
 
         let cycle_cfg = CycleConfig::preset(CycleKind::Rankine);
         let cycle_result = solve_cycle(&cycle_cfg).ok();
@@ -218,6 +267,7 @@ impl Default for AppState {
             lang: Lang::Ko,
             ux_level: UxLevel::Beginner,
             tab: WorkspaceTab::Thermal3D,
+            sidebar_3d_tab: Sidebar3DTab::Geometry,
             ui_scale: 1.0,
             mobile_drawer_open: true,
             active_preset_3d: ThermalPreset3D::CpuFinnedHeatsink,
@@ -233,6 +283,15 @@ impl Default for AppState {
             slice_axis: SliceAxis::None,
             slice_frac: 0.55,
             show_isotherms: true,
+            show_wireframe: false,
+            xray_mode: false,
+            explode_factor: 0.0,
+            hidden_bodies,
+            lock_color_range: false,
+            manual_color_min: init_min_c,
+            manual_color_max: init_max_c,
+            cached_display_mesh: None,
+            hover_point: None,
             show_flux_arrows: false,
             show_cfd_arrows: true,
             transient_frame_idx: None,
@@ -241,6 +300,9 @@ impl Default for AppState {
             transient_accum_s: 0.0,
             last_anim_instant: None,
             pending_html_report_path: None,
+            active_job: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             new_bc_side: FaceSide::PosZ,
             new_bc_kind_idx: 0,
             new_bc_value: 5_000.0,
@@ -467,25 +529,346 @@ impl AppState {
         true
     }
 
+    pub fn sync_hidden_bodies_len(&mut self) {
+        self.hidden_bodies.resize(self.scene_3d.bodies.len(), false);
+    }
+
+    pub fn push_undo_snapshot(&mut self) {
+        if self.undo_stack.len() >= 25 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.scene_3d.clone());
+        self.redo_stack.clear();
+    }
+
+    pub fn undo_3d(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.scene_3d.clone());
+            self.scene_3d = prev;
+            self.sync_hidden_bodies_len();
+            self.start_3d_solver_async();
+            self.status_toast = self
+                .lang
+                .pick("실행 취소(Undo) 적용", "Undid last 3D scene change")
+                .into();
+        }
+    }
+
+    pub fn redo_3d(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.scene_3d.clone());
+            self.scene_3d = next;
+            self.sync_hidden_bodies_len();
+            self.start_3d_solver_async();
+            self.status_toast = self
+                .lang
+                .pick("다시 실행(Redo) 적용", "Redid 3D scene change")
+                .into();
+        }
+    }
+
+    pub fn cancel_active_job(&mut self) {
+        if let Some(ref job) = self.active_job {
+            job.cancel_flag.store(true, Ordering::Relaxed);
+            self.status_toast = self
+                .lang
+                .pick(
+                    "해석 중단 요청 전송됨...",
+                    "Cancelling active solver job...",
+                )
+                .into();
+        }
+    }
+
+    fn apply_3d_solution(&mut self, sol: ThermalSolution3D) {
+        if sol.transient_frames.len() >= 2 {
+            self.transient_frame_idx = Some(sol.transient_frames.len() - 1);
+        } else {
+            self.transient_frame_idx = None;
+            self.transient_playing = false;
+        }
+        if !self.lock_color_range {
+            self.manual_color_min = (sol.t_min_k - 273.15) as f32;
+            self.manual_color_max = (sol.t_max_k - 273.15) as f32;
+        }
+        self.status_toast = if self.lang == Lang::Ko {
+            sol.diagnosis_ko.clone()
+        } else {
+            sol.diagnosis_en.clone()
+        };
+        self.solution_3d = Some(sol);
+        self.sync_hidden_bodies_len();
+        self.mesh_dirty_gpu = true;
+    }
+
+    /// Synchronous 3D solve (used for MCP live bridge & headless showcase).
     pub fn run_3d_solver(&mut self) {
         match solve_thermal_3d(&self.scene_3d) {
-            Ok(sol) => {
-                if sol.transient_frames.len() >= 2 {
-                    self.transient_frame_idx = Some(sol.transient_frames.len() - 1);
-                } else {
-                    self.transient_frame_idx = None;
-                    self.transient_playing = false;
-                }
-                self.status_toast = if self.lang == Lang::Ko {
-                    sol.diagnosis_ko.clone()
-                } else {
-                    sol.diagnosis_en.clone()
-                };
-                self.solution_3d = Some(sol);
-                self.mesh_dirty_gpu = true;
-            }
+            Ok(sol) => self.apply_3d_solution(sol),
             Err(e) => {
                 self.status_toast = format!("3D 해석 오류: {e}");
+            }
+        }
+    }
+
+    /// Non-blocking background 3D FVM/CFD/Transient solver with live progress & cancel support.
+    pub fn start_3d_solver_async(&mut self) {
+        if let Some(ref prev) = self.active_job {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        let scene = self.scene_3d.clone();
+        let progress_pct = Arc::new(AtomicU8::new(2));
+        let stage_text = Arc::new(Mutex::new("3D FVM 솔버 시작 중...".to_string()));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let p_cl = Arc::clone(&progress_pct);
+        let s_cl = Arc::clone(&stage_text);
+        let c_cl = Arc::clone(&cancel_flag);
+        std::thread::spawn(move || {
+            let res = solve_thermal_3d_with_progress(&scene, Some(c_cl.as_ref()), &|pct, msg| {
+                p_cl.store(pct, Ordering::Relaxed);
+                if let Ok(mut guard) = s_cl.lock() {
+                    *guard = msg.to_string();
+                }
+            })
+            .map(Box::new)
+            .map_err(|e| e.to_string());
+            let _ = tx.send(AsyncJobOutput::Thermal3D(res));
+        });
+
+        self.active_job = Some(ActiveAsyncJob {
+            label_ko: "3D 열해석 실행 중".into(),
+            label_en: "Solving 3D Thermal Field".into(),
+            progress_pct,
+            stage_text,
+            cancel_flag,
+            rx,
+            started_at: Instant::now(),
+        });
+    }
+
+    pub fn start_mesh_convergence_async(&mut self) {
+        if let Some(ref prev) = self.active_job {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        let scene = self.scene_3d.clone();
+        let progress_pct = Arc::new(AtomicU8::new(10));
+        let stage_text = Arc::new(Mutex::new(
+            "ASME V&V 20 격자 수렴성 (20/30/42) 계산 중...".to_string(),
+        ));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let p_cl = Arc::clone(&progress_pct);
+        std::thread::spawn(move || {
+            let res = run_mesh_convergence_study(&scene, &[20, 30, 42]).map_err(|e| e.to_string());
+            p_cl.store(100, Ordering::Relaxed);
+            let _ = tx.send(AsyncJobOutput::MeshConvergence(res));
+        });
+
+        self.active_job = Some(ActiveAsyncJob {
+            label_ko: "격자 수렴성 GCI 분석 중".into(),
+            label_en: "Running Mesh GCI Study".into(),
+            progress_pct,
+            stage_text,
+            cancel_flag,
+            rx,
+            started_at: Instant::now(),
+        });
+    }
+
+    pub fn start_doe_matrix_async(&mut self) {
+        if let Some(ref prev) = self.active_job {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        let scene = self.scene_3d.clone();
+        let template = self.doe_template;
+        let progress_pct = Arc::new(AtomicU8::new(12));
+        let stage_text = Arc::new(Mutex::new(
+            "병렬 DOE 파레토 매트릭스 실행 중...".to_string(),
+        ));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let p_cl = Arc::clone(&progress_pct);
+        std::thread::spawn(move || {
+            let scenarios = build_doe_template_scenarios(&scene, template);
+            let res = run_doe_matrix(&scene, template.label_en(), &scenarios, 22)
+                .map_err(|e| e.to_string());
+            p_cl.store(100, Ordering::Relaxed);
+            let _ = tx.send(AsyncJobOutput::DoeMatrix(res));
+        });
+
+        self.active_job = Some(ActiveAsyncJob {
+            label_ko: "다중 시나리오 DOE 병렬 해석 중".into(),
+            label_en: "Running Parallel DOE Matrix".into(),
+            progress_pct,
+            stage_text,
+            cancel_flag,
+            rx,
+            started_at: Instant::now(),
+        });
+    }
+
+    pub fn start_rc_network_async(&mut self) {
+        let Some(sol) = self.solution_3d.clone() else {
+            return;
+        };
+        if let Some(ref prev) = self.active_job {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        let scene = self.scene_3d.clone();
+        let progress_pct = Arc::new(AtomicU8::new(15));
+        let stage_text = Arc::new(Mutex::new(
+            "Foster/Cauer 4단 RC 열회로망 & SPICE 추출 중...".to_string(),
+        ));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let p_cl = Arc::clone(&progress_pct);
+        std::thread::spawn(move || {
+            let res = extract_rc_thermal_network(&scene, Some(&sol), 4).map_err(|e| e.to_string());
+            p_cl.store(100, Ordering::Relaxed);
+            let _ = tx.send(AsyncJobOutput::RcNetwork(res));
+        });
+
+        self.active_job = Some(ActiveAsyncJob {
+            label_ko: "Foster/Cauer RC 추출 중".into(),
+            label_en: "Extracting Foster/Cauer RC".into(),
+            progress_pct,
+            stage_text,
+            cancel_flag,
+            rx,
+            started_at: Instant::now(),
+        });
+    }
+
+    pub fn start_vv_benchmarks_async(&mut self) {
+        if let Some(ref prev) = self.active_job {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        let progress_pct = Arc::new(AtomicU8::new(15));
+        let stage_text = Arc::new(Mutex::new(
+            "NAFEMS / 해석해 V&V 4종 벤치마크 검증 중...".to_string(),
+        ));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        let p_cl = Arc::clone(&progress_pct);
+        std::thread::spawn(move || {
+            let res = run_vv_benchmarks().map_err(|e| e.to_string());
+            p_cl.store(100, Ordering::Relaxed);
+            let _ = tx.send(AsyncJobOutput::VvBenchmarks(res));
+        });
+
+        self.active_job = Some(ActiveAsyncJob {
+            label_ko: "NAFEMS V&V 4종 검증 중".into(),
+            label_en: "Running NAFEMS V&V Suite".into(),
+            progress_pct,
+            stage_text,
+            cancel_flag,
+            rx,
+            started_at: Instant::now(),
+        });
+    }
+
+    /// Polls any background solver job; returns `true` while a job is running or just finished (so UI redraws).
+    pub fn poll_async_job(&mut self) -> bool {
+        let Some(ref job) = self.active_job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(out) => {
+                let elapsed = job.started_at.elapsed().as_secs_f32();
+                self.active_job = None;
+                match out {
+                    AsyncJobOutput::Thermal3D(Ok(sol)) => {
+                        self.apply_3d_solution(*sol);
+                    }
+                    AsyncJobOutput::Thermal3D(Err(e)) => {
+                        self.status_toast = format!("3D 해석: {e}");
+                    }
+                    AsyncJobOutput::MeshConvergence(Ok(study)) => {
+                        self.status_toast = format!(
+                            "[GCI {elapsed:.1}s] {}",
+                            self.lang.pick(&study.summary_ko, &study.summary_en)
+                        );
+                        self.convergence_study = Some(study);
+                    }
+                    AsyncJobOutput::MeshConvergence(Err(e)) => {
+                        self.status_toast = format!("격자 수렴성 오류: {e}");
+                    }
+                    AsyncJobOutput::DoeMatrix(Ok(res)) => {
+                        self.status_toast = format!(
+                            "[DOE {elapsed:.1}s] {}",
+                            self.lang.pick(&res.summary_ko, &res.summary_en)
+                        );
+                        self.doe_result = Some(res);
+                    }
+                    AsyncJobOutput::DoeMatrix(Err(e)) => {
+                        self.status_toast = format!("DOE 오류: {e}");
+                    }
+                    AsyncJobOutput::RcNetwork(Ok(rc)) => {
+                        self.status_toast = format!(
+                            "[RC {elapsed:.1}s] {}",
+                            self.lang.pick(&rc.summary_ko, &rc.summary_en)
+                        );
+                        self.rc_network = Some(rc);
+                    }
+                    AsyncJobOutput::RcNetwork(Err(e)) => {
+                        self.status_toast = format!("RC 추출 오류: {e}");
+                    }
+                    AsyncJobOutput::VvBenchmarks(Ok(suite)) => {
+                        self.status_toast = format!(
+                            "[V&V {elapsed:.1}s] {}",
+                            self.lang.pick(&suite.summary_ko, &suite.summary_en)
+                        );
+                        self.vv_benchmarks = Some(suite);
+                    }
+                    AsyncJobOutput::VvBenchmarks(Err(e)) => {
+                        self.status_toast = format!("V&V 오류: {e}");
+                    }
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.active_job = None;
+                true
+            }
+        }
+    }
+
+    pub fn handle_dropped_file(&mut self, path: &std::path::Path) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "step" | "stp" | "iges" | "igs" | "stl" | "obj" => {
+                self.push_undo_snapshot();
+                self.load_mesh_file(path);
+                self.tab = WorkspaceTab::Thermal3D;
+                self.sidebar_3d_tab = Sidebar3DTab::Geometry;
+            }
+            #[cfg(not(target_os = "android"))]
+            "kthermo" | "json" => match load_project(path) {
+                Ok(proj) => {
+                    self.push_undo_snapshot();
+                    self.load_from_project(proj);
+                    self.status_toast = format!("프로젝트 로드 완료: {}", path.display());
+                }
+                Err(e) => {
+                    self.status_toast = format!("프로젝트 열기 실패: {e}");
+                }
+            },
+            _ => {
+                self.status_toast = format!(
+                    "지원하지 않는 파일 형식입니다 (.step/.iges/.stl/.obj/.kthermo 지원): {}",
+                    path.display()
+                );
             }
         }
     }
@@ -754,6 +1137,65 @@ pub fn draw_app_ui(
     let screen_rect = ctx.content_rect();
     let is_compact = screen_rect.width() < 860.0;
 
+    // v0.8.0: OS File Drag-and-Drop (.step/.iges/.stl/.obj/.kthermo)
+    let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect()
+    });
+    for path in dropped_paths {
+        state.handle_dropped_file(&path);
+    }
+
+    // v0.8.0: Global Keyboard Shortcuts (when not typing in a text field)
+    if !ctx.egui_wants_keyboard_input() {
+        let (f5, key_r, k1, k2, k3, k4, space, undo, redo) = ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            (
+                i.key_pressed(egui::Key::F5),
+                !cmd && i.key_pressed(egui::Key::R),
+                !cmd && i.key_pressed(egui::Key::Num1),
+                !cmd && i.key_pressed(egui::Key::Num2),
+                !cmd && i.key_pressed(egui::Key::Num3),
+                !cmd && i.key_pressed(egui::Key::Num4),
+                !cmd && i.key_pressed(egui::Key::Space),
+                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                (cmd && i.key_pressed(egui::Key::Y))
+                    || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
+            )
+        });
+        if undo {
+            state.undo_3d();
+        } else if redo {
+            state.redo_3d();
+        } else if state.tab == WorkspaceTab::Thermal3D {
+            if f5 {
+                state.start_3d_solver_async();
+            } else if key_r {
+                let (mn, mx) = state.scene_3d.bounds();
+                state.camera.fit_bounds(mn, mx);
+                state.camera.set_preset(CameraViewPreset::Iso);
+            } else if k1 {
+                state.camera.set_preset(CameraViewPreset::Iso);
+            } else if k2 {
+                state.camera.set_preset(CameraViewPreset::Top);
+            } else if k3 {
+                state.camera.set_preset(CameraViewPreset::Front);
+            } else if k4 {
+                state.camera.set_preset(CameraViewPreset::Right);
+            } else if space
+                && state
+                    .solution_3d
+                    .as_ref()
+                    .is_some_and(|s| s.transient_frames.len() >= 2)
+            {
+                state.transient_playing = !state.transient_playing;
+            }
+        }
+    }
+
     // --- Top Bar ---
     egui::Panel::top("kthermo_top_bar")
         .exact_size(if is_compact { 82.0 } else { 46.0 })
@@ -858,6 +1300,28 @@ pub fn draw_app_ui(
                         ctx.set_zoom_factor(state.ui_scale);
                     }
 
+                    // v0.8.0 Undo / Redo buttons
+                    if ui
+                        .add_enabled(
+                            !state.redo_stack.is_empty(),
+                            egui::Button::new(state.lang.pick("재실행", "Redo")).small(),
+                        )
+                        .on_hover_text(state.lang.pick("다시 실행 (Ctrl+Y)", "Redo (Ctrl+Y)"))
+                        .clicked()
+                    {
+                        state.redo_3d();
+                    }
+                    if ui
+                        .add_enabled(
+                            !state.undo_stack.is_empty(),
+                            egui::Button::new(state.lang.pick("취소", "Undo")).small(),
+                        )
+                        .on_hover_text(state.lang.pick("실행 취소 (Ctrl+Z)", "Undo (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        state.undo_3d();
+                    }
+
                     #[cfg(not(target_os = "android"))]
                     {
                         if ui
@@ -899,6 +1363,7 @@ pub fn draw_app_ui(
                                 match load_project(&path) {
                                     Ok(proj) => {
                                         let nm = proj.name.clone();
+                                        state.push_undo_snapshot();
                                         state.load_from_project(proj);
                                         state.status_toast = format!("프로젝트 불러오기 완료: {nm}");
                                     }
@@ -958,6 +1423,16 @@ pub fn draw_app_ui(
                     Color32::from_rgb(110, 231, 183)
                 };
                 ui.label(RichText::new(&state.status_toast).size(12.2).color(col));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(state.lang.pick(
+                            "F5:해석 | 1~4:뷰스냅 | R:리셋 | Ctrl+Z:실행취소 | CAD 드래그앤드롭 지원",
+                            "F5:Solve | 1-4:View | R:Reset | Ctrl+Z:Undo | Drop STEP/STL/IGES",
+                        ))
+                        .size(10.5)
+                        .color(Color32::from_rgb(120, 136, 160)),
+                    );
+                });
             });
         });
 
@@ -985,6 +1460,30 @@ pub fn draw_app_ui(
         }
     }
 
+    // Visual Drag-and-Drop hover banner
+    if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        egui::Area::new(egui::Id::new("dnd_overlay"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 235))
+                    .stroke(Stroke::new(2.0, Color32::from_rgb(56, 189, 248)))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(24, 16))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(state.lang.pick(
+                                "📂 여기에 파일을 놓아 불러오기 (.step / .iges / .stl / .obj / .kthermo)",
+                                "📂 Drop file to import (.step / .iges / .stl / .obj / .kthermo)",
+                            ))
+                            .size(15.0)
+                            .strong()
+                            .color(Color32::from_rgb(186, 230, 253)),
+                        );
+                    });
+            });
+    }
+
     desired_viewport_px
 }
 
@@ -1004,7 +1503,171 @@ fn draw_thermal_3d_tab(
             .default_size(if is_compact { 310.0 } else { 375.0 })
             .resizable(!is_compact)
             .show(root_ui, |ui| {
+                // v0.8.0 Pinned Live Thermal Verdict + Async Progress/Run Strip
+                if let Some(ref job) = state.active_job {
+                    let pct = job.progress_pct.load(Ordering::Relaxed);
+                    let stage = job
+                        .stage_text
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_default();
+                    let elapsed = job.started_at.elapsed().as_secs_f32();
+                    let mut cancel_clicked = false;
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(20, 32, 52))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "● {} ({elapsed:.1}s)",
+                                        lang.pick(&job.label_ko, &job.label_en)
+                                    ))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(lang.pick("× 중단", "× Cancel"))
+                                                        .size(11.0)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(185, 28, 28))
+                                                .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            cancel_clicked = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add(
+                                egui::ProgressBar::new(pct as f32 / 100.0)
+                                    .text(format!("{pct}% · {stage}"))
+                                    .animate(true),
+                            );
+                        });
+                    if cancel_clicked {
+                        state.cancel_active_job();
+                    }
+                } else {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(22, 28, 40))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(46, 58, 82)))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(ref sol) = state.solution_3d {
+                                    let (badge_col, badge_txt) = match sol.spec_audit.overall {
+                                        AuditVerdict::Pass => {
+                                            (Color32::from_rgb(74, 222, 128), "● PASS")
+                                        }
+                                        AuditVerdict::Marginal => {
+                                            (Color32::from_rgb(251, 191, 36), "▲ MARGINAL")
+                                        }
+                                        AuditVerdict::Fail => {
+                                            (Color32::from_rgb(248, 113, 113), "× FAIL")
+                                        }
+                                    };
+                                    ui.label(
+                                        RichText::new(badge_txt)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(badge_col),
+                                    );
+                                    let rth_txt = sol
+                                        .r_theta_ja_k_w
+                                        .map(|r| format!("{r:.2}"))
+                                        .unwrap_or_else(|| "-".into());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Tmax {:.1}°C · Rθ {rth_txt}",
+                                            sol.t_max_k - 273.15
+                                        ))
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(Color32::from_rgb(226, 232, 240)),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(lang.pick("▶ 해석", "▶ Solve"))
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(Color32::from_rgb(218, 98, 38))
+                                                .small(),
+                                            )
+                                            .on_hover_text(lang.pick(
+                                                "백그라운드 비동기 3D 열해석 실행 (단축키 F5)",
+                                                "Run non-blocking 3D thermal solver (F5)",
+                                            ))
+                                            .clicked()
+                                        {
+                                            state.start_3d_solver_async();
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+
+                ui.add_space(4.0);
+                // v0.8.0 4-Tab Workflow Navigation Bar
+                ui.columns(4, |cols| {
+                    for (ci, (st_tab, ko, en)) in [
+                        (Sidebar3DTab::Geometry, "1. 형상", "1. Geom"),
+                        (Sidebar3DTab::Boundary, "2. 경계", "2. BCs"),
+                        (Sidebar3DTab::Analysis, "3. 해석", "3. Solve"),
+                        (Sidebar3DTab::Verify, "4. 검증", "4. V&V"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let active = state.sidebar_3d_tab == st_tab;
+                        let btn = egui::Button::new(
+                            RichText::new(lang.pick(ko, en))
+                                .size(11.5)
+                                .strong()
+                                .color(if active {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(175, 190, 212)
+                                }),
+                        )
+                        .fill(if active {
+                            Color32::from_rgb(38, 102, 168)
+                        } else {
+                            Color32::from_rgb(26, 33, 48)
+                        });
+                        if cols[ci]
+                            .add_sized([cols[ci].available_width(), 26.0], btn)
+                            .clicked()
+                        {
+                            state.sidebar_3d_tab = st_tab;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.separator();
+
+                let mut need_solve = false;
                 ScrollArea::vertical().show(ui, |ui| {
+                    if state.sidebar_3d_tab == Sidebar3DTab::Geometry {
                     // Step 1: 1-Click Presets & File / Kreate Import
                     ui.heading(lang.pick("1. 형상 및 시나리오 선택", "1. Geometry & Preset"));
                     egui::ComboBox::from_id_salt("preset_3d_combo")
@@ -1023,16 +1686,18 @@ fn draw_thermal_3d_tab(
                                     )
                                     .changed()
                                 {
+                                    state.push_undo_snapshot();
                                     state.scene_3d = if p == ThermalPreset3D::CpuFinnedHeatsink {
                                         ThermalScene3D::from_heatsink(&state.heatsink_params)
                                     } else {
                                         ThermalScene3D::from_preset(p)
                                     };
+                                    state.sync_hidden_bodies_len();
                                     let (mn, mx) = state.scene_3d.bounds();
                                     state.camera.fit_bounds(mn, mx);
                                     state.convergence_study = None;
                                     state.doe_result = None;
-                                    state.run_3d_solver();
+                                    state.start_3d_solver_async();
                                 }
                             }
                         });
@@ -1046,6 +1711,7 @@ fn draw_thermal_3d_tab(
                             ))
                             .clicked()
                         {
+                            state.push_undo_snapshot();
                             state.pull_from_kreate_and_solve(true);
                         }
 
@@ -1173,16 +1839,125 @@ fn draw_thermal_3d_tab(
                         }
                     });
 
+                    // v0.8.0 Per-Body Visibility (Hide/Show) & Quick Summary List in Tab 1 (Geometry)
                     ui.add_space(6.0);
                     ui.separator();
+                    state.sync_hidden_bodies_len();
+                    ui.horizontal(|ui| {
+                        let bodies_hdr = if lang == Lang::Ko {
+                            format!("부품 목록 ({}개 · 표시/숨김)", state.scene_3d.bodies.len())
+                        } else {
+                            format!("Bodies ({} · Show/Hide)", state.scene_3d.bodies.len())
+                        };
+                        ui.strong(bodies_hdr);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if state.hidden_bodies.iter().any(|&h| h)
+                                && ui
+                                    .small_button(lang.pick("모두 표시", "Show All"))
+                                    .clicked()
+                            {
+                                state.hidden_bodies.fill(false);
+                                state.mesh_dirty_gpu = true;
+                            }
+                        });
+                    });
+                    let body_t_max: Vec<Option<f64>> = state
+                        .scene_3d
+                        .bodies
+                        .iter()
+                        .map(|b| {
+                            state.solution_3d.as_ref().and_then(|sol| {
+                                sol.body_summaries
+                                    .iter()
+                                    .find(|s| s.name == b.name)
+                                    .map(|s| s.t_max_k - 273.15)
+                            })
+                        })
+                        .collect();
+                    for (bi, body) in state.scene_3d.bodies.iter_mut().enumerate() {
+                        let hidden = state.hidden_bodies.get(bi).copied().unwrap_or(false);
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let eye_lbl = if hidden { "○" } else { "●" };
+                                let eye_col = if hidden {
+                                    Color32::from_rgb(100, 116, 139)
+                                } else {
+                                    Color32::from_rgb(56, 189, 248)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(eye_lbl).color(eye_col).strong(),
+                                        )
+                                        .small(),
+                                    )
+                                    .on_hover_text(lang.pick(
+                                        "3D 뷰포트에서 이 부품 표시/숨김 전환 (내부 다이/TIM 확인용)",
+                                        "Toggle visibility of this body in 3D viewport",
+                                    ))
+                                    .clicked()
+                                {
+                                    if let Some(slot) = state.hidden_bodies.get_mut(bi) {
+                                        *slot = !*slot;
+                                        state.mesh_dirty_gpu = true;
+                                    }
+                                }
+                                let name_col = if hidden {
+                                    Color32::from_rgb(120, 130, 145)
+                                } else {
+                                    Color32::from_rgb(226, 232, 240)
+                                };
+                                ui.label(RichText::new(&body.name).strong().color(name_col));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(tc) = body_t_max.get(bi).copied().flatten() {
+                                            ui.label(
+                                                RichText::new(format!("{tc:.1}°C"))
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(Color32::from_rgb(253, 186, 116)),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("{:?}", body.material))
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    },
+                                );
+                            });
+                            if body.fixed_temperature_k.is_none()
+                                && body.heat_power_w > 0.0
+                                && ui
+                                    .add(
+                                        Slider::new(&mut body.heat_power_w, 0.0..=300.0)
+                                            .text("Q [W]"),
+                                    )
+                                    .changed()
+                            {
+                                need_solve = true;
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "💡 팁: STEP/IGES/STL/OBJ/프로젝트 파일을 창에 드래그앤드롭하여 바로 열 수 있습니다.",
+                            "Tip: Drag & drop STEP/IGES/STL/OBJ/.kthermo files directly onto the window.",
+                        ))
+                        .size(10.8)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                    } // end Sidebar3DTab::Geometry
 
+                    if state.sidebar_3d_tab == Sidebar3DTab::Boundary {
                     // Step 2: Beginner vs Expert Thermal Controls
                     ui.heading(lang.pick(
                         "2. 발열량 · 냉각 환경 설정",
                         "2. Heat Load & Cooling Conditions",
                     ));
 
-                    let mut need_solve = false;
                     let mut amb_c = state.scene_3d.t_ambient_k - 273.15;
                     if ui
                         .add(
@@ -1399,7 +2174,7 @@ fn draw_thermal_3d_tab(
                             .changed();
                         need_solve |= ui
                             .add(
-                                Slider::new(&mut state.scene_3d.grid_resolution, 16..=72)
+                                Slider::new(&mut state.scene_3d.grid_resolution, 16..=104)
                                     .text(lang.pick("FVM 격자 해상도", "Grid Resolution")),
                             )
                             .changed();
@@ -1879,29 +2654,19 @@ fn draw_thermal_3d_tab(
                             need_solve = true;
                         }
                     });
+                    } // end Sidebar3DTab::Boundary
 
-                    if need_solve
-                        || ui
-                            .add_sized(
-                                [ui.available_width(), 32.0],
-                                egui::Button::new(
-                                    RichText::new(lang.pick(
-                                        "▶ 3D 열전달 솔버 실행",
-                                        "▶ Run 3D Thermal Solver",
-                                    ))
-                                    .strong(),
-                                )
-                                .fill(Color32::from_rgb(218, 98, 38)),
-                            )
-                            .clicked()
-                    {
-                        state.run_3d_solver();
+                    if need_solve {
+                        state.start_3d_solver_async();
                     }
 
-                    // Step 3: Results & Diagnostics Card
+                    // Step 3: Results & Diagnostics Card (Tabs 3 & 4: Analysis / Verify)
+                    if matches!(
+                        state.sidebar_3d_tab,
+                        Sidebar3DTab::Analysis | Sidebar3DTab::Verify
+                    ) {
                     if let Some(ref sol) = state.solution_3d.clone() {
-                        ui.add_space(6.0);
-                        ui.separator();
+                        if state.sidebar_3d_tab == Sidebar3DTab::Analysis {
                         ui.heading(lang.pick("3. 해석 요약 및 진단", "3. Results & Audit"));
 
                         // v0.5.0 Automated Design Criteria Verdict Banner (PASS / MARGINAL / FAIL)
@@ -2172,17 +2937,7 @@ fn draw_thermal_3d_tab(
                                 ))
                                 .clicked()
                             {
-                                match run_mesh_convergence_study(&state.scene_3d, &[20, 30, 42]) {
-                                    Ok(st) => {
-                                        state.status_toast = lang
-                                            .pick(&st.summary_ko, &st.summary_en)
-                                            .to_string();
-                                        state.convergence_study = Some(st);
-                                    }
-                                    Err(e) => {
-                                        state.status_toast = format!("GCI 검증 오류: {e}");
-                                    }
-                                }
+                                state.start_mesh_convergence_async();
                             }
                         });
                         if let Some(ref gci) = state.convergence_study {
@@ -2222,7 +2977,9 @@ fn draw_thermal_3d_tab(
                                     });
                             });
                         }
+                        } // end Analysis part 1
 
+                        if state.sidebar_3d_tab == Sidebar3DTab::Verify {
                         // v0.6.0 IEC 60747-15 / JEDEC JESD51 Thermal Resistance & Psi_JT Report Card
                         if let Some(ref jm) = sol.jedec_metrics {
                             ui.add_space(4.0);
@@ -2230,7 +2987,7 @@ fn draw_thermal_3d_tab(
                                 "◈ IEC/JEDEC JESD51 열저항 규격 (θ_JA · θ_JC · Ψ_JT)",
                                 "◈ IEC/JEDEC JESD51 Thermal Metrics (θ_JA · Ψ_JT)",
                             ))
-                            .default_open(false)
+                            .default_open(true)
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!(
@@ -2305,14 +3062,16 @@ fn draw_thermal_3d_tab(
                                 }
                             });
                         }
+                        } // end Verify part 1
 
+                        if state.sidebar_3d_tab == Sidebar3DTab::Analysis {
                         // v0.6.0 Multi-Scenario DOE Comparison Matrix (Parallel Rayon Solver)
                         ui.add_space(4.0);
                         egui::CollapsingHeader::new(lang.pick(
                             "▤ 다중 시나리오 DOE 비교 매트릭스 (파레토 분석)",
                             "▤ Multi-Scenario DOE Matrix (Pareto Trade-Off)",
                         ))
-                        .default_open(false)
+                        .default_open(true)
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 egui::ComboBox::from_id_salt("doe_template_combo")
@@ -2334,26 +3093,7 @@ fn draw_thermal_3d_tab(
                                     .button(lang.pick("▶ DOE 실행", "▶ Run DOE"))
                                     .clicked()
                                 {
-                                    let scenarios = build_doe_template_scenarios(
-                                        &state.scene_3d,
-                                        state.doe_template,
-                                    );
-                                    match run_doe_matrix(
-                                        &state.scene_3d,
-                                        state.doe_template.label_en(),
-                                        &scenarios,
-                                        22,
-                                    ) {
-                                        Ok(res) => {
-                                            state.status_toast = lang
-                                                .pick(&res.summary_ko, &res.summary_en)
-                                                .to_string();
-                                            state.doe_result = Some(res);
-                                        }
-                                        Err(e) => {
-                                            state.status_toast = format!("DOE 실행 오류: {e}");
-                                        }
-                                    }
+                                    state.start_doe_matrix_async();
                                 }
                             });
                             if let Some(ref doe) = state.doe_result.clone() {
@@ -2448,28 +3188,23 @@ fn draw_thermal_3d_tab(
                                 });
                             }
                         });
+                        } // end Analysis part 2
 
+                        if state.sidebar_3d_tab == Sidebar3DTab::Verify {
                         // v0.7.0 Reliability (Foster/Cauer RC + SPICE), Fan P-Q & Parallel Flow Network
                         ui.add_space(4.0);
                         egui::CollapsingHeader::new(lang.pick(
                             "⚡ RC 열회로망(SPICE) · 팬 P-Q · 병렬 유로",
                             "⚡ RC Network (SPICE) · Fan P-Q · Flow Net",
                         ))
-                        .default_open(false)
+                        .default_open(true)
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .button(lang.pick("⚡ Foster/Cauer RC 추출", "⚡ Extract RC"))
                                     .clicked()
                                 {
-                                    match extract_rc_thermal_network(&state.scene_3d, Some(sol), 4) {
-                                        Ok(rc) => {
-                                            state.status_toast =
-                                                lang.pick(&rc.summary_ko, &rc.summary_en).to_string();
-                                            state.rc_network = Some(rc);
-                                        }
-                                        Err(e) => state.status_toast = format!("{e}"),
-                                    }
+                                    state.start_rc_network_async();
                                 }
                                 #[cfg(not(target_os = "android"))]
                                 if let Some(ref rc) = state.rc_network.clone() {
@@ -2622,22 +3357,14 @@ fn draw_thermal_3d_tab(
                             "✓ NAFEMS / 해석해 V&V 솔버 검증 인증",
                             "✓ NAFEMS / Analytical V&V Benchmarks",
                         ))
-                        .default_open(false)
+                        .default_open(true)
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .button(lang.pick("▶ 4종 V&V 검증 실행", "▶ Run 4 V&V Cases"))
                                     .clicked()
                                 {
-                                    match run_vv_benchmarks() {
-                                        Ok(res) => {
-                                            state.status_toast = lang
-                                                .pick(&res.summary_ko, &res.summary_en)
-                                                .to_string();
-                                            state.vv_benchmarks = Some(res);
-                                        }
-                                        Err(e) => state.status_toast = format!("{e}"),
-                                    }
+                                    state.start_vv_benchmarks_async();
                                 }
                                 #[cfg(not(target_os = "android"))]
                                 if let Some(ref vv) = state.vv_benchmarks.clone() {
@@ -2703,27 +3430,28 @@ fn draw_thermal_3d_tab(
                             }
                         });
 
-                        if state.ux_level == UxLevel::Expert {
-                            ui.add_space(4.0);
-                            ui.monospace(format!(
-                                "Grid: {}×{}×{} | PCG: {} iters (NR {})",
-                                sol.dims[0],
-                                sol.dims[1],
-                                sol.dims[2],
-                                sol.linear_iterations,
-                                sol.nonlinear_iterations
-                            ));
-                            ui.monospace(format!(
-                                "||r||/||b|| = {:.2e} | E-bal err = {:.2}%",
-                                sol.final_residual,
-                                sol.energy_balance_rel_err * 100.0
-                            ));
-                            ui.monospace(format!(
-                                "Max Thermal Stress = {:.1} MPa",
-                                sol.max_thermal_stress_mpa
-                            ));
-                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.monospace(format!(
+                            "Grid: {}×{}×{} | PCG: {} iters (NR {})",
+                            sol.dims[0],
+                            sol.dims[1],
+                            sol.dims[2],
+                            sol.linear_iterations,
+                            sol.nonlinear_iterations
+                        ));
+                        ui.monospace(format!(
+                            "||r||/||b|| = {:.2e} | E-bal err = {:.2}%",
+                            sol.final_residual,
+                            sol.energy_balance_rel_err * 100.0
+                        ));
+                        ui.monospace(format!(
+                            "Max Thermal Stress = {:.1} MPa",
+                            sol.max_thermal_stress_mpa
+                        ));
+                        } // end Verify part 2
                     }
+                    } // end Step 3 (Analysis | Verify)
                 });
             });
     }
@@ -2736,7 +3464,7 @@ fn draw_thermal_3d_tab(
             // Viewport Floating Toolbar
             egui::Frame::NONE
                 .fill(Color32::from_rgb(20, 25, 36))
-                .inner_margin(egui::Margin::symmetric(10, 6))
+                .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for (fm, lbl) in [
@@ -2762,7 +3490,7 @@ fn draw_thermal_3d_tab(
                         }
                         ui.separator();
                         egui::ComboBox::from_id_salt("cmap_combo")
-                            .width(140.0)
+                            .width(130.0)
                             .selected_text(state.colormap.label())
                             .show_ui(ui, |ui| {
                                 for cm in ColormapKind::ALL {
@@ -2775,14 +3503,24 @@ fn draw_thermal_3d_tab(
                                 }
                             });
                         ui.checkbox(&mut state.show_isotherms, lang.pick("등온선", "Isotherms"));
+                        ui.checkbox(&mut state.show_wireframe, lang.pick("와이어", "Wire"))
+                            .on_hover_text(lang.pick(
+                                "메쉬 삼각형 엣지 와이어프레임 오버레이 표시",
+                                "Toggle triangle wireframe edge overlay",
+                            ));
+                        ui.checkbox(&mut state.xray_mode, "X-Ray")
+                            .on_hover_text(lang.pick(
+                                "반투명 프레넬 X-Ray 모드로 내부 발열 다이/TIM 분포 투시",
+                                "Semi-transparent Fresnel X-Ray mode to inspect internal hot components",
+                            ));
                         ui.checkbox(
                             &mut state.show_flux_arrows,
-                            lang.pick("열유속 벡터", "Flux Vectors"),
+                            lang.pick("열유속", "Flux"),
                         );
                         if state.scene_3d.cfd.enabled {
                             ui.checkbox(
                                 &mut state.show_cfd_arrows,
-                                lang.pick("🌊 CFD 유동", "🌊 CFD Flow"),
+                                lang.pick("CFD 유동", "CFD Flow"),
                             );
                         }
                         ui.separator();
@@ -2800,6 +3538,54 @@ fn draw_thermal_3d_tab(
                                 Slider::new(&mut state.slice_frac, 0.05..=0.98).show_value(false),
                             );
                         }
+                    });
+
+                    // Row 2: Camera View Snaps, Exploded View, Warpage, Manual Colorbar Scale Lock
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(lang.pick("뷰:", "View:"))
+                                .size(11.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        for (preset, lbl) in [
+                            (CameraViewPreset::Iso, "Iso"),
+                            (CameraViewPreset::Top, "Top"),
+                            (CameraViewPreset::Front, "Front"),
+                            (CameraViewPreset::Right, "Right"),
+                        ] {
+                            if ui.small_button(lbl).clicked() {
+                                state.camera.set_preset(preset);
+                            }
+                        }
+                        if ui
+                            .small_button(lang.pick("맞춤(R)", "Fit(R)"))
+                            .clicked()
+                        {
+                            let (mn, mx) = state.scene_3d.bounds();
+                            state.camera.fit_bounds(mn, mx);
+                            state.camera.set_preset(CameraViewPreset::Iso);
+                        }
+
+                        ui.separator();
+                        ui.label(lang.pick("분해도:", "Explode:"));
+                        let mut exp_pct = state.explode_factor * 100.0;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut exp_pct)
+                                    .range(0.0..=100.0)
+                                    .speed(1.5)
+                                    .suffix("%"),
+                            )
+                            .on_hover_text(lang.pick(
+                                "다중 부품 어셈블리를 방사/Z 방향으로 분해해 내부 부품(Die/TIM) 확인",
+                                "Explode multi-body assembly radially/Z to inspect internal parts",
+                            ))
+                            .changed()
+                        {
+                            state.explode_factor = (exp_pct / 100.0).clamp(0.0, 1.0);
+                            state.mesh_dirty_gpu = true;
+                        }
+
                         ui.separator();
                         ui.label(lang.pick("열변형:", "Warp:"));
                         if ui
@@ -2851,11 +3637,52 @@ fn draw_thermal_3d_tab(
                                 }
                             }
                         }
-                        if ui.button(lang.pick("시점 리셋", "Reset View")).clicked() {
-                            let (mn, mx) = state.scene_3d.bounds();
-                            state.camera.fit_bounds(mn, mx);
-                            state.camera.yaw = -0.68;
-                            state.camera.pitch = 0.52;
+
+                        ui.separator();
+                        if ui
+                            .checkbox(
+                                &mut state.lock_color_range,
+                                lang.pick("범위 잠금", "Lock Scale"),
+                            )
+                            .on_hover_text(lang.pick(
+                                "컬러바 최소/최대 범위를 고정하여 설계안 간 동일 척도로 비교",
+                                "Lock colorbar min/max range for apples-to-apples visual comparison",
+                            ))
+                            .changed()
+                        {
+                            if state.lock_color_range {
+                                state.manual_color_min = scalar_range.0;
+                                state.manual_color_max = scalar_range.1;
+                            }
+                            state.mesh_dirty_gpu = true;
+                        }
+                        if state.lock_color_range {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut state.manual_color_min)
+                                        .speed(0.5)
+                                        .prefix("Min "),
+                                )
+                                .changed()
+                            {
+                                if state.manual_color_max <= state.manual_color_min + 0.5 {
+                                    state.manual_color_max = state.manual_color_min + 1.0;
+                                }
+                                state.mesh_dirty_gpu = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut state.manual_color_max)
+                                        .speed(0.5)
+                                        .prefix("Max "),
+                                )
+                                .changed()
+                            {
+                                if state.manual_color_min >= state.manual_color_max - 0.5 {
+                                    state.manual_color_min = state.manual_color_max - 1.0;
+                                }
+                                state.mesh_dirty_gpu = true;
+                            }
                         }
                     });
                 });
@@ -2945,22 +3772,55 @@ fn draw_thermal_3d_tab(
             // Multi-touch & mouse camera interaction
             handle_viewport_camera_input(&ctx, &resp, rect, state);
 
-            // v0.7.0 Interactive 3D Surface Ray-Picking on single click
+            // v0.8.0 Clip-Plane & Display-Mesh Aware 3D Surface Ray-Picking (Click + Live Hover Tooltip)
             if resp.clicked() {
                 if let (Some(pos), Some(ref sol)) = (resp.interact_pointer_pos(), &state.solution_3d)
                 {
                     let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
                     let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                     let aspect = rect.width().max(1.0) / rect.height().max(1.0);
-                    state.picked_point = pick_surface_point(
+                    state.picked_point = pick_surface_point_ex(
                         &state.camera,
                         aspect,
                         nx,
                         ny,
                         sol,
+                        state.cached_display_mesh.as_ref(),
                         state.transient_frame_idx,
+                        state.slice_axis,
+                        state.slice_frac,
                     );
                 }
+            } else if resp.hovered() && !resp.dragged() {
+                if let (Some(pos), Some(ref sol)) = (resp.hover_pos(), &state.solution_3d) {
+                    let mesh_tris = state
+                        .cached_display_mesh
+                        .as_ref()
+                        .map(|m| m.indices.len())
+                        .unwrap_or(sol.combined_mesh.indices.len());
+                    if mesh_tris <= 25_000 {
+                        let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                        let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                        let aspect = rect.width().max(1.0) / rect.height().max(1.0);
+                        state.hover_point = pick_surface_point_ex(
+                            &state.camera,
+                            aspect,
+                            nx,
+                            ny,
+                            sol,
+                            state.cached_display_mesh.as_ref(),
+                            state.transient_frame_idx,
+                            state.slice_axis,
+                            state.slice_frac,
+                        );
+                    } else {
+                        state.hover_point = None;
+                    }
+                } else {
+                    state.hover_point = None;
+                }
+            } else {
+                state.hover_point = None;
             }
 
             if let Some(tex_id) = viewport_tex {
@@ -2985,6 +3845,35 @@ fn draw_thermal_3d_tab(
                 scalar_range.1,
                 unit,
             );
+
+            // Live Hover Cursor Temperature Tooltip
+            if let (Some(hp), Some(ptr)) = (&state.hover_point, resp.hover_pos()) {
+                let tip_pos = egui::pos2(
+                    (ptr.x + 14.0).min(rect.right() - 180.0),
+                    (ptr.y - 26.0).max(rect.top() + 8.0),
+                );
+                egui::Area::new(egui::Id::new("hover_temp_tip"))
+                    .fixed_pos(tip_pos)
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(12, 18, 30, 224))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(251, 146, 60)))
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::symmetric(7, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "T = {:.1} °C · |q''| = {:.0} W/m²",
+                                        hp.temp_c, hp.flux_w_m2
+                                    ))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(Color32::from_rgb(254, 240, 138)),
+                                );
+                            });
+                    });
+            }
 
             // Floating Live 3D Ray-Pick Readout & 1-Click Probe Pinning HUD
             if let Some(pk) = state.picked_point.clone() {

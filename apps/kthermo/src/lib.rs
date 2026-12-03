@@ -113,25 +113,36 @@ impl KThermoApp {
         };
         if self.state.mesh_dirty_gpu {
             if let Some(ref sol) = self.state.solution_3d {
-                let warped = if self.state.warpage_scale > 0.5 {
-                    let (m, um) = kthermo_core::solver3d::build_warped_mesh(
+                let needs_custom = self.state.warpage_scale > 0.5
+                    || self.state.explode_factor > 1e-3
+                    || self.state.hidden_bodies.iter().any(|&h| h);
+                let display_mesh = if needs_custom {
+                    let (m, um) = kthermo_core::solver3d::build_display_mesh(
                         &self.state.scene_3d,
                         sol,
                         self.state.warpage_scale,
+                        self.state.explode_factor,
+                        &self.state.hidden_bodies,
                     );
                     self.state.last_warpage_um = um;
                     Some(m)
                 } else {
                     None
                 };
-                g.thermal_renderer.upload_solution_with_mesh(
+                let manual_range = self
+                    .state
+                    .lock_color_range
+                    .then_some((self.state.manual_color_min, self.state.manual_color_max));
+                g.thermal_renderer.upload_solution_with_mesh_ex(
                     &g.device,
                     sol,
-                    warped.as_ref(),
+                    display_mesh.as_ref(),
                     self.state.colormap,
                     self.state.field_mode,
                     self.state.transient_frame_idx,
+                    manual_range,
                 );
+                self.state.cached_display_mesh = display_mesh;
                 self.state.mesh_dirty_gpu = false;
             }
         }
@@ -140,7 +151,7 @@ impl KThermoApp {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("mcp capture enc"),
             });
-        g.thermal_renderer.render(
+        g.thermal_renderer.render_ex(
             &g.queue,
             &mut enc,
             &g.offscreen_vp,
@@ -150,6 +161,8 @@ impl KThermoApp {
             self.state.show_isotherms,
             self.state.show_flux_arrows,
             self.state.show_cfd_arrows,
+            self.state.show_wireframe,
+            self.state.xray_mode,
         );
         g.queue.submit(Some(enc.finish()));
 
@@ -184,6 +197,7 @@ impl KThermoApp {
         if let Some(picked) = crate::android_bridge::take_picked_file() {
             self.state.load_mesh_file(&picked);
         }
+        let job_active = self.state.poll_async_job();
         let animating = self.state.tick_transient_animation();
         let watch_active = self.state.tick_kreate_live_watch();
 
@@ -196,25 +210,36 @@ impl KThermoApp {
 
         if self.state.mesh_dirty_gpu {
             if let Some(ref sol) = self.state.solution_3d {
-                let warped = if self.state.warpage_scale > 0.5 {
-                    let (m, um) = kthermo_core::solver3d::build_warped_mesh(
+                let needs_custom = self.state.warpage_scale > 0.5
+                    || self.state.explode_factor > 1e-3
+                    || self.state.hidden_bodies.iter().any(|&h| h);
+                let display_mesh = if needs_custom {
+                    let (m, um) = kthermo_core::solver3d::build_display_mesh(
                         &self.state.scene_3d,
                         sol,
                         self.state.warpage_scale,
+                        self.state.explode_factor,
+                        &self.state.hidden_bodies,
                     );
                     self.state.last_warpage_um = um;
                     Some(m)
                 } else {
                     None
                 };
-                g.thermal_renderer.upload_solution_with_mesh(
+                let manual_range = self
+                    .state
+                    .lock_color_range
+                    .then_some((self.state.manual_color_min, self.state.manual_color_max));
+                g.thermal_renderer.upload_solution_with_mesh_ex(
                     &g.device,
                     sol,
-                    warped.as_ref(),
+                    display_mesh.as_ref(),
                     self.state.colormap,
                     self.state.field_mode,
                     self.state.transient_frame_idx,
+                    manual_range,
                 );
+                self.state.cached_display_mesh = display_mesh;
             }
             self.state.mesh_dirty_gpu = false;
         }
@@ -250,25 +275,36 @@ impl KThermoApp {
         }
         if self.state.mesh_dirty_gpu {
             if let Some(ref sol) = self.state.solution_3d {
-                let warped = if self.state.warpage_scale > 0.5 {
-                    let (m, um) = kthermo_core::solver3d::build_warped_mesh(
+                let needs_custom = self.state.warpage_scale > 0.5
+                    || self.state.explode_factor > 1e-3
+                    || self.state.hidden_bodies.iter().any(|&h| h);
+                let display_mesh = if needs_custom {
+                    let (m, um) = kthermo_core::solver3d::build_display_mesh(
                         &self.state.scene_3d,
                         sol,
                         self.state.warpage_scale,
+                        self.state.explode_factor,
+                        &self.state.hidden_bodies,
                     );
                     self.state.last_warpage_um = um;
                     Some(m)
                 } else {
                     None
                 };
-                g.thermal_renderer.upload_solution_with_mesh(
+                let manual_range = self
+                    .state
+                    .lock_color_range
+                    .then_some((self.state.manual_color_min, self.state.manual_color_max));
+                g.thermal_renderer.upload_solution_with_mesh_ex(
                     &g.device,
                     sol,
-                    warped.as_ref(),
+                    display_mesh.as_ref(),
                     self.state.colormap,
                     self.state.field_mode,
                     self.state.transient_frame_idx,
+                    manual_range,
                 );
+                self.state.cached_display_mesh = display_mesh;
             }
             self.state.mesh_dirty_gpu = false;
         }
@@ -280,7 +316,7 @@ impl KThermoApp {
             });
 
         if self.state.tab == WorkspaceTab::Thermal3D {
-            g.thermal_renderer.render(
+            g.thermal_renderer.render_ex(
                 &g.queue,
                 &mut encoder,
                 &g.offscreen_vp,
@@ -290,6 +326,8 @@ impl KThermoApp {
                 self.state.show_isotherms,
                 self.state.show_flux_arrows,
                 self.state.show_cfd_arrows,
+                self.state.show_wireframe,
+                self.state.xray_mode,
             );
         }
 
@@ -363,7 +401,12 @@ impl KThermoApp {
             }
         }
 
-        if animating || self.state.transient_playing || watch_active {
+        if animating
+            || self.state.transient_playing
+            || watch_active
+            || job_active
+            || self.state.active_job.is_some()
+        {
             g.window.request_redraw();
         }
     }

@@ -75,6 +75,14 @@ impl Default for OrbitCamera {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraViewPreset {
+    Iso,
+    Top,
+    Front,
+    Right,
+}
+
 impl OrbitCamera {
     pub fn fit_bounds(&mut self, min_b: [f32; 3], max_b: [f32; 3]) {
         let mn = Vec3::from_array(min_b);
@@ -82,6 +90,27 @@ impl OrbitCamera {
         self.target = 0.5 * (mn + mx);
         let radius = (0.5 * (mx - mn)).length().max(0.01);
         self.distance = radius * 2.55;
+    }
+
+    pub fn set_preset(&mut self, preset: CameraViewPreset) {
+        match preset {
+            CameraViewPreset::Iso => {
+                self.yaw = -0.68;
+                self.pitch = 0.52;
+            }
+            CameraViewPreset::Top => {
+                self.yaw = 0.0;
+                self.pitch = 1.54;
+            }
+            CameraViewPreset::Front => {
+                self.yaw = 0.0;
+                self.pitch = 0.02;
+            }
+            CameraViewPreset::Right => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.02;
+            }
+        }
     }
 
     pub fn eye(&self) -> Vec3 {
@@ -135,12 +164,48 @@ pub fn pick_surface_point(
     sol: &ThermalSolution3D,
     transient_frame: Option<usize>,
 ) -> Option<PickedSurfacePoint> {
+    pick_surface_point_ex(
+        camera,
+        aspect,
+        nx,
+        ny,
+        sol,
+        None,
+        transient_frame,
+        SliceAxis::None,
+        1.0,
+    )
+}
+
+/// Clip-plane-aware and display-mesh-aware Möller–Trumbore 3D surface ray-picking.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_surface_point_ex(
+    camera: &OrbitCamera,
+    aspect: f32,
+    nx: f32,
+    ny: f32,
+    sol: &ThermalSolution3D,
+    override_mesh: Option<&kthermo_core::mesh3d::TriMesh>,
+    transient_frame: Option<usize>,
+    slice_axis: SliceAxis,
+    slice_frac: f32,
+) -> Option<PickedSurfacePoint> {
     let (ray_o, ray_d) = camera.screen_ray(aspect, nx, ny);
-    let mesh = &sol.combined_mesh;
+    let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
     let temps: &[f32] = transient_frame
         .and_then(|fi| sol.transient_frames.get(fi))
         .map(|f| f.vertex_temps_k.as_slice())
         .unwrap_or(sol.vertex_temps_k.as_slice());
+
+    let (mn, mx) = (sol.grid_min, sol.grid_max);
+    let clip_test = |pos: Vec3| -> bool {
+        match slice_axis {
+            SliceAxis::None => false,
+            SliceAxis::X => pos.x > mn[0] + slice_frac.clamp(0.02, 1.0) * (mx[0] - mn[0]),
+            SliceAxis::Y => pos.y > mn[1] + slice_frac.clamp(0.02, 1.0) * (mx[1] - mn[1]),
+            SliceAxis::Z => pos.z > mn[2] + slice_frac.clamp(0.02, 1.0) * (mx[2] - mn[2]),
+        }
+    };
 
     let mut best_t = f32::INFINITY;
     let mut best_hit: Option<PickedSurfacePoint> = None;
@@ -176,9 +241,12 @@ pub fn pick_surface_point(
         }
         let t = e2.dot(qvec) * inv_det;
         if t > 1e-5 && t < best_t {
-            best_t = t;
             let w0 = 1.0 - u - v;
             let hit_pos = v0 * w0 + v1 * u + v2 * v;
+            if clip_test(hit_pos) {
+                continue;
+            }
+            best_t = t;
             let interp = |arr: &[f32]| -> f32 {
                 let a = arr.get(i0 as usize).copied().unwrap_or(0.0);
                 let b = arr.get(i1 as usize).copied().unwrap_or(0.0);
@@ -276,7 +344,12 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         lit = mix(lit, lit * 0.82 + vec3<f32>(0.03, 0.03, 0.04), 0.35);
     }
 
-    return vec4<f32>(lit, 1.0);
+    var alpha = u_globals.params.w;
+    if alpha < 0.99 {
+        let fresnel = pow(1.0 - abs(dot(n, v)), 1.6);
+        alpha = clamp(alpha + fresnel * 0.38, 0.12, 0.85);
+    }
+    return vec4<f32>(lit, alpha);
 }
 
 struct LineIn {
@@ -305,6 +378,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
 
 pub struct ThermalRenderer3D {
     mesh_pipeline: wgpu::RenderPipeline,
+    xray_mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
@@ -312,6 +386,8 @@ pub struct ThermalRenderer3D {
     vertex_buf: Option<wgpu::Buffer>,
     index_buf: Option<wgpu::Buffer>,
     index_count: u32,
+    wireframe_line_buf: Option<wgpu::Buffer>,
+    wireframe_line_count: u32,
     grid_line_buf: Option<wgpu::Buffer>,
     grid_line_count: u32,
     flux_line_buf: Option<wgpu::Buffer>,
@@ -581,6 +657,51 @@ impl ThermalRenderer3D {
             cache: None,
         });
 
+        let xray_mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kthermo xray mesh pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ThermalVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x3,
+                        3 => Float32
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mesh"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OffscreenViewport::RENDER_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: OffscreenViewport::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("kthermo line pipeline"),
             layout: Some(&pipeline_layout),
@@ -626,6 +747,7 @@ impl ThermalRenderer3D {
         let _ = &bind_layout;
         Self {
             mesh_pipeline,
+            xray_mesh_pipeline,
             line_pipeline,
             bind_layout,
             uniform_buf,
@@ -633,6 +755,8 @@ impl ThermalRenderer3D {
             vertex_buf: None,
             index_buf: None,
             index_count: 0,
+            wireframe_line_buf: None,
+            wireframe_line_count: 0,
             grid_line_buf: None,
             grid_line_count: 0,
             flux_line_buf: None,
@@ -664,6 +788,28 @@ impl ThermalRenderer3D {
         field_mode: FieldMode3D,
         transient_frame: Option<usize>,
     ) {
+        self.upload_solution_with_mesh_ex(
+            device,
+            sol,
+            override_mesh,
+            colormap,
+            field_mode,
+            transient_frame,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_solution_with_mesh_ex(
+        &mut self,
+        device: &wgpu::Device,
+        sol: &ThermalSolution3D,
+        override_mesh: Option<&kthermo_core::mesh3d::TriMesh>,
+        colormap: ColormapKind,
+        field_mode: FieldMode3D,
+        transient_frame: Option<usize>,
+        manual_range: Option<(f32, f32)>,
+    ) {
         let _ = &self.bind_layout;
         let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
         self.scene_bounds = (sol.grid_min, sol.grid_max);
@@ -681,7 +827,13 @@ impl ThermalRenderer3D {
         };
 
         // Keep color legend fixed across the full transient range during animation playback
-        let (s_min, s_max) = if field_mode == FieldMode3D::Temperature
+        let (s_min, s_max) = if let Some((mlo, mhi)) = manual_range {
+            if mlo.is_finite() && mhi.is_finite() && mhi > mlo + 1e-3 {
+                (mlo, mhi)
+            } else {
+                (mlo, mlo + 1.0)
+            }
+        } else if field_mode == FieldMode3D::Temperature
             && transient_frame.is_some()
             && sol.transient_frames.len() >= 2
         {
@@ -741,7 +893,49 @@ impl ThermalRenderer3D {
                     usage: wgpu::BufferUsages::INDEX,
                 }),
             );
+        } else {
+            self.vertex_buf = None;
+            self.index_buf = None;
         }
+
+        // Deduplicated wireframe edge overlay buffer (capped for huge meshes to stay crisp & 60 FPS)
+        let mut wf_lines = Vec::new();
+        if !mesh.indices.is_empty() && mesh.indices.len() <= 60_000 {
+            let mut seen = std::collections::HashSet::with_capacity(mesh.indices.len() * 2);
+            let edge_col = [0.82, 0.90, 1.0, 0.28];
+            for &[a, b, c] in &mesh.indices {
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    if seen.insert(key) {
+                        if let (Some(&p0), Some(&p1)) = (
+                            mesh.positions.get(u as usize),
+                            mesh.positions.get(v as usize),
+                        ) {
+                            wf_lines.push(LineVertex {
+                                pos: p0,
+                                color: edge_col,
+                            });
+                            wf_lines.push(LineVertex {
+                                pos: p1,
+                                color: edge_col,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.wireframe_line_count = wf_lines.len() as u32;
+        self.wireframe_line_buf = if !wf_lines.is_empty() {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kthermo wireframe lines"),
+                    contents: bytemuck::cast_slice(&wf_lines),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            )
+        } else {
+            None
+        };
 
         // Reference floor grid + XYZ axis triad
         let mn = Vec3::from_array(sol.grid_min);
@@ -906,6 +1100,36 @@ impl ThermalRenderer3D {
         show_flux_arrows: bool,
         show_cfd_arrows: bool,
     ) {
+        self.render_ex(
+            queue,
+            encoder,
+            target,
+            camera,
+            slice_axis,
+            slice_frac,
+            show_isotherms,
+            show_flux_arrows,
+            show_cfd_arrows,
+            false,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_ex(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &OffscreenViewport,
+        camera: &OrbitCamera,
+        slice_axis: SliceAxis,
+        slice_frac: f32,
+        show_isotherms: bool,
+        show_flux_arrows: bool,
+        show_cfd_arrows: bool,
+        show_wireframe: bool,
+        xray_mode: bool,
+    ) {
         let aspect = target.width as f32 / target.height.max(1) as f32;
         let vp = camera.view_proj(aspect);
         let eye = camera.eye();
@@ -934,7 +1158,7 @@ impl ThermalRenderer3D {
                 clip_enabled,
                 if show_isotherms { 1.0 } else { 0.0 },
                 14.0,
-                1.0,
+                if xray_mode { 0.34 } else { 1.0 },
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&globals));
@@ -980,10 +1204,24 @@ impl ThermalRenderer3D {
 
         if let (Some(vbuf), Some(ibuf)) = (&self.vertex_buf, &self.index_buf) {
             if self.index_count > 0 {
-                pass.set_pipeline(&self.mesh_pipeline);
+                pass.set_pipeline(if xray_mode {
+                    &self.xray_mesh_pipeline
+                } else {
+                    &self.mesh_pipeline
+                });
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..self.index_count, 0, 0..1);
+            }
+        }
+
+        if show_wireframe {
+            if let Some(wbuf) = &self.wireframe_line_buf {
+                if self.wireframe_line_count > 0 {
+                    pass.set_pipeline(&self.line_pipeline);
+                    pass.set_vertex_buffer(0, wbuf.slice(..));
+                    pass.draw(0..self.wireframe_line_count, 0..1);
+                }
             }
         }
 

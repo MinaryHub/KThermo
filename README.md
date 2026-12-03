@@ -12,18 +12,19 @@
 - **이방성·다중물리 실무 소재 19종 & 사용자 정의 물성 에디터**: $k_{xy}$ vs $k_z$ 이방성 전도(흑연 시트 `GraphiteSpreader`, SiC, 4층 PCB, 리튬이온 셀), **상변화 잠열재 PCM(`ParaffinPcm55`, $T_m=55^\circ\text{C}$, $L=210\ \text{kJ/kg}$ 엔탈피법 과도 잠열 흡수)**, **히트파이프(`CopperHeatPipe`) & 베이퍼챔버(`VaporChamberCu`)** 초고전도 등가 모델 + 드라이아웃 한계 자동 판정
 - **신뢰성·역해석 툴킷 (`kthermo-core::reliability`, `flow_network`)**: 과도 응답에서 **Foster / Cauer 다단 RC 동적 열회로망** 자동 추출 및 **SPICE(`.cir`/LTspice/PSpice) `.subckt` 넷리스트** 내보내기, 실험 열전대 CSV 기반 대류계수($h$)·TIM 접촉열저항($R''_c$) **역보정(Inverse Calibration)**, **팬 P-Q 곡선 운전점 자동 매칭**, **병렬 냉각수 매니폴드 유량 분배 네트워크(Darcy-Weisbach)** 해석
 - **NAFEMS / 해석해 V&V 표준 벤치마크 검증 (`kthermo-core::benchmarks`)**: 1D 평판 Biot, 균일 체적발열 Poisson, NAFEMS T1 원통 반경 전도, 과도 집중용량 냉각 4종 해석해 대비 오차 자동 검증 및 QA HTML 인증서 출력
-- **실시간 3D GPU 뷰포트 UX**: 5종 컬러맵, 단면 슬라이스, **3D 표면 직접 클릭 온도·열유속·응력 계측 & 1클릭 프로브 고정(Möller–Trumbore Ray-Picking)**, **3D 열변형(Thermal Warpage) 과장 시각화 및 변형 `.glb` Kreate 내보내기**
+- **실시간 3D GPU 뷰포트 UX (v0.8.0 업그레이드)**: 5종 컬러맵 + **수동 컬러바 범위 잠금(Min/Max Lock)**, **1클릭 카메라 뷰 스냅(`Iso / Top / Front / Right / Fit`)**, **와이어프레임 & 프레넬 반투명 X-Ray 모드**, **다중 부품 분해도(Exploded View 0~100%) & 부품별 표시/숨김(Show/Hide)**, 단면 슬라이스 반영 **3D 표면 호버 실시간 온도 툴팁 & 클릭 Ray-Picking 프로브 고정**, **3D 열변형(Thermal Warpage) 과장 시각화 및 변형 `.glb` Kreate 내보내기**
+- **4단 워크플로 사이드바 & 작업 생산성**: 좌측 인스펙터를 **1. 형상 / 2. 경계 / 3. 해석 / 4. 검증** 4단 탭 + 상시 고정 PASS/진행률 바 구조로 재구성하고, **비동기 백그라운드 솔버(60 FPS 무중단 UI + 실시간 진행률 + 중단 버튼)**, **OS 파일 드래그앤드롭(`STEP/IGES/STL/OBJ/.kthermo`)**, **씬 Undo/Redo(`Ctrl+Z`/`Ctrl+Y`)**, **단축키(`F5`, `1~4`, `R`, `Space`)** 지원
 - **자동 설계 기준 판정(`PASS`/`MARGINAL`/`FAIL`)**: 부품별 허용온도·안전 마진, 열응력 안전율(FoS), 히트파이프 드라이아웃/PCM 용융률, CFD 압력강하 한계, FVM 에너지 보존 오차를 자동 검수하여 UI 배너·HTML/CSV 보고서·MCP JSON에 출력
 - **가상 열전대(Virtual Thermocouple) 프로브 & 1D 중심선 온도 분포 $T(x/y/z)$**: 3차원 삼선형 보간 기반 프로브 온도 계측 및 X/Y/Z 축 1D 온도 프로파일 차트
 - **ASME V&V 20 격자 수렴성 검증(GCI)**: Coarse → Medium → Fine 다중 해상도 자동 검증, Richardson 외삽 점근 온도 $T_{\max,\infty}$ 및 `GCI_fine %` 산출
 - **접촉열저항(TIM, $R''_c$) & 면별 경계조건**: 부품 접합면 열접촉저항, 방향별 면 경계조건(열유속 $q''$, 고정온도 $T$, 대류 $h$, 단열)
-- **CAD 직접 임포트 & 단위 자동 감지(`STEP/IGES/STL/OBJ` · `Auto/mm/m/inch`)**: 순수 Rust **ISO 10303-21 STEP(`.step`/`.stp`)** B-Rep 멀티바디 파서 및 **IGES(`.iges`/`.igs`)** NURBS/서피스 파서 탑재, CAD 내부 단위 메타데이터(`SI_UNIT` / IGES Global Unit) 자동 감지
+- **CAD 직접 임포트 & 고속 Z-스캔라인 복셀화(`STEP/IGES/STL/OBJ` · `Auto/mm/m/inch`)**: 순수 Rust **ISO 10303-21 STEP(`.step`/`.stp`)** B-Rep 멀티바디 파서 및 **IGES(`.iges`/`.igs`)** NURBS/서피스 파서 탑재, **XY 2D 공간 빈(Bin) + Z-스캔라인 병렬 복셀화**로 대용량 CAD 고속 격자화 지원
 - **다중 시나리오 DOE 비교 매트릭스 (`kthermo-core::doe`)**: 재질×풍속 2D 매트릭스, TIM 민감도, 발열량 부하 스윕(50~150%), 주변온도 마진 검증을 Rayon 병렬 해석으로 비교하고 파레토 최적(★) 후보 식별 + SVG 차트 포함 DOE HTML/CSV 내보내기
 - **IEC 60747-15 / JEDEC JESD51 반도체 열저항 규격 리포트 (`kthermo-core::jedec`)**: $\theta_{JA}$, $\theta_{JC,\text{top}}$, $\theta_{JB}$, **$\Psi_{JT}$**, **$\Psi_{JB}$**, 최대 허용 전력 $P_{\max}$, AEC-Q100 등급 판정 및 전력 디레이팅 곡선 $P_{\max}(T_A)$ 자동 산출
 - **간이 CFD 채널 유동·압력강하 연동**: 실제유체 물성 기반 유로 단면적·수력직경 $D_h$, 층류(Shah-London)/난류(Gnielinski) 마찰계수·압력강하 $\Delta P$·팬/펌프 동력, 발달 대류계수 $h(x)$, 유동 방향 유체 온도 상승 $T_{\text{fluid}}(x)$ 연성 해석 및 **3D CFD 속도 벡터 오버레이**
 - **다중 물리(Multiphysics)**: 온도 의존 열전도도 $k(T)$, 비선형 복사($\varepsilon \sigma (T^4 - T_\infty^4)$ 뉴턴 반복), 열응력(von Mises), 3D 열유속 벡터($\vec{q} = -k \nabla T$), 에너지 보존 오차 검증
 - **엔지니어링 보고서 내보내기**: 3D 스냅샷 + SVG 과도/CFD/JEDEC 디레이팅 그래프 + **설계 기준 판정표 + 가상 열전대 계측표 + JEDEC JESD51 열저항 규격표** + 부품 안전성 표가 포함된 **HTML 보고서** 및 Excel 호환 UTF-8 **CSV**
-- **고속 병렬 선형 솔버**: CSR 희소 행렬 + Rayon 병렬 Jacobi-PCG
+- **고속 병렬 선형 솔버**: CSR 희소 행렬 + Rayon 병렬 Jacobi-PCG (최대 격자 해상도 104, 협력 취소·진행률 콜백 지원)
 
 ### 2. 실제 유체 열역학 사이클 · 습공기선도(HVAC) & 물성 솔버 (`kthermo-core::fluids`, `cycles`, `psychrometrics`, `hx`)
 - **실제 유체 10종**: Water/Steam (IAPWS Wagner $P_{\text{sat}}$), Air, R134a, R410A, R1234yf, CO₂, Ammonia, Nitrogen, Hydrogen, Methane — Peng-Robinson 상태방정식 이탈 함수 + Lee-Kesler 포화곡선

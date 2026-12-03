@@ -6,6 +6,8 @@
 //! - Crank-Nicolson implicit transient time integration (`\rho cp dT/dt`) with timeline snapshots
 //! - Vertex-mapped temperature, heat-flux vector `q'' = -k \nabla T`, and thermo-elastic von Mises thermal stress `\sigma_th`
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use glam::Vec3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -211,7 +213,11 @@ impl CsrMatrix {
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    if a.len() >= 16_384 {
+        a.par_iter().zip(b.par_iter()).map(|(x, y)| x * y).sum()
+    } else {
+        a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    }
 }
 
 /// Solves `A x = b` using Jacobi-Preconditioned Conjugate Gradient (PCG).
@@ -280,110 +286,175 @@ fn solve_pcg(
     (iters, rel_res, history)
 }
 
-/// Ray-triangle intersection along `+Z` (Möller–Trumbore) for watertight mesh inside/outside parity test.
-fn ray_intersects_tri_plus_z(origin: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> bool {
-    // Small deterministic irrational XY nudge avoids exact vertex/edge grazing degeneracies
-    let dir = Vec3::new(1.37e-6, -2.11e-6, 1.0);
-    let e1 = v1 - v0;
-    let e2 = v2 - v0;
-    let h = dir.cross(e2);
-    let a = e1.dot(h);
-    if a.abs() < 1e-12 {
-        return false;
+/// Exact vertical `+Z` ray intersection with triangle `(v0, v1, v2)` at `(rx, ry)` returning `Some(z_hit)`.
+#[inline]
+fn vertical_ray_tri_hit_z(
+    rx: f32,
+    ry: f32,
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+) -> Option<f32> {
+    let e1x = v1[0] - v0[0];
+    let e1y = v1[1] - v0[1];
+    let e2x = v2[0] - v0[0];
+    let e2y = v2[1] - v0[1];
+    let det = e1x * e2y - e1y * e2x;
+    if det.abs() < 1e-14 {
+        return None;
     }
-    let f = 1.0 / a;
-    let s = origin - v0;
-    let u = f * s.dot(h);
+    let inv_det = 1.0 / det;
+    let sx = rx - v0[0];
+    let sy = ry - v0[1];
+    let u = (sx * e2y - sy * e2x) * inv_det;
     if !(0.0..=1.0).contains(&u) {
-        return false;
+        return None;
     }
-    let q = s.cross(e1);
-    let v = f * dir.dot(q);
+    let v = (e1x * sy - e1y * sx) * inv_det;
     if v < 0.0 || u + v > 1.0 {
-        return false;
+        return None;
     }
-    let t = f * e2.dot(q);
-    t > 1e-7
+    Some(v0[2] + u * (v1[2] - v0[2]) + v * (v2[2] - v0[2]))
 }
 
-fn point_in_body(
-    pt: Vec3,
-    cell_size: Vec3,
-    body: &BodyPart,
+/// Fast XY-binned Z-scanline voxelizer for arbitrary watertight `CustomMesh` bodies (`O(N_tri + Nx*Ny*k_bin)`).
+/// Returns `(cell_index)` list for all grid cells inside `body.mesh`.
+#[allow(clippy::too_many_arguments)]
+fn voxelize_custom_mesh_scanline(
+    mesh: &TriMesh,
     body_bounds: ([f32; 3], [f32; 3]),
-) -> bool {
+    b_min: [f32; 3],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+) -> Vec<usize> {
+    if mesh.indices.is_empty() || mesh.positions.is_empty() {
+        return Vec::new();
+    }
     let (mn, mx) = body_bounds;
-    let pad = 0.5001 * cell_size;
-    if pt.x < mn[0] - pad.x
-        || pt.x > mx[0] + pad.x
-        || pt.y < mn[1] - pad.y
-        || pt.y > mx[1] + pad.y
-        || pt.z < mn[2] - pad.z
-        || pt.z > mx[2] + pad.z
-    {
-        return false;
-    }
-    match body.shape {
-        VolumeShape::Box { min, max } => {
-            let cx = 0.5 * (min[0] + max[0]);
-            let cy = 0.5 * (min[1] + max[1]);
-            let cz = 0.5 * (min[2] + max[2]);
-            let hx = (0.5 * (max[0] - min[0])).max(0.5001 * cell_size.x);
-            let hy = (0.5 * (max[1] - min[1])).max(0.5001 * cell_size.y);
-            let hz = (0.5 * (max[2] - min[2])).max(0.5001 * cell_size.z);
-            (pt.x - cx).abs() <= hx && (pt.y - cy).abs() <= hy && (pt.z - cz).abs() <= hz
-        }
-        VolumeShape::CylinderZ {
-            center_xy,
-            z0,
-            z1,
-            r_inner,
-            r_outer,
-        } => {
-            if pt.z < z0 || pt.z > z1 {
-                return false;
+    let ix0 = (((mn[0] - b_min[0]) / dx).floor() as isize - 1).clamp(0, nx as isize - 1) as usize;
+    let ix1 = (((mx[0] - b_min[0]) / dx).ceil() as isize + 1).clamp(0, nx as isize - 1) as usize;
+    let iy0 = (((mn[1] - b_min[1]) / dy).floor() as isize - 1).clamp(0, ny as isize - 1) as usize;
+    let iy1 = (((mx[1] - b_min[1]) / dy).ceil() as isize + 1).clamp(0, ny as isize - 1) as usize;
+    let iz0 = (((mn[2] - b_min[2]) / dz).floor() as isize - 1).clamp(0, nz as isize - 1) as usize;
+    let iz1 = (((mx[2] - b_min[2]) / dz).ceil() as isize + 1).clamp(0, nz as isize - 1) as usize;
+
+    let bx_len = ix1 - ix0 + 1;
+    let by_len = iy1 - iy0 + 1;
+    let mut xy_bins: Vec<Vec<u32>> = vec![Vec::new(); bx_len * by_len];
+
+    // Small irrational XY nudge avoids exact shared-edge/vertex ray degeneracies while staying inside the column bin
+    let nudge_x = 1.37e-4 * dx;
+    let nudge_y = -2.11e-4 * dy;
+    let pad_x = nudge_x.abs() + 1e-6;
+    let pad_y = nudge_y.abs() + 1e-6;
+
+    for (ti, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            mesh.positions.get(i0 as usize),
+            mesh.positions.get(i1 as usize),
+            mesh.positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let tx_min = p0[0].min(p1[0]).min(p2[0]) - pad_x;
+        let tx_max = p0[0].max(p1[0]).max(p2[0]) + pad_x;
+        let ty_min = p0[1].min(p1[1]).min(p2[1]) - pad_y;
+        let ty_max = p0[1].max(p1[1]).max(p2[1]) + pad_y;
+
+        let c_x0 = (((tx_min - b_min[0]) / dx - 0.5).floor() as isize)
+            .clamp(ix0 as isize, ix1 as isize) as usize;
+        let c_x1 = (((tx_max - b_min[0]) / dx - 0.5).ceil() as isize)
+            .clamp(ix0 as isize, ix1 as isize) as usize;
+        let c_y0 = (((ty_min - b_min[1]) / dy - 0.5).floor() as isize)
+            .clamp(iy0 as isize, iy1 as isize) as usize;
+        let c_y1 = (((ty_max - b_min[1]) / dy - 0.5).ceil() as isize)
+            .clamp(iy0 as isize, iy1 as isize) as usize;
+
+        for cy in c_y0..=c_y1 {
+            let row_off = (cy - iy0) * bx_len;
+            for cx in c_x0..=c_x1 {
+                xy_bins[row_off + (cx - ix0)].push(ti as u32);
             }
-            let dx = pt.x - center_xy[0];
-            let dy = pt.y - center_xy[1];
-            let r2 = dx * dx + dy * dy;
-            r2 >= r_inner * r_inner && r2 <= r_outer * r_outer
-        }
-        VolumeShape::CustomMesh => {
-            let mut hits = 0u32;
-            for &[i0, i1, i2] in &body.mesh.indices {
-                let v0 = Vec3::from_array(body.mesh.positions[i0 as usize]);
-                let v1 = Vec3::from_array(body.mesh.positions[i1 as usize]);
-                let v2 = Vec3::from_array(body.mesh.positions[i2 as usize]);
-                // Quick XY triangle AABB reject
-                let tx_min = v0.x.min(v1.x).min(v2.x) - 1e-5;
-                let tx_max = v0.x.max(v1.x).max(v2.x) + 1e-5;
-                if pt.x < tx_min || pt.x > tx_max {
-                    continue;
-                }
-                let ty_min = v0.y.min(v1.y).min(v2.y) - 1e-5;
-                let ty_max = v0.y.max(v1.y).max(v2.y) + 1e-5;
-                if pt.y < ty_min || pt.y > ty_max {
-                    continue;
-                }
-                if ray_intersects_tri_plus_z(pt, v0, v1, v2) {
-                    hits += 1;
-                }
-            }
-            hits % 2 == 1
         }
     }
+
+    let n_cols = bx_len * by_len;
+    (0..n_cols)
+        .into_par_iter()
+        .flat_map_iter(|col_idx| {
+            let bin = &xy_bins[col_idx];
+            if bin.is_empty() {
+                return Vec::new();
+            }
+            let lx = col_idx % bx_len;
+            let ly = col_idx / bx_len;
+            let ix = ix0 + lx;
+            let iy = iy0 + ly;
+            let rx = b_min[0] + (ix as f32 + 0.5) * dx + nudge_x;
+            let ry = b_min[1] + (iy as f32 + 0.5) * dy + nudge_y;
+
+            let mut z_hits = Vec::with_capacity(8);
+            for &ti in bin {
+                let [i0, i1, i2] = mesh.indices[ti as usize];
+                let v0 = mesh.positions[i0 as usize];
+                let v1 = mesh.positions[i1 as usize];
+                let v2 = mesh.positions[i2 as usize];
+                if let Some(zh) = vertical_ray_tri_hit_z(rx, ry, v0, v1, v2) {
+                    z_hits.push(zh);
+                }
+            }
+            if z_hits.len() < 2 {
+                return Vec::new();
+            }
+            z_hits.sort_by(f32::total_cmp);
+
+            let mut cells = Vec::new();
+            let base_xy = ix + iy * nx;
+            let stride_z = nx * ny;
+            for iz in iz0..=iz1 {
+                let zc = b_min[2] + (iz as f32 + 0.5) * dz;
+                let below = z_hits.partition_point(|&hz| hz < zc);
+                if below % 2 == 1 {
+                    cells.push(base_xy + iz * stride_z);
+                }
+            }
+            cells
+        })
+        .collect()
 }
 
 /// Solves the 3D steady-state or transient multi-body heat transfer & thermo-elastic problem.
 pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolution3D> {
+    solve_thermal_3d_with_progress(scene, None, &|_, _| {})
+}
+
+/// Solves the 3D thermal problem with cooperative cancellation (`cancel`) and live progress updates `(0..=100, stage_label)`.
+pub fn solve_thermal_3d_with_progress(
+    scene: &ThermalScene3D,
+    cancel: Option<&AtomicBool>,
+    on_progress: &(dyn Fn(u8, &str) + Sync),
+) -> anyhow::Result<ThermalSolution3D> {
+    let check_cancel = || -> anyhow::Result<()> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            anyhow::bail!("사용자에 의해 3D 열해석이 취소되었습니다");
+        }
+        Ok(())
+    };
+
     if scene.bodies.is_empty() {
         anyhow::bail!("3D 해석 대상 부품(Body)이 없습니다");
     }
+    check_cancel()?;
+    on_progress(5, "격자 생성 및 CAD 고속 복셀화 중...");
 
     let (b_min, b_max) = scene.bounds();
     let span = Vec3::from_array(b_max) - Vec3::from_array(b_min);
     let max_span = span.x.max(span.y).max(span.z).max(1e-4);
-    let n_max = scene.grid_resolution.clamp(14, 84);
+    let n_max = scene.grid_resolution.clamp(14, 104);
     let nx = ((span.x / max_span * n_max as f32).round() as usize).clamp(8, n_max);
     let ny = ((span.y / max_span * n_max as f32).round() as usize).clamp(8, n_max);
     let nz = ((span.z / max_span * n_max as f32).round() as usize).clamp(8, n_max);
@@ -405,28 +476,110 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         .map(BodyPart::effective_material)
         .collect();
 
-    // Classify every grid cell into `Option<body_idx>` in parallel (later body wins on overlap so Die/Pipe overrides)
-    let mut cell_body: Vec<Option<usize>> = (0..n_grid)
-        .into_par_iter()
-        .map(|idx| {
-            let ix = idx % nx;
-            let iy = (idx / nx) % ny;
-            let iz = idx / (nx * ny);
-            let pt = Vec3::new(
-                b_min[0] + (ix as f32 + 0.5) * dx,
-                b_min[1] + (iy as f32 + 0.5) * dy,
-                b_min[2] + (iz as f32 + 0.5) * dz,
-            );
-            let cell_size = Vec3::new(dx, dy, dz);
-            let mut hit = None;
-            for (bi, body) in scene.bodies.iter().enumerate() {
-                if point_in_body(pt, cell_size, body, body_bounds[bi]) {
-                    hit = Some(bi);
+    // Classify every grid cell into `Option<body_idx>` in ascending body order (later body wins on overlap)
+    let mut cell_body: Vec<Option<usize>> = vec![None; n_grid];
+    let cell_size = Vec3::new(dx, dy, dz);
+    for (bi, body) in scene.bodies.iter().enumerate() {
+        check_cancel()?;
+        match body.shape {
+            VolumeShape::Box { min, max } => {
+                let cx = 0.5 * (min[0] + max[0]);
+                let cy = 0.5 * (min[1] + max[1]);
+                let cz = 0.5 * (min[2] + max[2]);
+                let hx = (0.5 * (max[0] - min[0])).max(0.5001 * cell_size.x);
+                let hy = (0.5 * (max[1] - min[1])).max(0.5001 * cell_size.y);
+                let hz = (0.5 * (max[2] - min[2])).max(0.5001 * cell_size.z);
+                let ix0 = (((cx - hx - b_min[0]) / dx).floor() as isize - 1)
+                    .clamp(0, nx as isize - 1) as usize;
+                let ix1 = (((cx + hx - b_min[0]) / dx).ceil() as isize + 1)
+                    .clamp(0, nx as isize - 1) as usize;
+                let iy0 = (((cy - hy - b_min[1]) / dy).floor() as isize - 1)
+                    .clamp(0, ny as isize - 1) as usize;
+                let iy1 = (((cy + hy - b_min[1]) / dy).ceil() as isize + 1)
+                    .clamp(0, ny as isize - 1) as usize;
+                let iz0 = (((cz - hz - b_min[2]) / dz).floor() as isize - 1)
+                    .clamp(0, nz as isize - 1) as usize;
+                let iz1 = (((cz + hz - b_min[2]) / dz).ceil() as isize + 1)
+                    .clamp(0, nz as isize - 1) as usize;
+                for iz in iz0..=iz1 {
+                    let zc = b_min[2] + (iz as f32 + 0.5) * dz;
+                    if (zc - cz).abs() > hz {
+                        continue;
+                    }
+                    let z_off = iz * nx * ny;
+                    for iy in iy0..=iy1 {
+                        let yc = b_min[1] + (iy as f32 + 0.5) * dy;
+                        if (yc - cy).abs() > hy {
+                            continue;
+                        }
+                        let yz_off = z_off + iy * nx;
+                        for ix in ix0..=ix1 {
+                            let xc = b_min[0] + (ix as f32 + 0.5) * dx;
+                            if (xc - cx).abs() <= hx {
+                                cell_body[yz_off + ix] = Some(bi);
+                            }
+                        }
+                    }
                 }
             }
-            hit
-        })
-        .collect();
+            VolumeShape::CylinderZ {
+                center_xy,
+                z0,
+                z1,
+                r_inner,
+                r_outer,
+            } => {
+                let r_in2 = r_inner * r_inner;
+                let r_out2 = r_outer * r_outer;
+                let ix0 = (((center_xy[0] - r_outer - b_min[0]) / dx).floor() as isize - 1)
+                    .clamp(0, nx as isize - 1) as usize;
+                let ix1 = (((center_xy[0] + r_outer - b_min[0]) / dx).ceil() as isize + 1)
+                    .clamp(0, nx as isize - 1) as usize;
+                let iy0 = (((center_xy[1] - r_outer - b_min[1]) / dy).floor() as isize - 1)
+                    .clamp(0, ny as isize - 1) as usize;
+                let iy1 = (((center_xy[1] + r_outer - b_min[1]) / dy).ceil() as isize + 1)
+                    .clamp(0, ny as isize - 1) as usize;
+                let iz0 = (((z0 - b_min[2]) / dz).floor() as isize - 1).clamp(0, nz as isize - 1)
+                    as usize;
+                let iz1 =
+                    (((z1 - b_min[2]) / dz).ceil() as isize + 1).clamp(0, nz as isize - 1) as usize;
+                for iz in iz0..=iz1 {
+                    let zc = b_min[2] + (iz as f32 + 0.5) * dz;
+                    if zc < z0 || zc > z1 {
+                        continue;
+                    }
+                    let z_off = iz * nx * ny;
+                    for iy in iy0..=iy1 {
+                        let dyc = b_min[1] + (iy as f32 + 0.5) * dy - center_xy[1];
+                        let yz_off = z_off + iy * nx;
+                        for ix in ix0..=ix1 {
+                            let dxc = b_min[0] + (ix as f32 + 0.5) * dx - center_xy[0];
+                            let r2 = dxc * dxc + dyc * dyc;
+                            if r2 >= r_in2 && r2 <= r_out2 {
+                                cell_body[yz_off + ix] = Some(bi);
+                            }
+                        }
+                    }
+                }
+            }
+            VolumeShape::CustomMesh => {
+                let inside = voxelize_custom_mesh_scanline(
+                    &body.mesh,
+                    body_bounds[bi],
+                    b_min,
+                    nx,
+                    ny,
+                    nz,
+                    dx,
+                    dy,
+                    dz,
+                );
+                for cidx in inside {
+                    cell_body[cidx] = Some(bi);
+                }
+            }
+        }
+    }
 
     // Ensure thin bodies (like a 0.6 mm TIM layer or thin-walled STL shell) always capture the cells touching their vertices/faces
     for (bi, body) in scene.bodies.iter().enumerate() {
@@ -1020,6 +1173,9 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
 
         let stride = (n_steps / 30).max(1);
         for step in 1..=n_steps {
+            check_cancel()?;
+            let pct = 20 + ((step * 68) / n_steps.max(1)).min(68) as u8;
+            on_progress(pct, &format!("과도 열해석 스텝 {step}/{n_steps}..."));
             let t_prev = t_dof.clone();
             let t_mid = ((step as f64 - 0.35) * dt).min(scene.transient_duration_s);
             let q_scales: Vec<f64> = scene
@@ -1094,6 +1250,12 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             4
         };
         for outer in 1..=max_outer {
+            check_cancel()?;
+            let pct = 22 + ((outer * 62) / max_outer.max(1)).min(62) as u8;
+            on_progress(
+                pct,
+                &format!("3D FVM 비선형 수렴 계산 ({outer}/{max_outer})..."),
+            );
             nonlin_iters = outer;
             let t_prev = t_dof.clone();
             let cfd_arg = if cfd_geom.is_some() {
@@ -1418,6 +1580,9 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
             }
         })
         .collect();
+
+    check_cancel()?;
+    on_progress(90, "표면 온도·열유속·열응력 및 규격 진단 후처리 중...");
 
     // Project onto every surface vertex
     let mut vertex_temps_k = Vec::with_capacity(combined_mesh.positions.len());
@@ -1747,6 +1912,7 @@ pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolutio
         diagnosis_en,
     };
     sol.jedec_metrics = crate::jedec::compute_jedec_metrics(scene, &sol);
+    on_progress(100, "3D 열해석 완료");
     Ok(sol)
 }
 
@@ -2095,6 +2261,92 @@ pub fn build_warped_mesh(
     (warped, max_disp_m * 1e6)
 }
 
+/// Builds a viewport-ready display mesh composing thermal warpage (`warpage_scale`),
+/// radial/Z exploded assembly separation (`explode_factor` in `0.0..=1.0`),
+/// and per-body visibility filtering (`hidden_bodies`), while keeping vertex indices aligned
+/// with `sol.vertex_temps_k` / `vertex_flux_w_m2` / `vertex_stress_mpa`.
+pub fn build_display_mesh(
+    scene: &ThermalScene3D,
+    sol: &ThermalSolution3D,
+    warpage_scale: f32,
+    explode_factor: f32,
+    hidden_bodies: &[bool],
+) -> (TriMesh, f64) {
+    let (mut mesh, max_um) = if warpage_scale > 0.5 {
+        build_warped_mesh(scene, sol, warpage_scale)
+    } else {
+        (sol.combined_mesh.clone(), 0.0)
+    };
+
+    let any_hidden = hidden_bodies.iter().any(|&h| h);
+    let do_explode = explode_factor > 1e-3 && scene.bodies.len() > 1;
+    if !any_hidden && !do_explode {
+        return (mesh, max_um);
+    }
+
+    let mn = Vec3::from_array(sol.grid_min);
+    let mx = Vec3::from_array(sol.grid_max);
+    let assembly_center = 0.5 * (mn + mx);
+    let diag = (mx - mn).length().max(0.02);
+
+    // Precompute per-body vertex ranges and index ranges
+    let mut vert_ranges = Vec::with_capacity(scene.bodies.len());
+    let mut tri_ranges = Vec::with_capacity(scene.bodies.len());
+    let mut v_off = 0usize;
+    let mut t_off = 0usize;
+    for b in &scene.bodies {
+        let vc = b.mesh.positions.len();
+        let tc = b.mesh.indices.len();
+        let v_end = (v_off + vc).min(mesh.positions.len());
+        let t_end = (t_off + tc).min(mesh.indices.len());
+        vert_ranges.push((v_off, v_end));
+        tri_ranges.push((t_off, t_end));
+        v_off = v_end;
+        t_off = t_end;
+    }
+
+    if do_explode {
+        for (bi, b) in scene.bodies.iter().enumerate() {
+            let (vs, ve) = vert_ranges[bi];
+            if vs >= ve {
+                continue;
+            }
+            let (bmn, bmx) = b.mesh.bounds();
+            let b_center = 0.5 * (Vec3::from_array(bmn) + Vec3::from_array(bmx));
+            let mut dir = b_center - assembly_center;
+            if dir.length_squared() < 1e-8 {
+                // Separate co-centered stacked layers gently along +Z by body index
+                dir = Vec3::new(
+                    0.0,
+                    0.0,
+                    (bi as f32 - 0.5 * (scene.bodies.len() as f32 - 1.0)) * diag * 0.25,
+                );
+            }
+            // Emphasize Z separation slightly for PCB/TIM/Heatsink stacks
+            let offset =
+                Vec3::new(dir.x * 1.1, dir.y * 1.1, dir.z * 1.65) * (explode_factor * 1.35);
+            for p in &mut mesh.positions[vs..ve] {
+                p[0] += offset.x;
+                p[1] += offset.y;
+                p[2] += offset.z;
+            }
+        }
+    }
+
+    if any_hidden {
+        let mut filtered_indices = Vec::with_capacity(mesh.indices.len());
+        for (bi, &(ts, te)) in tri_ranges.iter().enumerate() {
+            if hidden_bodies.get(bi).copied().unwrap_or(false) {
+                continue;
+            }
+            filtered_indices.extend_from_slice(&mesh.indices[ts..te]);
+        }
+        mesh.indices = filtered_indices;
+    }
+
+    (mesh, max_um)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2313,6 +2565,67 @@ mod tests {
         assert!(
             max_um > 1.0,
             "Expected nonzero thermal expansion: {max_um} um"
+        );
+    }
+
+    #[test]
+    fn scanline_custom_mesh_voxelizer_and_cancellable_progress_solver_work() {
+        use crate::materials::SolidMaterialId;
+        use crate::mesh3d::{HeatLoadProfile, TriMesh, VolumeShape};
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+        let box_mesh = TriMesh::box_solid([-0.02, -0.02, 0.0], [0.02, 0.02, 0.02]);
+        let sc_analytic = ThermalScene3D {
+            title: "AnalyticBox".into(),
+            bodies: vec![BodyPart {
+                name: "Block".into(),
+                material: SolidMaterialId::Aluminum6061,
+                custom_material: None,
+                heat_power_w: 12.0,
+                fixed_temperature_k: None,
+                mesh: box_mesh.clone(),
+                shape: VolumeShape::Box {
+                    min: [-0.02, -0.02, 0.0],
+                    max: [0.02, 0.02, 0.02],
+                },
+                load_profile: HeatLoadProfile::Constant,
+            }],
+            grid_resolution: 22,
+            ..ThermalScene3D::default()
+        };
+        let mut sc_custom = sc_analytic.clone();
+        sc_custom.bodies[0].shape = VolumeShape::CustomMesh;
+
+        let sol_box = solve_thermal_3d(&sc_analytic).expect("analytic solve");
+        let last_pct = AtomicU8::new(0);
+        let cancel_false = AtomicBool::new(false);
+        let sol_mesh = solve_thermal_3d_with_progress(&sc_custom, Some(&cancel_false), &|p, _| {
+            last_pct.store(p, Ordering::Relaxed);
+        })
+        .expect("custom scanline solve");
+
+        assert_eq!(last_pct.load(Ordering::Relaxed), 100);
+        assert!(
+            (sol_mesh.t_max_k - sol_box.t_max_k).abs() < 0.5,
+            "Scanline CustomMesh Tmax ({:.2}K) should match Box Tmax ({:.2}K)",
+            sol_mesh.t_max_k,
+            sol_box.t_max_k
+        );
+
+        // Verify cooperative cancellation
+        let cancel_true = AtomicBool::new(true);
+        let cancelled = solve_thermal_3d_with_progress(&sc_custom, Some(&cancel_true), &|_, _| {});
+        assert!(cancelled.is_err(), "Expected cancelled solve to return Err");
+
+        // Verify build_display_mesh visibility filtering & explode
+        let sc_cpu = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        let sol_cpu = solve_thermal_3d(&sc_cpu).expect("cpu solve");
+        let mut hidden = vec![false; sc_cpu.bodies.len()];
+        hidden[0] = true;
+        let (disp_hidden, _) = build_display_mesh(&sc_cpu, &sol_cpu, 0.0, 0.4, &hidden);
+        assert!(
+            disp_hidden.indices.len() < sol_cpu.combined_mesh.indices.len(),
+            "Hiding body 0 must reduce rendered triangle count"
         );
     }
 }
