@@ -1959,9 +1959,17 @@ fn draw_thermal_3d_tab(
                     ));
 
                     let mut amb_c = state.scene_3d.t_ambient_k - 273.15;
+                    let amb_range = if state.active_preset_3d
+                        == ThermalPreset3D::JetEngineTurbineBlade
+                        || amb_c > 120.0
+                    {
+                        -40.0..=1600.0
+                    } else {
+                        -20.0..=120.0
+                    };
                     if ui
                         .add(
-                            Slider::new(&mut amb_c, -20.0..=80.0)
+                            Slider::new(&mut amb_c, amb_range)
                                 .text(lang.pick("주변 유체 온도 [°C]", "Ambient Temp [°C]")),
                         )
                         .changed()
@@ -4120,6 +4128,15 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                     *changed = true;
                 }
 
+                if state.cycle_cfg.kind == CycleKind::Turbojet {
+                    *changed |= ui
+                        .add(
+                            Slider::new(&mut state.cycle_cfg.flight_mach, 0.0..=2.2)
+                                .text(lang.pick("비행 마하수 M₀", "Flight Mach M₀")),
+                        )
+                        .changed();
+                }
+
                 if state.ux_level == UxLevel::Expert {
                     *changed |= ui
                         .add(
@@ -4181,16 +4198,38 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                         "🔗 Apply Cycle Boundary Condition to 3D FEA",
                     ))
                     .on_hover_text(lang.pick(
-                        "사이클의 작동 온도와 열부하를 3D 열전달 시뮬레이터의 경계조건으로 바로 전달합니다",
-                        "Couples cycle fluid temperature & heat transfer to the 3D FEA model",
+                        "사이클의 작동 온도와 열부하를 3D 열전달 시뮬레이터의 경계조건으로 바로 전달합니다 (제트엔진 선택 시 고압 터빈 블레이드 3D 모델로 자동 연동)",
+                        "Couples cycle fluid temperature to 3D FEA (Turbojet auto-loads the 3D HPT Turbine Blade model)",
                     ))
                     .clicked()
                 {
-                    if let Some(ref cyc) = state.cycle_result {
-                        if let Some(first_st) = cyc.states.first() {
+                    if let Some(ref cyc) = state.cycle_result.clone() {
+                        state.push_undo_snapshot();
+                        if state.cycle_cfg.kind == CycleKind::Turbojet {
+                            state.active_preset_3d = ThermalPreset3D::JetEngineTurbineBlade;
+                            let mut blade =
+                                ThermalScene3D::from_preset(ThermalPreset3D::JetEngineTurbineBlade);
+                            // Couple combustor TIT (state 3) with ~100K film-cooling recovery to 3D blade gas temp
+                            if let Some(tit) = cyc.states.get(3) {
+                                blade.t_ambient_k = (tit.state.t_k - 100.0).clamp(900.0, 1700.0);
+                            }
+                            // Couple compressor exit bleed air (state 2) to internal blade cooling channels
+                            if let Some(comp_out) = cyc.states.get(2) {
+                                let t_bleed = comp_out.state.t_k.clamp(450.0, 950.0);
+                                for b in &mut blade.bodies {
+                                    if b.name.starts_with("Cooling_Channel") {
+                                        b.fixed_temperature_k = Some(t_bleed);
+                                    }
+                                }
+                            }
+                            state.scene_3d = blade;
+                            state.sync_hidden_bodies_len();
+                            let (mn, mx) = state.scene_3d.bounds();
+                            state.camera.fit_bounds(mn, mx);
+                        } else if let Some(first_st) = cyc.states.first() {
                             state.scene_3d.t_ambient_k = first_st.state.t_k.clamp(240.0, 600.0);
                         }
-                        state.run_3d_solver();
+                        state.start_3d_solver_async();
                         state.tab = WorkspaceTab::Thermal3D;
                     }
                 }
@@ -4316,6 +4355,43 @@ fn draw_cycle_summary_and_tables(ui: &mut Ui, cyc: &CycleResult, lang: Lang) {
             Color32::from_rgb(248, 113, 113),
         );
     });
+
+    if let Some(ref p) = cyc.propulsion {
+        ui.add_space(6.0);
+        ui.columns(4, |cols| {
+            metric_box(
+                &mut cols[0],
+                lang.pick("순 추력 (비추력)", "Thrust (Spec.)"),
+                &format!("{:.1} kN ({:.0})", p.thrust_kn, p.specific_thrust_n_s_kg),
+                Color32::from_rgb(251, 146, 60),
+            );
+            metric_box(
+                &mut cols[1],
+                lang.pick("배기 / 비행 속도", "Jet / Flight Vel"),
+                &format!(
+                    "{:.0} / {:.0} m/s",
+                    p.exhaust_velocity_m_s, p.flight_velocity_m_s
+                ),
+                Color32::from_rgb(56, 189, 248),
+            );
+            metric_box(
+                &mut cols[2],
+                lang.pick("연료소비율 TSFC", "TSFC"),
+                &format!("{:.1} g/(kN·s)", p.tsfc_g_kn_s),
+                Color32::from_rgb(253, 224, 71),
+            );
+            metric_box(
+                &mut cols[3],
+                lang.pick("추진 / 종합 효율", "η_p / η_overall"),
+                &format!(
+                    "{:.1}% / {:.1}%",
+                    p.propulsive_efficiency * 100.0,
+                    p.overall_efficiency * 100.0
+                ),
+                Color32::from_rgb(134, 239, 172),
+            );
+        });
+    }
 
     ui.add_space(6.0);
     egui::Grid::new("cycle_states_grid")

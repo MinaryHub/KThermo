@@ -99,6 +99,7 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or("rankine")
             {
                 "brayton" => CycleKind::Brayton,
+                "turbojet" | "jet" | "jetengine" => CycleKind::Turbojet,
                 "ccgt" | "combined" | "combinedcycle" => CycleKind::CombinedCycle,
                 "sco2" | "supercriticalco2" => CycleKind::SupercriticalCo2,
                 "orc" | "organicrankine" => CycleKind::OrganicRankine,
@@ -119,6 +120,7 @@ fn main() -> anyhow::Result<()> {
                     "cop_cooling": res.cop_cooling,
                     "net_power_kw": res.net_power_w * 1e-3,
                     "total_exergy_destruction_kw": res.total_exergy_destruction_w * 1e-3,
+                    "propulsion": res.propulsion,
                     "components": res.components,
                 }))?
             );
@@ -158,6 +160,9 @@ fn main() -> anyhow::Result<()> {
                 "battery" => ThermalPreset3D::BatteryPackCooling,
                 "pipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "pcb" => ThermalPreset3D::MultiChipPcb,
+                "jet" | "turbine" | "jetturbine" | "blade" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let mut scene = ThermalScene3D::from_preset(preset);
@@ -345,6 +350,9 @@ fn main() -> anyhow::Result<()> {
                 "battery" => ThermalPreset3D::BatteryPackCooling,
                 "pipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "pcb" => ThermalPreset3D::MultiChipPcb,
+                "jet" | "turbine" | "jetturbine" | "blade" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
@@ -376,6 +384,9 @@ fn main() -> anyhow::Result<()> {
                 "battery" => ThermalPreset3D::BatteryPackCooling,
                 "pipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "pcb" => ThermalPreset3D::MultiChipPcb,
+                "jet" | "turbine" | "jetturbine" | "blade" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
@@ -393,6 +404,9 @@ fn main() -> anyhow::Result<()> {
                 "battery" => ThermalPreset3D::BatteryPackCooling,
                 "pipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "pcb" => ThermalPreset3D::MultiChipPcb,
+                "jet" | "turbine" | "jetturbine" | "blade" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let tpl_str = args
@@ -435,6 +449,9 @@ fn main() -> anyhow::Result<()> {
             {
                 "battery" => ThermalPreset3D::BatteryPackCooling,
                 "pcb" => ThermalPreset3D::MultiChipPcb,
+                "jet" | "turbine" | "jetturbine" | "blade" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
@@ -502,6 +519,9 @@ fn main() -> anyhow::Result<()> {
             {
                 "battery" => ThermalPreset3D::BatteryPackCooling,
                 "pcb" => ThermalPreset3D::MultiChipPcb,
+                "jet" | "turbine" | "jetturbine" | "blade" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
@@ -527,6 +547,9 @@ fn main() -> anyhow::Result<()> {
             {
                 "battery" => ThermalPreset3D::BatteryPackCooling,
                 "pcb" => ThermalPreset3D::MultiChipPcb,
+                "jet" | "turbine" | "jetturbine" | "blade" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let fan = FanCurvePreset::from_name(args.get(2).map(String::as_str).unwrap_or("80mm"));

@@ -959,6 +959,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let kind = match kind_str.to_ascii_lowercase().as_str() {
                 "rankine" => CycleKind::Rankine,
                 "brayton" => CycleKind::Brayton,
+                "turbojet" | "jet" | "jetengine" => CycleKind::Turbojet,
                 "combinedcycle" | "ccgt" | "combined" => CycleKind::CombinedCycle,
                 "supercriticalco2" | "sco2" => CycleKind::SupercriticalCo2,
                 "organicrankine" | "orc" => CycleKind::OrganicRankine,
@@ -1018,6 +1019,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             if let Some(v) = args.get("cutoff_ratio").and_then(Value::as_f64) {
                 cfg.cutoff_ratio = v;
             }
+            if let Some(v) = args.get("flight_mach").and_then(Value::as_f64) {
+                cfg.flight_mach = v;
+            }
 
             let res =
                 solve_cycle(&cfg).map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
@@ -1058,6 +1062,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "cop_heating": res.cop_heating,
                 "back_work_ratio": res.back_work_ratio,
                 "total_exergy_destruction_kw": res.total_exergy_destruction_w * 1e-3,
+                "propulsion": res.propulsion,
                 "components": res.components,
                 "states": states_out,
                 "summary_ko": res.summary_ko,
@@ -1072,6 +1077,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let kind = match kind_str.to_ascii_lowercase().as_str() {
                 "rankine" => CycleKind::Rankine,
                 "brayton" => CycleKind::Brayton,
+                "turbojet" | "jet" | "jetengine" => CycleKind::Turbojet,
                 "combinedcycle" | "ccgt" | "combined" => CycleKind::CombinedCycle,
                 "supercriticalco2" | "sco2" => CycleKind::SupercriticalCo2,
                 "organicrankine" | "orc" => CycleKind::OrganicRankine,
@@ -1376,6 +1382,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                     "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                     "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                    "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                        ThermalPreset3D::JetEngineTurbineBlade
+                    }
                     _ => ThermalPreset3D::CpuFinnedHeatsink,
                 };
                 ThermalScene3D::from_preset(preset)
@@ -1782,6 +1791,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let cmap = match args
@@ -1859,6 +1871,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let cmap = match args
@@ -1909,6 +1924,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let mut scene = ThermalScene3D::from_preset(preset);
@@ -2010,6 +2028,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let resolutions: Vec<usize> = args
@@ -2037,6 +2058,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let mut scene = ThermalScene3D::from_preset(preset);
@@ -2090,6 +2114,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let mut scene = ThermalScene3D::from_preset(preset);
@@ -2228,6 +2255,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let tpl = DoeTemplate::from_name(
@@ -2261,6 +2291,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             {
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let mut scene = ThermalScene3D::from_preset(preset);
@@ -2301,6 +2334,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             {
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let n_stages = args.get("n_stages").and_then(Value::as_u64).unwrap_or(4) as usize;
@@ -2321,6 +2357,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             {
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let Some(arr) = args.get("measured_probes").and_then(Value::as_array) else {
@@ -2368,6 +2407,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             {
                 "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let fan = FanCurvePreset::from_name(

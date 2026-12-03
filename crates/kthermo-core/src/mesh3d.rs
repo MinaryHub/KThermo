@@ -230,6 +230,104 @@ impl TriMesh {
         }
         mesh
     }
+
+    /// Generates a watertight, smoothly twisted cambered 3D turbine airfoil blade extruded along `+Z` (`z0..z1`).
+    /// Cross-section uses a NACA-style thickness + parabolic camber distribution centered at `x = 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extruded_airfoil(
+        chord_m: f32,
+        max_thickness_m: f32,
+        camber_m: f32,
+        z0: f32,
+        z1: f32,
+        twist_deg: f32,
+        n_chord: usize,
+        n_span: usize,
+    ) -> Self {
+        let nc = n_chord.max(10);
+        let ns = n_span.max(4);
+        // Build closed 2D airfoil loop (upper LE->TE, then lower TE->LE, excluding duplicate endpoints)
+        let mut base_loop: Vec<[f32; 2]> = Vec::with_capacity(nc * 2);
+        let profile_pt = |s: f32, upper: bool| -> [f32; 2] {
+            // Cosine spacing concentrates resolution near the rounded leading edge
+            let u = 0.5 * (1.0 - (std::f32::consts::PI * s).cos());
+            let yt = max_thickness_m
+                * (1.4845 * u.sqrt() - 0.6300 * u - 1.7580 * u * u + 1.4215 * u.powi(3)
+                    - 0.4500 * u.powi(4));
+            let yc = 4.0 * camber_m * u * (1.0 - u);
+            let x = (u - 0.5) * chord_m;
+            let y = if upper { yc + yt } else { yc - yt };
+            [x, y]
+        };
+        for i in 0..=nc {
+            let s = i as f32 / nc as f32;
+            base_loop.push(profile_pt(s, true));
+        }
+        for i in (1..nc).rev() {
+            let s = i as f32 / nc as f32;
+            base_loop.push(profile_pt(s, false));
+        }
+        let n_ring = base_loop.len();
+
+        let mut mesh = Self::new();
+        // Extrude rings from z0 to z1 with gentle aerodynamic twist
+        for kz in 0..=ns {
+            let fz = kz as f32 / ns as f32;
+            let z = z0 + fz * (z1 - z0);
+            let ang = (twist_deg * fz).to_radians();
+            let (sa, ca) = ang.sin_cos();
+            let taper = 1.0 - 0.12 * fz;
+            for &[bx, by] in &base_loop {
+                let sx = bx * taper;
+                let sy = by * taper;
+                let rx = sx * ca - sy * sa;
+                let ry = sx * sa + sy * ca;
+                mesh.positions.push([rx, ry, z]);
+                mesh.normals.push([0.0, 0.0, 0.0]);
+            }
+        }
+        // Side wall quads
+        for kz in 0..ns {
+            let r0 = (kz * n_ring) as u32;
+            let r1 = ((kz + 1) * n_ring) as u32;
+            for i in 0..n_ring {
+                let ni = (i + 1) % n_ring;
+                let a = r0 + i as u32;
+                let b = r0 + ni as u32;
+                let c = r1 + ni as u32;
+                let d = r1 + i as u32;
+                mesh.indices.push([a, c, b]);
+                mesh.indices.push([a, d, c]);
+            }
+        }
+        // Bottom cap (z = z0) and Top cap (z = z1) using centroid fan (airfoil is star-shaped around camber centroid)
+        let bot_center_idx = mesh.positions.len() as u32;
+        mesh.positions.push([0.0, camber_m * 0.55, z0]);
+        mesh.normals.push([0.0, 0.0, -1.0]);
+        for i in 0..n_ring {
+            let ni = (i + 1) % n_ring;
+            mesh.indices.push([bot_center_idx, i as u32, ni as u32]);
+        }
+
+        let top_ring_off = (ns * n_ring) as u32;
+        let top_ang = twist_deg.to_radians();
+        let (tsa, tca) = top_ang.sin_cos();
+        let ty_c = camber_m * 0.55 * 0.88;
+        let top_center_idx = mesh.positions.len() as u32;
+        mesh.positions.push([-ty_c * tsa, ty_c * tca, z1]);
+        mesh.normals.push([0.0, 0.0, 1.0]);
+        for i in 0..n_ring {
+            let ni = (i + 1) % n_ring;
+            mesh.indices.push([
+                top_center_idx,
+                top_ring_off + ni as u32,
+                top_ring_off + i as u32,
+            ]);
+        }
+
+        mesh.recompute_normals();
+        mesh
+    }
 }
 
 /// Analytic volumetric shape hint for exact voxelization (falls back to ray-cast parity on `CustomMesh`).
@@ -334,14 +432,16 @@ pub enum ThermalPreset3D {
     BatteryPackCooling,
     InsulatedSteamPipe,
     MultiChipPcb,
+    JetEngineTurbineBlade,
 }
 
 impl ThermalPreset3D {
-    pub const ALL: [ThermalPreset3D; 4] = [
+    pub const ALL: [ThermalPreset3D; 5] = [
         Self::CpuFinnedHeatsink,
         Self::BatteryPackCooling,
         Self::InsulatedSteamPipe,
         Self::MultiChipPcb,
+        Self::JetEngineTurbineBlade,
     ];
 
     pub fn label_ko(self) -> &'static str {
@@ -350,6 +450,9 @@ impl ThermalPreset3D {
             Self::BatteryPackCooling => "전기차 21700 배터리 팩 & 수냉 플레이트",
             Self::InsulatedSteamPipe => "고온 증기 배관 & 미네랄울 단열재",
             Self::MultiChipPcb => "멀티칩 인쇄회로기판 (SoC + VRM 발열)",
+            Self::JetEngineTurbineBlade => {
+                "제트엔진 고압 터빈 블레이드 (Inconel 718 + TBC + 내부 공랭)"
+            }
         }
     }
 
@@ -359,6 +462,7 @@ impl ThermalPreset3D {
             Self::BatteryPackCooling => "EV 21700 Battery Module & Cold Plate",
             Self::InsulatedSteamPipe => "Insulated High-Temp Steam Pipe",
             Self::MultiChipPcb => "Multi-Chip FR-4 PCB (SoC + VRM)",
+            Self::JetEngineTurbineBlade => "Jet Engine HPT Turbine Blade (Inconel 718 + YSZ TBC)",
         }
     }
 }
@@ -599,6 +703,7 @@ impl ThermalScene3D {
             ThermalPreset3D::BatteryPackCooling => Self::battery_pack_scene(),
             ThermalPreset3D::InsulatedSteamPipe => Self::insulated_pipe_scene(),
             ThermalPreset3D::MultiChipPcb => Self::multichip_pcb_scene(),
+            ThermalPreset3D::JetEngineTurbineBlade => Self::jet_turbine_blade_scene(),
         }
     }
 
@@ -1072,6 +1177,159 @@ impl ThermalScene3D {
                 ThermalProbe {
                     name: "TC2_VRM_Bank".into(),
                     pos_m: [-0.038, 0.0, 0.004],
+                },
+            ],
+            criteria: EngineeringCriteria::default(),
+        }
+    }
+
+    /// Jet Engine High-Pressure Turbine (HPT) Blade Cooling Case Study:
+    /// - Outer Ceramic Thermal Barrier Coating (`YszTbc`, `T_lim = 1400°C`)
+    /// - Inner Twisted Cambered Superalloy Core (`Inconel718`, `T_lim = 980°C`)
+    /// - Cooled Rotor Disk Root Platform (`Inconel718`, `-Z` sink at `460°C`)
+    /// - Dual Internal Bleed-Air Cooling Channels (`480°C` / `495°C` compressor bleed air)
+    /// - High-speed combustor hot gas environment (`1150°C`, `h = 1100 W/(m^2·K)`, `T^4` radiation)
+    pub fn jet_turbine_blade_scene() -> Self {
+        let bodies = vec![
+            // Body 0 (outer shell): YSZ Ceramic Thermal Barrier Coating wrapping the airfoil
+            BodyPart {
+                name: "TBC_Ceramic_Outer_Coat".into(),
+                material: SolidMaterialId::YszTbc,
+                mesh: TriMesh::extruded_airfoil(0.048, 0.0155, 0.0062, 0.009, 0.070, 8.0, 24, 10),
+                shape: VolumeShape::CustomMesh,
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            // Body 1 (nested inside TBC): Inconel 718 Nickel Superalloy Structural Airfoil Core
+            BodyPart {
+                name: "Airfoil_Core_Inconel718".into(),
+                material: SolidMaterialId::Inconel718,
+                mesh: TriMesh::extruded_airfoil(0.041, 0.0110, 0.0060, 0.009, 0.067, 8.0, 22, 10),
+                shape: VolumeShape::CustomMesh,
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            // Body 2: Fir-Tree Blade Root & Shroud Platform anchored to Rotor Disk
+            BodyPart {
+                name: "Blade_Root_Platform".into(),
+                material: SolidMaterialId::Inconel718,
+                mesh: TriMesh::box_solid([-0.026, -0.011, 0.0], [0.026, 0.016, 0.009]),
+                shape: VolumeShape::Box {
+                    min: [-0.026, -0.011, 0.0],
+                    max: [0.026, 0.016, 0.009],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            // Body 3: Leading-Edge Internal Bleed-Air Cooling Passage (480 °C compressor bleed)
+            BodyPart {
+                name: "Cooling_Channel_Leading".into(),
+                material: SolidMaterialId::Inconel718,
+                mesh: TriMesh::cylinder_z([-0.010, 0.0028], 0.004, 0.061, 0.0, 0.0022, 16),
+                shape: VolumeShape::CylinderZ {
+                    center_xy: [-0.010, 0.0028],
+                    z0: 0.004,
+                    z1: 0.061,
+                    r_inner: 0.0,
+                    r_outer: 0.0022,
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: Some(753.15), // 480 °C bleed air wall
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            // Body 4: Mid-Chord Internal Serpentine Cooling Passage (495 °C bleed air)
+            BodyPart {
+                name: "Cooling_Channel_Mid".into(),
+                material: SolidMaterialId::Inconel718,
+                mesh: TriMesh::cylinder_z([0.000, 0.0042], 0.004, 0.061, 0.0, 0.0020, 16),
+                shape: VolumeShape::CylinderZ {
+                    center_xy: [0.000, 0.0042],
+                    z0: 0.004,
+                    z1: 0.061,
+                    r_inner: 0.0,
+                    r_outer: 0.0020,
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: Some(768.15), // 495 °C bleed air wall
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            // Body 5: Trailing-Edge Pin-Fin Bleed-Air Cooling Passage (510 °C bleed air)
+            BodyPart {
+                name: "Cooling_Channel_Trailing".into(),
+                material: SolidMaterialId::Inconel718,
+                mesh: TriMesh::cylinder_z([0.009, 0.0036], 0.004, 0.060, 0.0, 0.0014, 16),
+                shape: VolumeShape::CylinderZ {
+                    center_xy: [0.009, 0.0036],
+                    z0: 0.004,
+                    z1: 0.060,
+                    r_inner: 0.0,
+                    r_outer: 0.0014,
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: Some(783.15), // 510 °C trailing bleed air
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+        ];
+
+        Self {
+            title: "Jet Engine HPT Turbine Blade (Inconel 718 + YSZ TBC)".into(),
+            bodies,
+            t_ambient_k: 1333.15, // 1060 °C film-cooled combustor hot gas recovery temp
+            h_conv_w_m2_k: 950.0, // High-speed turbine cascade convective coefficient
+            enable_radiation: true,
+            insulate_bottom: false,
+            grid_resolution: 40,
+            transient_duration_s: 0.0,
+            transient_dt_s: 2.0,
+            initial_temperature_k: 753.15,
+            default_contact_resistance_m2_k_w: 0.0,
+            contact_interfaces: vec![ContactInterface {
+                body_a: "TBC_Ceramic_Outer_Coat".into(),
+                body_b: "Airfoil_Core_Inconel718".into(),
+                resistance_m2_k_w: 1.0e-4, // MCrAlY bond-coat + TGO thermal barrier resistance
+            }],
+            face_bcs: vec![
+                FaceBoundaryPatch {
+                    body_name: Some("Blade_Root_Platform".into()),
+                    side: FaceSide::NegZ,
+                    kind: FaceBoundaryKind::FixedTemp { t_k: 733.15 }, // 460 °C cooled rotor disk
+                },
+                FaceBoundaryPatch {
+                    body_name: Some("TBC_Ceramic_Outer_Coat".into()),
+                    side: FaceSide::NegX,
+                    kind: FaceBoundaryKind::HeatFlux { q_w_m2: 120_000.0 }, // Leading-edge stagnation heating
+                },
+            ],
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: 1423.15,
+                axis: crate::cfd_channel::CfdFlowAxis::PosX,
+                ..Default::default()
+            },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_TBC_LeadingEdge".into(),
+                    pos_m: [-0.021, 0.001, 0.040],
+                },
+                ThermalProbe {
+                    name: "TC2_Inconel_MidCore".into(),
+                    pos_m: [-0.002, 0.003, 0.040],
+                },
+                ThermalProbe {
+                    name: "TC3_TrailingEdge".into(),
+                    pos_m: [0.017, 0.001, 0.040],
+                },
+                ThermalProbe {
+                    name: "TC4_Blade_Root".into(),
+                    pos_m: [0.0, 0.002, 0.005],
                 },
             ],
             criteria: EngineeringCriteria::default(),

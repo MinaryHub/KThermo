@@ -18,6 +18,7 @@ use crate::fluids::{
 pub enum CycleKind {
     Rankine,
     Brayton,
+    Turbojet,
     VaporCompression,
     Otto,
     Diesel,
@@ -28,9 +29,10 @@ pub enum CycleKind {
 }
 
 impl CycleKind {
-    pub const ALL: [CycleKind; 9] = [
+    pub const ALL: [CycleKind; 10] = [
         CycleKind::Rankine,
         CycleKind::Brayton,
+        CycleKind::Turbojet,
         CycleKind::CombinedCycle,
         CycleKind::SupercriticalCo2,
         CycleKind::OrganicRankine,
@@ -44,6 +46,7 @@ impl CycleKind {
         match self {
             CycleKind::Rankine => "랭킨 증기 발전 사이클 (Rankine)",
             CycleKind::Brayton => "브레이튼 가스터빈 사이클 (Brayton)",
+            CycleKind::Turbojet => "제트엔진 터보제트 추진 사이클 (Jet Turbojet)",
             CycleKind::CombinedCycle => "복합발전 CCGT (Brayton + HRSG + Rankine)",
             CycleKind::SupercriticalCo2 => "초임계 CO₂ 재생 브레이튼 (sCO₂)",
             CycleKind::OrganicRankine => "유기 랭킨 폐열 발전 사이클 (ORC)",
@@ -58,6 +61,7 @@ impl CycleKind {
         match self {
             CycleKind::Rankine => "Rankine Steam Power Cycle",
             CycleKind::Brayton => "Brayton Gas Turbine Cycle",
+            CycleKind::Turbojet => "Jet Engine Turbojet Propulsion Cycle",
             CycleKind::CombinedCycle => "Combined-Cycle Gas Turbine (CCGT)",
             CycleKind::SupercriticalCo2 => "Supercritical CO2 Recuperated Brayton (sCO2)",
             CycleKind::OrganicRankine => "Organic Rankine Waste-Heat Cycle (ORC)",
@@ -67,6 +71,10 @@ impl CycleKind {
             CycleKind::Stirling => "Stirling Regenerative Cycle",
         }
     }
+}
+
+fn default_flight_mach() -> f64 {
+    0.85
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -99,6 +107,9 @@ pub struct CycleConfig {
     pub compression_ratio: f64,
     /// Cutoff ratio `r_c` (Diesel, typically 1.5..3.0).
     pub cutoff_ratio: f64,
+    /// Flight Mach number `M_0` (Turbojet propulsion, `0.0..=2.5`).
+    #[serde(default = "default_flight_mach")]
+    pub flight_mach: f64,
     /// Heat-source reservoir temperature [K] for 2nd-law exergy destruction.
     pub t_source_k: f64,
     /// Heat-sink reservoir temperature [K] for 2nd-law exergy destruction.
@@ -124,6 +135,7 @@ impl CycleConfig {
                 subcooling_k: 2.0,
                 compression_ratio: 10.0,
                 cutoff_ratio: 2.0,
+                flight_mach: 0.0,
                 t_source_k: 950.0,
                 t_sink_k: 298.15,
             },
@@ -143,6 +155,7 @@ impl CycleConfig {
                 subcooling_k: 0.0,
                 compression_ratio: 14.0,
                 cutoff_ratio: 2.0,
+                flight_mach: 0.0,
                 t_source_k: 1650.0,
                 t_sink_k: 298.15,
             },
@@ -162,6 +175,7 @@ impl CycleConfig {
                 subcooling_k: 4.0,
                 compression_ratio: 4.0,
                 cutoff_ratio: 2.0,
+                flight_mach: 0.0,
                 t_source_k: 278.15,
                 t_sink_k: 308.15,
             },
@@ -181,6 +195,7 @@ impl CycleConfig {
                 subcooling_k: 0.0,
                 compression_ratio: 10.5,
                 cutoff_ratio: 2.0,
+                flight_mach: 0.0,
                 t_source_k: 2500.0,
                 t_sink_k: 303.15,
             },
@@ -200,6 +215,7 @@ impl CycleConfig {
                 subcooling_k: 0.0,
                 compression_ratio: 18.0,
                 cutoff_ratio: 2.1,
+                flight_mach: 0.0,
                 t_source_k: 2300.0,
                 t_sink_k: 303.15,
             },
@@ -219,6 +235,7 @@ impl CycleConfig {
                 subcooling_k: 0.0,
                 compression_ratio: 2.8,
                 cutoff_ratio: 1.5,
+                flight_mach: 0.0,
                 t_source_k: 1050.0,
                 t_sink_k: 298.15,
             },
@@ -238,6 +255,7 @@ impl CycleConfig {
                 subcooling_k: 2.0,
                 compression_ratio: 16.0,
                 cutoff_ratio: 2.0,
+                flight_mach: 0.0,
                 t_source_k: 1650.0,
                 t_sink_k: 298.15,
             },
@@ -257,6 +275,7 @@ impl CycleConfig {
                 subcooling_k: 0.0,
                 compression_ratio: 2.6,
                 cutoff_ratio: 1.5,
+                flight_mach: 0.0,
                 t_source_k: 900.0,
                 t_sink_k: 298.15,
             },
@@ -276,11 +295,55 @@ impl CycleConfig {
                 subcooling_k: 2.0,
                 compression_ratio: 3.3,
                 cutoff_ratio: 1.5,
+                flight_mach: 0.0,
                 t_source_k: 433.15,
                 t_sink_k: 298.15,
             },
+            CycleKind::Turbojet => Self {
+                kind,
+                fluid: FluidKind::Air,
+                mass_flow_kg_s: 65.0,
+                p_high_pa: 640_000.0, // ~6.4 bar compressor exit at 10 km cruise (OPR ≈ 24)
+                p_low_pa: 26_500.0,   // 10 km ISA altitude static pressure
+                t_high_k: 1523.15,    // 1250 °C Turbine Inlet Temperature (TIT)
+                t_low_k: 223.15,      // -50 °C 10 km ISA ambient
+                eta_turbine: 0.90,
+                eta_compressor: 0.88,
+                regenerator_effectiveness: 0.0,
+                enable_reheat: false,
+                superheat_k: 0.0,
+                subcooling_k: 0.0,
+                compression_ratio: 15.0,
+                cutoff_ratio: 1.5,
+                flight_mach: 0.85,
+                t_source_k: 1850.0,
+                t_sink_k: 223.15,
+            },
         }
     }
+}
+
+/// Jet propulsion performance metrics populated for `CycleKind::Turbojet`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PropulsionMetrics {
+    /// Flight Mach number `M_0`.
+    pub flight_mach: f64,
+    /// Flight airspeed `V_0` [m/s].
+    pub flight_velocity_m_s: f64,
+    /// Nozzle exhaust jet velocity `V_e` [m/s].
+    pub exhaust_velocity_m_s: f64,
+    /// Specific thrust `F / m_dot` [N·s/kg].
+    pub specific_thrust_n_s_kg: f64,
+    /// Net engine thrust `F` [kN].
+    pub thrust_kn: f64,
+    /// Thrust propulsive power `F · V_0` [MW].
+    pub propulsive_power_mw: f64,
+    /// Thrust Specific Fuel Consumption `TSFC` [g/(kN·s)] (Jet-A1 LHV = 43.15 MJ/kg).
+    pub tsfc_g_kn_s: f64,
+    /// Propulsive efficiency `eta_p = 2 V_0 / (V_e + V_0)` (`0..1`).
+    pub propulsive_efficiency: f64,
+    /// Overall propulsion efficiency `eta_o = eta_th · eta_p` (`0..1`).
+    pub overall_efficiency: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -338,6 +401,9 @@ pub struct CycleResult {
     pub back_work_ratio: f64,
     /// Total exergy destruction [W].
     pub total_exergy_destruction_w: f64,
+    /// Optional jet propulsion metrics (`CycleKind::Turbojet`).
+    #[serde(default)]
+    pub propulsion: Option<PropulsionMetrics>,
     /// Plain-language engineering summary in Korean.
     pub summary_ko: String,
     /// Plain-language engineering summary in English.
@@ -349,6 +415,7 @@ pub fn solve_cycle(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
     match cfg.kind {
         CycleKind::Rankine => solve_rankine(cfg),
         CycleKind::Brayton => solve_brayton(cfg),
+        CycleKind::Turbojet => solve_turbojet(cfg),
         CycleKind::CombinedCycle => solve_combined_cycle(cfg),
         CycleKind::SupercriticalCo2 => solve_sco2_brayton(cfg),
         CycleKind::OrganicRankine => solve_organic_rankine(cfg),
@@ -675,6 +742,7 @@ fn solve_rankine(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
         cop_heating: None,
         back_work_ratio: bwr,
         total_exergy_destruction_w: ex_dest,
+        propulsion: None,
         summary_ko,
         summary_en,
     })
@@ -931,6 +999,7 @@ fn solve_brayton(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
         cop_heating: None,
         back_work_ratio: bwr,
         total_exergy_destruction_w: ex_dest,
+        propulsion: None,
         summary_ko,
         summary_en,
     })
@@ -1112,6 +1181,7 @@ fn solve_vcc(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
         cop_heating: Some(cop_h),
         back_work_ratio: 1.0,
         total_exergy_destruction_w: ex_dest,
+        propulsion: None,
         summary_ko,
         summary_en,
     })
@@ -1307,6 +1377,7 @@ fn solve_otto(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
         cop_heating: None,
         back_work_ratio: (w_comp / w_exp).clamp(0.0, 1.0),
         total_exergy_destruction_w: ex_dest,
+        propulsion: None,
         summary_ko: format!(
             "압축비 {:.1}:1 | 제동 출력 {:.1} kW | 열효율 {:.1}% | 평균유효압력(MEP) {:.0} kPa | 최고압력 {:.2} MPa",
             rv, w_net * 1e-3, eta_th * 100.0, mep_kpa, s3.p_pa * 1e-6
@@ -1460,6 +1531,7 @@ fn solve_diesel(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
         cop_heating: None,
         back_work_ratio: (w_comp / w_exp.max(1.0)).clamp(0.0, 1.0),
         total_exergy_destruction_w: ex_dest,
+        propulsion: None,
         summary_ko: format!(
             "압축비 {:.1}:1 (단절비 {:.2}) | 출력 {:.1} kW | 열효율 {:.1}% | MEP {:.0} kPa",
             rv,
@@ -1610,6 +1682,7 @@ fn solve_stirling(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
         cop_heating: None,
         back_work_ratio: (w_comp / w_exp.max(1.0)).clamp(0.0, 1.0),
         total_exergy_destruction_w: ex_dest,
+        propulsion: None,
         summary_ko: format!(
             "재생효율 {:.0}% | 순 출력 {:.2} kW | 열효율 {:.1}% (카르노 한계 {:.1}%)",
             eps * 100.0,
@@ -1747,6 +1820,7 @@ fn solve_combined_cycle(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
         cop_heating: None,
         back_work_ratio: gas_res.back_work_ratio,
         total_exergy_destruction_w: ex_dest,
+        propulsion: None,
         summary_ko: format!(
             "CCGT 복합효율 {:.1}% (카르노 {:.1}%) | 총 출력 {:.1} MW (가스터빈 {:.1} + 증기터빈 {:.1} MW, 증기 {:.1} kg/s)",
             eta_th * 100.0,
@@ -1976,6 +2050,7 @@ fn solve_organic_rankine(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> 
         cop_heating: None,
         back_work_ratio: (w_pump / w_turb.max(1.0)).clamp(0.0, 1.0),
         total_exergy_destruction_w: ex_dest,
+        propulsion: None,
         summary_ko: format!(
             "ORC ({}) | 폐열 {:.1}°C | 열효율 {:.1}% (카르노 {:.1}%) | 순 출력 {:.1} kW",
             f.label_ko(),
@@ -1992,6 +2067,277 @@ fn solve_organic_rankine(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> 
             eta_carnot * 100.0,
             w_net * 1e-3
         ),
+    })
+}
+
+/// Real-gas Aircraft Jet Engine (Turbojet) Propulsion Cycle:
+/// `0 (Ambient) -> 1 (Ram Diffuser) -> 2 (Axial Compressor) -> 3 (Combustor / TIT) -> 4 (Work-Matched HPT) -> 5 (Exhaust Nozzle)`.
+fn solve_turbojet(cfg: &CycleConfig) -> Result<CycleResult, ThermoError> {
+    let f = cfg.fluid;
+    let m = cfg.mass_flow_kg_s.max(0.1);
+    let p0 = cfg.p_low_pa.clamp(5_000.0, 200_000.0);
+    let t0 = cfg.t_low_k.clamp(180.0, 340.0);
+    let mach = cfg.flight_mach.clamp(0.0, 2.5);
+    let eta_d = 0.92; // Ram diffuser isentropic recovery efficiency
+    let eta_c = cfg.eta_compressor.clamp(0.4, 1.0);
+    let eta_t = cfg.eta_turbine.clamp(0.4, 1.0);
+    let eta_n = 0.95; // Exhaust nozzle isentropic efficiency
+
+    // State 0: Ambient Freestream
+    let s0 = state_pt(f, p0, t0)?;
+    let gamma0 = (s0.cp_j_kg_k / s0.cv_j_kg_k.max(1.0)).clamp(1.25, 1.5);
+    let r_gas = (s0.cp_j_kg_k - s0.cv_j_kg_k).max(150.0);
+    let a0 = (gamma0 * r_gas * t0).sqrt();
+    let v0 = mach * a0;
+
+    // State 1: Ram Diffuser Exit (stagnation enthalpy h1 = h0 + V0^2 / 2)
+    let ke0 = 0.5 * v0 * v0;
+    let h1 = s0.h_j_kg + ke0;
+    let p1 = if mach > 1e-4 {
+        p0 * (1.0 + eta_d * 0.5 * (gamma0 - 1.0) * mach * mach).powf(gamma0 / (gamma0 - 1.0))
+    } else {
+        p0
+    };
+    let s1 = state_ph(f, p1, h1)?;
+
+    // State 2: Axial Compressor Exit
+    let p2 = cfg.p_high_pa.max(p1 * 2.2);
+    let s2s = state_ps(f, p2, s1.s_j_kg_k)?;
+    let h2 = s1.h_j_kg + (s2s.h_j_kg - s1.h_j_kg) / eta_c;
+    let s2 = state_ph(f, p2, h2)?;
+    let w_comp_spec = (s2.h_j_kg - s1.h_j_kg).max(1.0);
+
+    // State 3: Annular Combustor Exit / HPT Inlet (4% realistic combustor total pressure drop)
+    let p3 = (p2 * 0.96).max(p0 * 2.0);
+    let t3 = cfg.t_high_k.max(s2.t_k + 250.0);
+    let s3 = state_pt(f, p3, t3)?;
+    let q_in_spec = (s3.h_j_kg - s2.h_j_kg).max(1.0);
+
+    // State 4: HPT Turbine Exit — work-matched to Compressor (`w_turb = w_comp`)
+    let h4 = (s3.h_j_kg - w_comp_spec).max(s0.h_j_kg + 10_000.0);
+    let h4s_target = s3.h_j_kg - w_comp_spec / eta_t;
+
+    // Bisect P4 in [p0 * 1.02, p3 * 0.99] so state_ps(f, P4, s3.s).h == h4s_target
+    let mut p_lo = p0 * 1.02;
+    let mut p_hi = (p3 * 0.99).max(p_lo * 1.05);
+    for _ in 0..28 {
+        let p_mid = (p_lo * p_hi).sqrt();
+        if let Ok(st_mid) = state_ps(f, p_mid, s3.s_j_kg_k) {
+            if st_mid.h_j_kg > h4s_target {
+                p_hi = p_mid;
+            } else {
+                p_lo = p_mid;
+            }
+        } else {
+            p_lo = p_mid;
+        }
+    }
+    let p4 = (p_lo * p_hi).sqrt().max(p0 * 1.02);
+    let s4 = state_ph(f, p4, h4)?;
+
+    // State 5: Converging Exhaust Nozzle Exit (expanded to ambient P0)
+    let s5s = state_ps(f, p0, s4.s_j_kg_k)?;
+    let dh_noz = (eta_n * (s4.h_j_kg - s5s.h_j_kg)).max(0.0);
+    let h5 = s4.h_j_kg - dh_noz;
+    let s5 = state_ph(f, p0, h5)?;
+
+    // Jet Propulsion KPIs (Jet-A1 LHV = 43.15 MJ/kg)
+    let v_exit = (2.0 * dh_noz).sqrt();
+    let spec_thrust = (v_exit - v0).max(0.0);
+    let thrust_n = m * spec_thrust;
+    let thrust_kn = thrust_n * 1e-3;
+    let prop_power_mw = (thrust_n * v0) * 1e-6;
+    let ke_net_spec = (0.5 * (v_exit * v_exit - v0 * v0)).max(0.0);
+    let w_net = m * ke_net_spec;
+    let q_in = m * q_in_spec;
+    let q_out = (m * (s5.h_j_kg - s0.h_j_kg)).max(0.0);
+
+    let eta_th = (ke_net_spec / q_in_spec).clamp(0.0, 0.99);
+    let eta_carnot = (1.0 - t0 / t3).clamp(0.05, 0.99);
+    let eta_2nd = (eta_th / eta_carnot).clamp(0.0, 1.0);
+    let eta_p = if v0 > 1.0 && v_exit + v0 > 1.0 {
+        (2.0 * v0 / (v_exit + v0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let eta_overall = eta_th * eta_p;
+
+    let lhv_jet_a1 = 43.15e6;
+    let fuel_air_ratio = q_in_spec / lhv_jet_a1;
+    let tsfc_g_kn_s = if spec_thrust > 1.0 {
+        (fuel_air_ratio / spec_thrust) * 1e6
+    } else {
+        0.0
+    };
+
+    let t_src = cfg.t_source_k.max(t3 + 80.0);
+    let t_dead = t0.min(T0_DEAD_K);
+    let components = vec![
+        ComponentBalance {
+            name_ko: "램 디퓨저 (Ram Diffuser)".into(),
+            name_en: "Ram Diffuser".into(),
+            q_dot_w: 0.0,
+            w_dot_w: 0.0,
+            exergy_destruction_w: (m * t_dead * (s1.s_j_kg_k - s0.s_j_kg_k)).max(0.0),
+        },
+        ComponentBalance {
+            name_ko: "축류 압축기 (Axial Compressor)".into(),
+            name_en: "Axial Compressor".into(),
+            q_dot_w: 0.0,
+            w_dot_w: -m * w_comp_spec,
+            exergy_destruction_w: (m * t_dead * (s2.s_j_kg_k - s1.s_j_kg_k)).max(0.0),
+        },
+        ComponentBalance {
+            name_ko: "환형 연소기 (Annular Combustor)".into(),
+            name_en: "Annular Combustor".into(),
+            q_dot_w: q_in,
+            w_dot_w: 0.0,
+            exergy_destruction_w: (m * t_dead * ((s3.s_j_kg_k - s2.s_j_kg_k) - q_in_spec / t_src))
+                .max(0.0),
+        },
+        ComponentBalance {
+            name_ko: "고압 터빈 (HPT Turbine)".into(),
+            name_en: "High-Pressure Turbine".into(),
+            q_dot_w: 0.0,
+            w_dot_w: m * w_comp_spec,
+            exergy_destruction_w: (m * t_dead * (s4.s_j_kg_k - s3.s_j_kg_k)).max(0.0),
+        },
+        ComponentBalance {
+            name_ko: "배기 노즐 (Exhaust Nozzle)".into(),
+            name_en: "Exhaust Nozzle".into(),
+            q_dot_w: 0.0,
+            w_dot_w: w_net,
+            exergy_destruction_w: (m * t_dead * (s5.s_j_kg_k - s4.s_j_kg_k)).max(0.0),
+        },
+    ];
+    let ex_dest: f64 = components.iter().map(|c| c.exergy_destruction_w).sum();
+
+    let states = vec![
+        CycleStatePoint {
+            index: 0,
+            name_ko: format!("0: 외기 유입 (M={mach:.2})"),
+            name_en: format!("0: Freestream (M={mach:.2})"),
+            state: s0.clone(),
+        },
+        CycleStatePoint {
+            index: 1,
+            name_ko: "1: 램 디퓨저 출구".into(),
+            name_en: "1: Diffuser Exit".into(),
+            state: s1.clone(),
+        },
+        CycleStatePoint {
+            index: 2,
+            name_ko: "2: 축류 압축기 출구".into(),
+            name_en: "2: Compressor Exit".into(),
+            state: s2.clone(),
+        },
+        CycleStatePoint {
+            index: 3,
+            name_ko: "3: 연소기 출구 (HPT 입구 TIT)".into(),
+            name_en: "3: Combustor Exit (TIT)".into(),
+            state: s3.clone(),
+        },
+        CycleStatePoint {
+            index: 4,
+            name_ko: "4: 고압 터빈 출구".into(),
+            name_en: "4: Turbine Exit".into(),
+            state: s4.clone(),
+        },
+        CycleStatePoint {
+            index: 5,
+            name_ko: format!("5: 노즐 배기 (Ve={v_exit:.0} m/s)"),
+            name_en: format!("5: Nozzle Exit (Ve={v_exit:.0} m/s)"),
+            state: s5.clone(),
+        },
+    ];
+
+    let legs = vec![
+        ProcessLeg {
+            label: "0→1 Diffuser".into(),
+            points: sample_polytropic_ps(f, p0, s0.s_j_kg_k, p1, s1.s_j_kg_k, 10),
+            ideal_points: sample_polytropic_ps(f, p0, s0.s_j_kg_k, p1, s0.s_j_kg_k, 8),
+        },
+        ProcessLeg {
+            label: "1→2 Compressor".into(),
+            points: sample_polytropic_ps(f, p1, s1.s_j_kg_k, p2, s2.s_j_kg_k, 16),
+            ideal_points: sample_polytropic_ps(f, p1, s1.s_j_kg_k, p2, s1.s_j_kg_k, 12),
+        },
+        ProcessLeg {
+            label: "2→3 Combustor".into(),
+            points: sample_isobar_ph(f, p2, s2.h_j_kg, p3, s3.h_j_kg, 16),
+            ideal_points: Vec::new(),
+        },
+        ProcessLeg {
+            label: "3→4 HPT Turbine".into(),
+            points: sample_polytropic_ps(f, p3, s3.s_j_kg_k, p4, s4.s_j_kg_k, 14),
+            ideal_points: sample_polytropic_ps(f, p3, s3.s_j_kg_k, p4, s3.s_j_kg_k, 10),
+        },
+        ProcessLeg {
+            label: "4→5 Nozzle".into(),
+            points: sample_polytropic_ps(f, p4, s4.s_j_kg_k, p0, s5.s_j_kg_k, 14),
+            ideal_points: sample_polytropic_ps(f, p4, s4.s_j_kg_k, p0, s4.s_j_kg_k, 10),
+        },
+        ProcessLeg {
+            label: "5→0 Exhaust".into(),
+            points: sample_isobar_ph(f, p0, s5.h_j_kg, p0, s0.h_j_kg, 16),
+            ideal_points: Vec::new(),
+        },
+    ];
+
+    let summary_ko = format!(
+        "추력 {:.1} kN (비추력 {:.0} N·s/kg) | 배기속도 {:.0} m/s (비행 M={:.2}, {:.0} m/s) | TSFC {:.1} g/(kN·s) | 열효율 {:.1}% · 추진효율 {:.1}% · 종합효율 {:.1}%",
+        thrust_kn,
+        spec_thrust,
+        v_exit,
+        mach,
+        v0,
+        tsfc_g_kn_s,
+        eta_th * 100.0,
+        eta_p * 100.0,
+        eta_overall * 100.0
+    );
+    let summary_en = format!(
+        "Thrust {:.1} kN (Specific {:.0} N·s/kg) | Jet Ve={:.0} m/s (M={:.2}) | TSFC {:.1} g/(kN·s) | η_th {:.1}% · η_p {:.1}% · η_o {:.1}%",
+        thrust_kn,
+        spec_thrust,
+        v_exit,
+        mach,
+        tsfc_g_kn_s,
+        eta_th * 100.0,
+        eta_p * 100.0,
+        eta_overall * 100.0
+    );
+
+    Ok(CycleResult {
+        config: cfg.clone(),
+        states,
+        components,
+        legs,
+        dome_liquid: Vec::new(),
+        dome_vapor: Vec::new(),
+        net_power_w: w_net,
+        q_in_w: q_in,
+        q_out_w: q_out,
+        thermal_efficiency: eta_th,
+        carnot_efficiency: eta_carnot,
+        second_law_efficiency: eta_2nd,
+        cop_cooling: None,
+        cop_heating: None,
+        back_work_ratio: (w_comp_spec / (w_comp_spec + dh_noz).max(1.0)).clamp(0.0, 1.0),
+        total_exergy_destruction_w: ex_dest,
+        propulsion: Some(PropulsionMetrics {
+            flight_mach: mach,
+            flight_velocity_m_s: v0,
+            exhaust_velocity_m_s: v_exit,
+            specific_thrust_n_s_kg: spec_thrust,
+            thrust_kn,
+            propulsive_power_mw: prop_power_mw,
+            tsfc_g_kn_s,
+            propulsive_efficiency: eta_p,
+            overall_efficiency: eta_overall,
+        }),
+        summary_ko,
+        summary_en,
     })
 }
 
@@ -2173,5 +2519,32 @@ mod tests {
         assert!(
             sw.points.last().unwrap().thermal_eff_pct > sw.points.first().unwrap().thermal_eff_pct
         );
+    }
+
+    #[test]
+    fn turbojet_propulsion_computes_realistic_thrust_tsfc_and_efficiencies() {
+        let cfg = CycleConfig::preset(CycleKind::Turbojet);
+        let res = solve_cycle(&cfg).expect("turbojet solves");
+        assert_eq!(res.states.len(), 6);
+        assert_eq!(res.components.len(), 5);
+        let p = res.propulsion.expect("propulsion metrics populated");
+        assert!(
+            p.exhaust_velocity_m_s > p.flight_velocity_m_s + 200.0,
+            "Jet velocity {:.1} should exceed flight speed {:.1}",
+            p.exhaust_velocity_m_s,
+            p.flight_velocity_m_s
+        );
+        assert!(
+            p.thrust_kn > 15.0 && p.thrust_kn < 120.0,
+            "Realistic cruise thrust: {:.1} kN",
+            p.thrust_kn
+        );
+        assert!(
+            p.tsfc_g_kn_s > 15.0 && p.tsfc_g_kn_s < 65.0,
+            "Realistic turbojet TSFC: {:.1} g/(kN*s)",
+            p.tsfc_g_kn_s
+        );
+        assert!(p.propulsive_efficiency > 0.35 && p.propulsive_efficiency < 0.85);
+        assert!(p.overall_efficiency > 0.15 && p.overall_efficiency < res.thermal_efficiency);
     }
 }

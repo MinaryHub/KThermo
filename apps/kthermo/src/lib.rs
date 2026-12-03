@@ -610,6 +610,8 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     for (idx, (tab, filename)) in [
         (WorkspaceTab::Thermal3D, "kthermo_ui_3d.png"),
         (WorkspaceTab::Thermal3D, "kthermo_ui_cfd_transient.png"),
+        (WorkspaceTab::Thermal3D, "kthermo_ui_jet_blade.png"),
+        (WorkspaceTab::Cycles, "kthermo_ui_jet_cycle.png"),
         (WorkspaceTab::Cycles, "kthermo_ui_cycles.png"),
         (WorkspaceTab::PropsAndHx, "kthermo_ui_psychro_hx.png"),
         (WorkspaceTab::KreateMcp, "kthermo_ui_kreate_mcp.png"),
@@ -637,6 +639,31 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 );
             }
         } else if idx == 2 {
+            // Showcase Jet Engine HPT Turbine Blade (Inconel 718 + YSZ TBC + Internal Bleed-Air Cooling)
+            state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::JetEngineTurbineBlade;
+            state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
+            state.sync_hidden_bodies_len();
+            state.show_cfd_arrows = false;
+            state.slice_axis = crate::renderer3d::SliceAxis::None;
+            let (mn, mx) = state.scene_3d.bounds();
+            state.camera.fit_bounds(mn, mx);
+            state.camera.yaw = -0.78;
+            state.camera.pitch = 0.42;
+            state.run_3d_solver();
+            if let Some(ref sol) = state.solution_3d {
+                thermal_renderer.upload_solution(
+                    &device,
+                    sol,
+                    state.colormap,
+                    state.field_mode,
+                    state.transient_frame_idx,
+                );
+            }
+        } else if idx == 3 {
+            // Showcase Jet Engine Turbojet Propulsion Cycle (M=0.85 Cruise)
+            state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::Turbojet);
+            state.run_cycle_solver();
+        } else if idx == 4 {
             // Showcase v0.3.0: Combined-Cycle Gas Turbine (CCGT) + Parametric Sensitivity Sweep
             state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::CombinedCycle);
             state.run_cycle_solver();

@@ -9,7 +9,7 @@
 
 ### 1. 3D 열전달·유동 FVM/FEA 솔버 (`kthermo-core::solver3d`, `cfd_channel`, `report`)
 - **정상 상태(Steady-state) & 과도 상태(Transient, Crank-Nicolson $\theta = 0.65$)** 3D 복셀 유한체적(FVM) 솔버 + **시간 변화 발열 프로파일(일정/스텝 펄스/주기 PWM)** + **과도 승온 실시간 애니메이션 재생(▶/⏸, 배속, $T(t)$ 곡선)**
-- **이방성·다중물리 실무 소재 19종 & 사용자 정의 물성 에디터**: $k_{xy}$ vs $k_z$ 이방성 전도(흑연 시트 `GraphiteSpreader`, SiC, 4층 PCB, 리튬이온 셀), **상변화 잠열재 PCM(`ParaffinPcm55`, $T_m=55^\circ\text{C}$, $L=210\ \text{kJ/kg}$ 엔탈피법 과도 잠열 흡수)**, **히트파이프(`CopperHeatPipe`) & 베이퍼챔버(`VaporChamberCu`)** 초고전도 등가 모델 + 드라이아웃 한계 자동 판정
+- **이방성·다중물리·항공우주 실무 소재 21종 & 사용자 정의 물성 에디터**: $k_{xy}$ vs $k_z$ 이방성 전도(흑연 시트 `GraphiteSpreader`, SiC, 4층 PCB, 리튬이온 셀), **상변화 잠열재 PCM(`ParaffinPcm55`, $T_m=55^\circ\text{C}$, $L=210\ \text{kJ/kg}$ 엔탈피법 과도 잠열 흡수)**, **히트파이프(`CopperHeatPipe`) & 베이퍼챔버(`VaporChamberCu`)** 초고전도 등가 모델 + 드라이아웃 한계 자동 판정, **항공우주 초내열합금(`Inconel718`, $T_{\lim}=980^\circ\text{C}$) & 세라믹 열차폐 코팅(`YszTbc`, $T_{\lim}=1400^\circ\text{C}$)** + **제트엔진 고압 터빈 블레이드(HPT Blade) 3D 공랭 프리셋**
 - **신뢰성·역해석 툴킷 (`kthermo-core::reliability`, `flow_network`)**: 과도 응답에서 **Foster / Cauer 다단 RC 동적 열회로망** 자동 추출 및 **SPICE(`.cir`/LTspice/PSpice) `.subckt` 넷리스트** 내보내기, 실험 열전대 CSV 기반 대류계수($h$)·TIM 접촉열저항($R''_c$) **역보정(Inverse Calibration)**, **팬 P-Q 곡선 운전점 자동 매칭**, **병렬 냉각수 매니폴드 유량 분배 네트워크(Darcy-Weisbach)** 해석
 - **NAFEMS / 해석해 V&V 표준 벤치마크 검증 (`kthermo-core::benchmarks`)**: 1D 평판 Biot, 균일 체적발열 Poisson, NAFEMS T1 원통 반경 전도, 과도 집중용량 냉각 4종 해석해 대비 오차 자동 검증 및 QA HTML 인증서 출력
 - **실시간 3D GPU 뷰포트 UX (v0.8.0 업그레이드)**: 5종 컬러맵 + **수동 컬러바 범위 잠금(Min/Max Lock)**, **1클릭 카메라 뷰 스냅(`Iso / Top / Front / Right / Fit`)**, **와이어프레임 & 프레넬 반투명 X-Ray 모드**, **다중 부품 분해도(Exploded View 0~100%) & 부품별 표시/숨김(Show/Hide)**, 단면 슬라이스 반영 **3D 표면 호버 실시간 온도 툴팁 & 클릭 Ray-Picking 프로브 고정**, **3D 열변형(Thermal Warpage) 과장 시각화 및 변형 `.glb` Kreate 내보내기**
@@ -29,7 +29,7 @@
 ### 2. 실제 유체 열역학 사이클 · 습공기선도(HVAC) & 물성 솔버 (`kthermo-core::fluids`, `cycles`, `psychrometrics`, `hx`)
 - **실제 유체 10종**: Water/Steam (IAPWS Wagner $P_{\text{sat}}$), Air, R134a, R410A, R1234yf, CO₂, Ammonia, Nitrogen, Hydrogen, Methane — Peng-Robinson 상태방정식 이탈 함수 + Lee-Kesler 포화곡선
 - **플래시 솔버**: `(P, T)`, `(P, h)`, `(P, s)`, `(P, x)`, `(T, x)` 상태량 및 포화 돔(Saturation Dome) 계산
-- **열역학 사이클 9종**: Rankine(재열/재생), Brayton(재생), **복합발전 CCGT (Brayton+HRSG+Rankine)**, **초임계 CO₂ 재생 브레이튼 (sCO₂)**, **유기 랭킨 폐열 발전 (ORC)**, 증기압축 냉동/히트펌프(VCC), Otto, Diesel, Stirling — 제1법칙 효율/COP 및 부품별 제2법칙 **엑서지 파괴(Exergy Destruction)** 분석
+- **열역학 사이클 10종**: Rankine(재열/재생), Brayton(재생), **제트엔진 터보제트 추진 사이클(Turbojet — 비행 마하수 $M_0$, 추력 $F$, 비추력, 배기속도 $V_e$, TSFC, 추진·종합효율 & 3D 터빈 블레이드 자동 연동)**, **복합발전 CCGT (Brayton+HRSG+Rankine)**, **초임계 CO₂ 재생 브레이튼 (sCO₂)**, **유기 랭킨 폐열 발전 (ORC)**, 증기압축 냉동/히트펌프(VCC), Otto, Diesel, Stirling — 제1법칙 효율/COP 및 부품별 제2법칙 **엑서지 파괴(Exergy Destruction)** 분석
 - **파라미터 민감도 스윕(Parametric Sweep)**: 압력비·최고온도·터빈효율·재생기 유용도 변화에 따른 효율/출력 곡선 실시간 플로팅
 - **ASHRAE 습공기선도 & 공조(HVAC) 코일**: $T_{\text{db}}/\text{RH}/T_{\text{wb}}/T_{\text{dp}}/W/h/v$, **ASHRAE 55 쾌적영역**, 냉각·제습 코일(현열·잠열·SHR·응축수량 kg/h) 및 단열 혼합
 - **T-s / P-h 선도 & 열교환기($\varepsilon$-NTU / LMTD) & 3D 폐루프 방열판 자동 최적화**

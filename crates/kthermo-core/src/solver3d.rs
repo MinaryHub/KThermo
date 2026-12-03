@@ -2628,4 +2628,39 @@ mod tests {
             "Hiding body 0 must reduce rendered triangle count"
         );
     }
+
+    #[test]
+    fn jet_engine_hpt_blade_tbc_protects_inconel_core() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::JetEngineTurbineBlade);
+        scene.grid_resolution = 26;
+        let sol = solve_thermal_3d(&scene).expect("jet turbine blade solves");
+        assert!(sol.final_residual < 1e-6, "residual={}", sol.final_residual);
+        let tbc = sol
+            .body_summaries
+            .iter()
+            .find(|b| b.name == "TBC_Ceramic_Outer_Coat")
+            .expect("TBC body summary");
+        let core = sol
+            .body_summaries
+            .iter()
+            .find(|b| b.name == "Airfoil_Core_Inconel718")
+            .expect("Inconel core summary");
+        let root = sol
+            .body_summaries
+            .iter()
+            .find(|b| b.name == "Blade_Root_Platform")
+            .expect("Blade root summary");
+        assert!(
+            tbc.t_max_k > core.t_mean_k + 80.0,
+            "YSZ TBC outer surface ({:.1}K) should shield cooler Inconel core ({:.1}K)",
+            tbc.t_max_k,
+            core.t_mean_k
+        );
+        assert!(
+            root.t_min_k < 800.0,
+            "Cooled rotor disk root ({:.1}K) should stay cool",
+            root.t_min_k
+        );
+        assert_eq!(sol.probe_readings.len(), 4);
+    }
 }

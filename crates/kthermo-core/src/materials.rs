@@ -35,11 +35,13 @@ pub enum SolidMaterialId {
     ThermalPasteTim,
     BorosilicateGlass,
     MineralInsulation,
+    Inconel718,
+    YszTbc,
     Custom,
 }
 
 impl SolidMaterialId {
-    pub const PRESETS: [SolidMaterialId; 19] = [
+    pub const PRESETS: [SolidMaterialId; 21] = [
         SolidMaterialId::Aluminum6063,
         SolidMaterialId::Aluminum6061,
         SolidMaterialId::CopperC10200,
@@ -56,6 +58,8 @@ impl SolidMaterialId {
         SolidMaterialId::Stainless304,
         SolidMaterialId::CarbonSteel1020,
         SolidMaterialId::TitaniumTi64,
+        SolidMaterialId::Inconel718,
+        SolidMaterialId::YszTbc,
         SolidMaterialId::AluminaCeramic,
         SolidMaterialId::BorosilicateGlass,
         SolidMaterialId::MineralInsulation,
@@ -82,6 +86,12 @@ impl SolidMaterialId {
                 Some(Self::CarbonSteel1020)
             }
             "titanium" | "ti64" | "ti6al4v" | "티타늄" => Some(Self::TitaniumTi64),
+            "inconel" | "inconel718" | "in718" | "superalloy" | "인코넬" | "초내열합금" => {
+                Some(Self::Inconel718)
+            }
+            "tbc" | "ysz" | "ysztbc" | "zirconia" | "열차폐코팅" | "지르코니아" => {
+                Some(Self::YszTbc)
+            }
             "silicon" | "si" | "silicondie" | "실리콘" | "반도체칩" => {
                 Some(Self::SiliconDie)
             }
@@ -454,6 +464,38 @@ impl SolidMaterial {
                 0.15,
                 1.0,
                 973.15,
+            ),
+            SolidMaterialId::Inconel718 => Self::new_solid(
+                id,
+                "인코넬 718 니켈기 초내열합금",
+                "Inconel 718 Nickel Superalloy",
+                11.4,
+                0.0155,
+                1.0,
+                8190.0,
+                435.0,
+                0.72,
+                13.0e-6,
+                200.0,
+                0.29,
+                1035.0,
+                1253.15, // 980 °C blade metal service limit
+            ),
+            SolidMaterialId::YszTbc => Self::new_solid(
+                id,
+                "지르코니아 열차폐 코팅 (YSZ TBC)",
+                "YSZ Ceramic Thermal Barrier Coating (TBC)",
+                1.6,
+                -0.0002,
+                0.85,
+                5600.0,
+                500.0,
+                0.55,
+                10.5e-6,
+                40.0,
+                0.22,
+                220.0,
+                1673.15, // 1400 °C ceramic TBC surface limit
             ),
             SolidMaterialId::Custom => Self::new_solid(
                 id,
