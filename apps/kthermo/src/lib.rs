@@ -329,6 +329,13 @@ impl KThermoApp {
                 self.state.cached_display_mesh = display_mesh;
             }
             self.state.mesh_dirty_gpu = false;
+            self.state.flow_dirty_gpu = false;
+        } else if self.state.flow_dirty_gpu {
+            if let Some(ref sol) = self.state.solution_3d {
+                g.thermal_renderer
+                    .rebuild_flow_geometry(&g.device, sol, self.state.flow_style);
+            }
+            self.state.flow_dirty_gpu = false;
         }
 
         let mut encoder = g
@@ -338,7 +345,7 @@ impl KThermoApp {
             });
 
         if self.state.tab == WorkspaceTab::Thermal3D {
-            g.thermal_renderer.render_ex_animated(
+            g.thermal_renderer.render_ex_flow(
                 &g.queue,
                 &mut encoder,
                 &g.offscreen_vp,
@@ -351,6 +358,7 @@ impl KThermoApp {
                 self.state.show_wireframe,
                 self.state.xray_mode,
                 self.state.flow_anim_time,
+                self.state.flow_style,
             );
         }
 
@@ -770,7 +778,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 label: Some("headless showcase enc"),
             });
             if tab == WorkspaceTab::Thermal3D {
-                thermal_renderer.render_ex_animated(
+                thermal_renderer.render_ex_flow(
                     &queue,
                     &mut encoder,
                     &vp_3d,
@@ -783,6 +791,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                     state.show_wireframe,
                     state.xray_mode,
                     0.35,
+                    state.flow_style,
                 );
             }
             for (id, delta) in &out.textures_delta.set {
@@ -872,6 +881,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         state.tab = tab;
         state.mobile_sheet_snap = snap;
         if m_idx == 0 {
+            state.show_flux_arrows = true;
             state.mobile_touch_tool = crate::ui::MobileTouchTool::Probe;
             state.picked_point = Some(crate::renderer3d::PickedSurfacePoint {
                 pos_m: [0.004, 0.008, 0.032],
@@ -880,6 +890,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 stress_mpa: 242.5,
             });
         } else {
+            state.show_flux_arrows = false;
             state.mobile_touch_tool = crate::ui::MobileTouchTool::Orbit;
             state.picked_point = None;
         }
@@ -908,7 +919,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 label: Some("headless mobile enc"),
             });
             if tab == WorkspaceTab::Thermal3D {
-                thermal_renderer.render(
+                thermal_renderer.render_ex_flow(
                     &queue,
                     &mut encoder,
                     &vp_3d,
@@ -918,6 +929,10 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                     state.show_isotherms,
                     state.show_flux_arrows,
                     state.show_cfd_arrows,
+                    state.show_wireframe,
+                    state.xray_mode,
+                    0.35,
+                    state.flow_style,
                 );
             }
             for (id, delta) in &out.textures_delta.set {

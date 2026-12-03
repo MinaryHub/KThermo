@@ -82,8 +82,8 @@ use crate::plots::{
     draw_psychrometric_chart, draw_transient_curve, DiagramKind,
 };
 use crate::renderer3d::{
-    pick_surface_point_ex, CameraViewPreset, FieldMode3D, OrbitCamera, PickedSurfacePoint,
-    SliceAxis,
+    pick_surface_point_ex, CameraViewPreset, FieldMode3D, FlowVizSettings, OrbitCamera,
+    PickedSurfacePoint, SliceAxis,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +191,8 @@ pub struct AppState {
     pub show_flux_arrows: bool,
     pub show_cfd_arrows: bool,
     pub animate_flow: bool,
+    pub flow_style: FlowVizSettings,
+    pub flow_dirty_gpu: bool,
     pub flow_anim_time: f32,
     pub last_flow_tick: Option<Instant>,
     pub transient_frame_idx: Option<usize>,
@@ -353,6 +355,8 @@ impl Default for AppState {
             show_flux_arrows: false,
             show_cfd_arrows: true,
             animate_flow: true,
+            flow_style: FlowVizSettings::default(),
+            flow_dirty_gpu: false,
             flow_anim_time: 0.35,
             last_flow_tick: None,
             transient_frame_idx: None,
@@ -563,7 +567,7 @@ impl AppState {
         );
     }
 
-    /// Advances the luminous flow-pulse clock while CFD or heat-flux streamtubes are visible.
+    /// Advances the luminous flow-pulse & particle-advection clock while CFD or heat-flux flow is visible.
     pub fn tick_flow_animation(&mut self) -> bool {
         let has_cfd_flow = self.show_cfd_arrows
             && self
@@ -571,10 +575,9 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|s| s.cfd_result.is_some());
         let has_flux_flow = self.show_flux_arrows && self.solution_3d.is_some();
-        if !self.animate_flow
-            || self.tab != WorkspaceTab::Thermal3D
-            || !(has_cfd_flow || has_flux_flow)
-        {
+        let has_motion =
+            self.animate_flow && (self.flow_style.show_pulses || self.flow_style.show_particles);
+        if !has_motion || self.tab != WorkspaceTab::Thermal3D || !(has_cfd_flow || has_flux_flow) {
             self.last_flow_tick = None;
             return false;
         }
@@ -584,7 +587,8 @@ impl AppState {
             .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0, 0.05))
             .unwrap_or(0.016);
         self.last_flow_tick = Some(now);
-        self.flow_anim_time = (self.flow_anim_time + dt) % 1000.0;
+        let speed = self.flow_style.speed.clamp(0.25, 2.50);
+        self.flow_anim_time = (self.flow_anim_time + dt * speed) % 1000.0;
         true
     }
 
@@ -4788,20 +4792,8 @@ fn draw_thermal_3d_tab(
                                 lang.pick("유선", "CFD"),
                             )
                             .on_hover_text(lang.pick(
-                                "핀 채널을 감싸 흐르는 3D CFD 냉각유체 곡선 유선 및 온도 변화(청록→호박) 시각화",
-                                "3D curved CFD coolant streamtubes with boundary-layer profile & thermal wake",
-                            ));
-                        }
-                        if state.show_flux_arrows
-                            || (state.scene_3d.cfd.enabled && state.show_cfd_arrows)
-                        {
-                            ui.checkbox(
-                                &mut state.animate_flow,
-                                lang.pick("펄스", "Pulse"),
-                            )
-                            .on_hover_text(lang.pick(
-                                "유선을 따라 이동하는 실시간 발광 흐름 펄스 애니메이션 켜기/끄기",
-                                "Toggle live animated luminous flow pulses traveling along streamtubes",
+                                "핀 채널을 감싸 흐르는 3D CFD 냉각유체 곡선 유선 및 입자 트레일 시각화",
+                                "3D curved CFD coolant streamtubes & luminous particle trails",
                             ));
                         }
                     });
@@ -4967,6 +4959,141 @@ fn draw_thermal_3d_tab(
                             }
                         }
                     });
+
+                    // Row 3 (Contextual): Flow Visualization Controls (Particle Advection, Density, Width, Speed)
+                    let cfd_flow_on = state.scene_3d.cfd.enabled && state.show_cfd_arrows;
+                    if state.show_flux_arrows || cfd_flow_on {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(lang.pick("흐름:", "Flow:"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                            ui.checkbox(
+                                &mut state.flow_style.show_particles,
+                                lang.pick("입자 트레일", "Particles"),
+                            )
+                            .on_hover_text(lang.pick(
+                                "유선을 따라 비행하는 실시간 3D 발광 입자 및 곡선 혜성 꼬리 표시",
+                                "Show real-time advected 3D luminous optical particles & curved comet trails",
+                            ));
+                            ui.checkbox(
+                                &mut state.flow_style.show_pulses,
+                                lang.pick("펄스", "Pulse"),
+                            )
+                            .on_hover_text(lang.pick(
+                                "유선관 표면을 따라 흐르는 발광 혜성 펄스 켜기/끄기",
+                                "Toggle traveling luminous comet pulses along streamtubes",
+                            ));
+                            let anim_lbl = if state.animate_flow { "⏸" } else { "▶" };
+                            if ui
+                                .small_button(anim_lbl)
+                                .on_hover_text(lang.pick(
+                                    "흐름 애니메이션 재생 / 일시정지",
+                                    "Play / pause live flow animation",
+                                ))
+                                .clicked()
+                            {
+                                state.animate_flow = !state.animate_flow;
+                            }
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new(lang.pick("밀도", "Density"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(165, 180, 200)),
+                            );
+                            let mut dens_pct = (state.flow_style.density * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut dens_pct)
+                                        .range(35.0..=150.0)
+                                        .speed(2.0)
+                                        .suffix("%"),
+                                )
+                                .on_hover_text(lang.pick(
+                                    "3D 유선 개수 밀도 실시간 조절 (35% ~ 150%, 재해석 불필요)",
+                                    "Adjust 3D streamline density live (35% - 150%, instant GPU rebuild)",
+                                ))
+                                .changed()
+                            {
+                                state.flow_style.density = (dens_pct / 100.0).clamp(0.35, 1.50);
+                                state.flow_dirty_gpu = true;
+                            }
+
+                            ui.label(
+                                RichText::new(lang.pick("두께", "Width"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(165, 180, 200)),
+                            );
+                            let mut thick_pct = (state.flow_style.thickness * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut thick_pct)
+                                        .range(45.0..=220.0)
+                                        .speed(2.5)
+                                        .suffix("%"),
+                                )
+                                .on_hover_text(lang.pick(
+                                    "유선관·화살촉·입자 크기 실시간 조절 (45% ~ 220%)",
+                                    "Adjust streamtube, dart & particle thickness live (45% - 220%)",
+                                ))
+                                .changed()
+                            {
+                                state.flow_style.thickness = (thick_pct / 100.0).clamp(0.45, 2.20);
+                                state.flow_dirty_gpu = true;
+                            }
+
+                            ui.label(
+                                RichText::new(lang.pick("속도", "Speed"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(165, 180, 200)),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut state.flow_style.speed)
+                                    .range(0.25..=2.50)
+                                    .speed(0.04)
+                                    .fixed_decimals(2)
+                                    .suffix("×"),
+                            )
+                            .on_hover_text(lang.pick(
+                                "입자 비행 및 발광 펄스 이동 속도 배율 (0.25× ~ 2.50×)",
+                                "Particle advection & luminous pulse speed multiplier",
+                            ));
+
+                            if !state.flow_style.is_default()
+                                && ui
+                                    .small_button(lang.pick("초기화", "Reset"))
+                                    .clicked()
+                            {
+                                state.flow_style = FlowVizSettings::default();
+                                state.flow_dirty_gpu = true;
+                            }
+
+                            ui.separator();
+                            if state.show_flux_arrows {
+                                ui.label(
+                                    RichText::new(lang.pick(
+                                        "● 열유속: 백금→산호",
+                                        "● Heat: Gold→Coral",
+                                    ))
+                                    .size(10.8)
+                                    .color(Color32::from_rgb(252, 204, 112)),
+                                );
+                            }
+                            if cfd_flow_on {
+                                ui.label(
+                                    RichText::new(lang.pick(
+                                        "● CFD: 청록→호박",
+                                        "● CFD: Cyan→Amber",
+                                    ))
+                                    .size(10.8)
+                                    .color(Color32::from_rgb(96, 224, 245)),
+                                );
+                            }
+                        });
+                    }
                 });
             } // end if !is_mobile desktop toolbar
 
@@ -5479,6 +5606,97 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                             Slider::new(&mut state.slice_frac, 0.05..=0.98)
                                 .text(lang.pick("위치", "Pos")),
                         );
+                    }
+                    let mob_flow_on = state.show_flux_arrows
+                        || (state.scene_3d.cfd.enabled && state.show_cfd_arrows);
+                    if mob_flow_on {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let pts = state.flow_style.show_particles;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lang.pick("입자", "Pts")).size(10.5).color(
+                                            if pts {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_rgb(160, 174, 196)
+                                            },
+                                        ),
+                                    )
+                                    .fill(if pts {
+                                        Color32::from_rgb(202, 102, 22)
+                                    } else {
+                                        Color32::from_rgb(28, 36, 52)
+                                    })
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                state.flow_style.show_particles = !state.flow_style.show_particles;
+                            }
+
+                            ui.label(
+                                RichText::new(lang.pick("밀도", "Den"))
+                                    .size(10.2)
+                                    .color(Color32::from_rgb(160, 174, 196)),
+                            );
+                            let mut d_pct = (state.flow_style.density * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut d_pct)
+                                        .range(35.0..=150.0)
+                                        .speed(3.0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                state.flow_style.density = (d_pct / 100.0).clamp(0.35, 1.50);
+                                state.flow_dirty_gpu = true;
+                            }
+
+                            ui.label(
+                                RichText::new(lang.pick("두께", "W"))
+                                    .size(10.2)
+                                    .color(Color32::from_rgb(160, 174, 196)),
+                            );
+                            let mut w_pct = (state.flow_style.thickness * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut w_pct)
+                                        .range(45.0..=220.0)
+                                        .speed(3.0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                state.flow_style.thickness = (w_pct / 100.0).clamp(0.45, 2.20);
+                                state.flow_dirty_gpu = true;
+                            }
+
+                            let spd_lbl = format!("{:.1}×", state.flow_style.speed);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(spd_lbl)
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(186, 230, 253)),
+                                    )
+                                    .fill(Color32::from_rgb(28, 36, 52))
+                                    .small(),
+                                )
+                                .clicked()
+                            {
+                                state.flow_style.speed = if state.flow_style.speed < 0.8 {
+                                    1.0
+                                } else if state.flow_style.speed < 1.5 {
+                                    1.8
+                                } else {
+                                    0.5
+                                };
+                            }
+                        });
                     }
                 });
         });

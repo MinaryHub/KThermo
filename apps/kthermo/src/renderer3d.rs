@@ -43,6 +43,43 @@ pub struct LineVertex {
     pub color: [f32; 4],
 }
 
+/// Interactive 3D flow visualization style controls (density, thickness, speed, particles, pulses).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlowVizSettings {
+    /// Streamline density multiplier (`0.35..=1.50`, default `1.0`).
+    pub density: f32,
+    /// Streamtube, dart, and particle thickness scale (`0.45..=2.20`, default `1.0`).
+    pub thickness: f32,
+    /// Animated comet pulse & particle advection speed multiplier (`0.25..=2.50`, default `1.0`).
+    pub speed: f32,
+    /// Render real-time advected 3D luminous particles & curved comet wake trails.
+    pub show_particles: bool,
+    /// Render animated luminous comet pulses traveling along streamtubes.
+    pub show_pulses: bool,
+}
+
+impl Default for FlowVizSettings {
+    fn default() -> Self {
+        Self {
+            density: 1.0,
+            thickness: 1.0,
+            speed: 1.0,
+            show_particles: true,
+            show_pulses: true,
+        }
+    }
+}
+
+impl FlowVizSettings {
+    pub fn is_default(&self) -> bool {
+        (self.density - 1.0).abs() < 0.01
+            && (self.thickness - 1.0).abs() < 0.01
+            && (self.speed - 1.0).abs() < 0.01
+            && self.show_particles
+            && self.show_pulses
+    }
+}
+
 /// Vertex for 3D shaded cylindrical streamtubes & sculpted directional arrowhead cones.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -50,9 +87,23 @@ pub struct FlowVertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub color: [f32; 4],
-    /// `x` = normalized arc length `0..=1`, `y` = flow kind (`0.0` = CFD coolant, `1.0` = heat flux)
+    /// `x` = normalized arc length `0..=1`, `y` = flow kind + staggered phase offset
     pub flow_uv: [f32; 2],
 }
+
+/// Vertex for real-time advected 3D luminous optical particles & curved comet wake ribbons.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ParticleVertex {
+    pub pos: [f32; 3],
+    pub color: [f32; 4],
+    /// `kind < 0.5`: billboard quad coords `[-1..1] x [-1..1]`; `kind >= 0.5`: `[t_along 0..1, v_across -1..1]`
+    pub uv: [f32; 2],
+    /// `0.0` = optical radiant pearl orb, `1.0` = curved tapered comet wake ribbon
+    pub kind: f32,
+}
+
+const MAX_PARTICLE_VERTS: usize = 24_576;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -476,7 +527,84 @@ fn fs_flow(in: FlowOut) -> @location(0) vec4<f32> {
 fn fs_flow_ghost(in: FlowOut) -> @location(0) vec4<f32> {
     return eval_flow_color(in, 0.34);
 }
+
+struct ParticleIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) kind: f32,
+};
+
+struct ParticleOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) kind: f32,
+};
+
+@vertex
+fn vs_particle(in: ParticleIn) -> ParticleOut {
+    var out: ParticleOut;
+    out.clip_pos = u_globals.view_proj * vec4<f32>(in.pos, 1.0);
+    out.world_pos = in.pos;
+    out.color = in.color;
+    out.uv = in.uv;
+    out.kind = in.kind;
+    return out;
+}
+
+fn eval_particle_color(in: ParticleOut, ghost_scale: f32) -> vec4<f32> {
+    if u_globals.params.x > 0.5 {
+        let d = dot(in.world_pos, u_globals.clip_plane.xyz);
+        if d > u_globals.clip_plane.w {
+            discard;
+        }
+    }
+    let base_lin = pow(clamp(in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    if in.kind < 0.5 {
+        // Radiant optical bokeh pearl orb (incandescent pinpoint core + silky soft halo)
+        let r2 = dot(in.uv, in.uv);
+        if r2 > 1.0 {
+            discard;
+        }
+        let core = exp(-r2 * 14.0);
+        let halo = exp(-r2 * 3.8) * (1.0 - r2);
+        let lit = base_lin * (0.85 + 1.35 * halo) + vec3<f32>(1.0, 0.99, 0.96) * (core * 1.25);
+        let alpha = clamp((halo * 0.78 + core * 0.96) * in.color.a * ghost_scale, 0.0, 1.0);
+        return vec4<f32>(lit, alpha);
+    } else {
+        // Silky curved comet wake ribbon tapering smoothly from pearl head (u=1) to tail tip (u=0)
+        let t_along = clamp(in.uv.x, 0.0, 1.0);
+        let v_across = abs(in.uv.y);
+        let edge = pow(max(1.0 - v_across, 0.0), 1.6);
+        let wake = pow(t_along, 2.2);
+        let head_glow = pow(t_along, 6.0) * 0.45;
+        let lit = base_lin * (0.85 + 0.90 * t_along) + vec3<f32>(head_glow);
+        let alpha = clamp(wake * edge * in.color.a * 0.72 * ghost_scale, 0.0, 1.0);
+        return vec4<f32>(lit, alpha);
+    }
+}
+
+@fragment
+fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
+    return eval_particle_color(in, 1.0);
+}
+
+@fragment
+fn fs_particle_ghost(in: ParticleOut) -> @location(0) vec4<f32> {
+    return eval_particle_color(in, 0.28);
+}
 "#;
+
+/// Smoothed polyline cached for zero-allocation real-time 3D particle advection along streamlines.
+#[derive(Clone)]
+struct CachedFlowCurve {
+    nodes: Vec<StreamNode>,
+    total_len: f32,
+    speed_scale: f32,
+    phase_offset: f32,
+}
 
 pub struct ThermalRenderer3D {
     mesh_pipeline: wgpu::RenderPipeline,
@@ -484,6 +612,8 @@ pub struct ThermalRenderer3D {
     line_pipeline: wgpu::RenderPipeline,
     flow_pipeline: wgpu::RenderPipeline,
     flow_ghost_pipeline: wgpu::RenderPipeline,
+    particle_pipeline: wgpu::RenderPipeline,
+    particle_ghost_pipeline: wgpu::RenderPipeline,
     bind_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -500,6 +630,12 @@ pub struct ThermalRenderer3D {
     cfd_tube_vbuf: Option<wgpu::Buffer>,
     cfd_tube_ibuf: Option<wgpu::Buffer>,
     cfd_tube_icount: u32,
+    flux_particle_vbuf: wgpu::Buffer,
+    cfd_particle_vbuf: wgpu::Buffer,
+    cached_flux_curves: Vec<CachedFlowCurve>,
+    cached_cfd_curves: Vec<CachedFlowCurve>,
+    flow_ext: f32,
+    pub flow_style: FlowVizSettings,
     pub scene_bounds: ([f32; 3], [f32; 3]),
     pub scalar_range: (f32, f32),
 }
@@ -934,6 +1070,117 @@ impl ThermalRenderer3D {
             cache: None,
         });
 
+        let particle_vbuf_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ParticleVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x4,
+                2 => Float32x2,
+                3 => Float32
+            ],
+        };
+        let additive_luminous = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+
+        let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kthermo flow particle advection pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_particle"),
+                compilation_options: Default::default(),
+                buffers: std::slice::from_ref(&particle_vbuf_layout),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_particle"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OffscreenViewport::RENDER_FORMAT,
+                    blend: Some(additive_luminous),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: OffscreenViewport::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let particle_ghost_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("kthermo flow particle ghost pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_particle"),
+                    compilation_options: Default::default(),
+                    buffers: &[particle_vbuf_layout],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_particle_ghost"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: OffscreenViewport::RENDER_FORMAT,
+                        blend: Some(additive_luminous),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: OffscreenViewport::DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let particle_buf_bytes =
+            (MAX_PARTICLE_VERTS * std::mem::size_of::<ParticleVertex>()) as u64;
+        let flux_particle_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kthermo flux particle advection vbuf"),
+            size: particle_buf_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cfd_particle_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kthermo cfd particle advection vbuf"),
+            size: particle_buf_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let _ = &bind_layout;
         Self {
             mesh_pipeline,
@@ -941,6 +1188,8 @@ impl ThermalRenderer3D {
             line_pipeline,
             flow_pipeline,
             flow_ghost_pipeline,
+            particle_pipeline,
+            particle_ghost_pipeline,
             bind_layout,
             uniform_buf,
             bind_group,
@@ -957,6 +1206,12 @@ impl ThermalRenderer3D {
             cfd_tube_vbuf: None,
             cfd_tube_ibuf: None,
             cfd_tube_icount: 0,
+            flux_particle_vbuf,
+            cfd_particle_vbuf,
+            cached_flux_curves: Vec::new(),
+            cached_cfd_curves: Vec::new(),
+            flow_ext: 0.08,
+            flow_style: FlowVizSettings::default(),
             scene_bounds: ([-0.05; 3], [0.05; 3]),
             scalar_range: (25.0, 75.0),
         }
@@ -1187,10 +1442,35 @@ impl ThermalRenderer3D {
             }),
         );
 
-        // Delicate 3D Shaded Heat-Flux Streamtubes + Sculpted Aerodynamic Darts (q'' = -k grad T)
+        self.flow_ext = ext;
+        let style = self.flow_style;
+        self.rebuild_flow_geometry(device, sol, style);
+    }
+
+    /// Rebuilds 3D heat-flux & CFD streamtube GPU buffers + cached advection curves instantaneously
+    /// when flow density or thickness controls change (zero 3D solver re-run required).
+    pub fn rebuild_flow_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        sol: &ThermalSolution3D,
+        style: FlowVizSettings,
+    ) {
+        self.flow_style = style;
+        let mn = Vec3::from_array(sol.grid_min);
+        let mx = Vec3::from_array(sol.grid_max);
+        let ext = (mx - mn).max_element().max(0.04) * 0.85;
+        self.flow_ext = ext;
+
+        let density = style.density.clamp(0.35, 1.50);
+        let thickness = style.thickness.clamp(0.45, 2.20);
+        // Pool holds up to ~1.5x streamlines, so `density / 1.5` maps 1.0 -> ~68% airy default, 1.5 -> 100% rich web!
+        let keep_frac = (density / 1.50).clamp(0.20, 1.0);
+
+        // 1. Delicate 3D Shaded Heat-Flux Streamtubes + Cached Curves for Particle Advection
         let mut flux_verts: Vec<FlowVertex> = Vec::new();
         let mut flux_indices: Vec<u32> = Vec::new();
-        let base_flux_r = (ext * 0.0029).max(0.00013);
+        self.cached_flux_curves.clear();
+        let base_flux_r = (ext * 0.0029 * thickness).max(0.00010);
         if !sol.flux_streamlines.is_empty() {
             let max_q = sol
                 .flux_streamlines
@@ -1199,15 +1479,19 @@ impl ThermalRenderer3D {
                 .fold(1.0_f32, f32::max);
             let t_lo = sol.t_min_k as f32;
             let t_span = (sol.t_max_k - sol.t_min_k).abs().max(1.0) as f32;
+            // Heat-flux seeds are already Poisson-ordered, so taking the top `want` preserves uniform 3D spacing!
+            let want = ((sol.flux_streamlines.len() as f32 * keep_frac).round() as usize)
+                .clamp(4, sol.flux_streamlines.len());
 
-            for (sl_idx, sl) in sol.flux_streamlines.iter().enumerate() {
+            for (sl_idx, sl) in sol.flux_streamlines.iter().take(want).enumerate() {
+                let mut q_mean = 0.0_f32;
                 let raw: Vec<StreamNode> = sl
                     .points
                     .iter()
                     .map(|pt| {
                         let tf = ((pt.temp_k - t_lo) / t_span).clamp(0.0, 1.0);
                         let qf = (pt.flux_w_m2 / max_q).clamp(0.0, 1.0).sqrt();
-                        // Radiant warm thermal energy palette (distinct from cool CFD airflow)
+                        q_mean += qf;
                         let color = heat_flux_color(tf, qf);
                         let radius = base_flux_r * (0.64 + 0.54 * qf);
                         StreamNode {
@@ -1218,6 +1502,7 @@ impl ThermalRenderer3D {
                         }
                     })
                     .collect();
+                q_mean /= sl.points.len().max(1) as f32;
                 let smooth = chaikin_smooth_nodes(&raw, 3);
                 let total_len = polyline_length(&smooth);
                 let stations: &[f32] = if total_len < ext * 0.24 {
@@ -1227,8 +1512,8 @@ impl ThermalRenderer3D {
                 } else {
                     &[0.22, 0.54, 0.84]
                 };
-                // Pack flow kind (1.0 = HeatFlux) + golden-ratio staggered pulse phase [0..0.48]
-                let phase_pack = 1.0 + ((sl_idx as f32 * 0.618_034).fract() * 0.48);
+                let phase_off = (sl_idx as f32 * 0.618_034).fract();
+                let phase_pack = 1.0 + phase_off * 0.48;
                 append_streamtube(
                     &smooth,
                     phase_pack,
@@ -1236,9 +1521,14 @@ impl ThermalRenderer3D {
                     &mut flux_verts,
                     &mut flux_indices,
                 );
+                self.cached_flux_curves.push(CachedFlowCurve {
+                    nodes: smooth,
+                    total_len,
+                    speed_scale: 0.65 + 0.85 * q_mean,
+                    phase_offset: phase_off,
+                });
             }
         } else {
-            // Fallback to sculpted 3D micro-arrows from discrete flux_vectors
             let max_q = sol
                 .flux_vectors
                 .iter()
@@ -1304,23 +1594,28 @@ impl ThermalRenderer3D {
             self.flux_tube_ibuf = None;
         }
 
-        // Delicate 3D Shaded CFD Fluid Streamtubes + Sculpted Aerodynamic Darts (sapphire -> cyan -> amber wake)
+        // 2. Delicate 3D Shaded CFD Fluid Streamtubes + Cached Curves for Particle Advection
         let mut cfd_verts: Vec<FlowVertex> = Vec::new();
         let mut cfd_indices: Vec<u32> = Vec::new();
-        let base_cfd_r = (ext * 0.0028).max(0.00013);
+        self.cached_cfd_curves.clear();
+        let base_cfd_r = (ext * 0.0028 * thickness).max(0.00010);
         if let Some(ref cfd) = sol.cfd_result {
             let max_u = cfd.max_velocity_m_s.max(0.1) as f32;
             let t_in = cfd.t_inlet_k as f32;
             let dt_span = (cfd.t_outlet_k - cfd.t_inlet_k).abs().max(0.5) as f32;
 
             if !cfd.streamlines.is_empty() {
-                for (sl_idx, sl) in cfd.streamlines.iter().enumerate() {
+                let selected = select_evenly_spaced(cfd.streamlines.len(), keep_frac, 6);
+                for (out_idx, sl_idx) in selected.into_iter().enumerate() {
+                    let sl = &cfd.streamlines[sl_idx];
+                    let mut u_mean = 0.0_f32;
                     let raw: Vec<StreamNode> = sl
                         .points
                         .iter()
                         .map(|pt| {
                             let tf = ((pt.t_fluid_k - t_in) / dt_span).clamp(0.0, 1.0);
                             let uf = (pt.speed_m_s / max_u).clamp(0.0, 1.0);
+                            u_mean += uf;
                             let color = cfd_fluid_color(tf, uf);
                             let radius = base_cfd_r * (0.70 + 0.48 * uf);
                             StreamNode {
@@ -1331,6 +1626,7 @@ impl ThermalRenderer3D {
                             }
                         })
                         .collect();
+                    u_mean /= sl.points.len().max(1) as f32;
                     let smooth = chaikin_smooth_nodes(&raw, 3);
                     let total_len = polyline_length(&smooth);
                     let stations: &[f32] = if total_len < ext * 0.35 {
@@ -1340,8 +1636,8 @@ impl ThermalRenderer3D {
                     } else {
                         &[0.16, 0.50, 0.84]
                     };
-                    // Pack flow kind (0.0 = CFD) + golden-ratio staggered pulse phase [0..0.48]
-                    let phase_pack = (sl_idx as f32 * 0.618_034).fract() * 0.48;
+                    let phase_off = (out_idx as f32 * 0.618_034).fract();
+                    let phase_pack = phase_off * 0.48;
                     append_streamtube(
                         &smooth,
                         phase_pack,
@@ -1349,9 +1645,14 @@ impl ThermalRenderer3D {
                         &mut cfd_verts,
                         &mut cfd_indices,
                     );
+                    self.cached_cfd_curves.push(CachedFlowCurve {
+                        nodes: smooth,
+                        total_len,
+                        speed_scale: 0.70 + 0.75 * u_mean,
+                        phase_offset: phase_off,
+                    });
                 }
             } else {
-                // Fallback if only legacy flow_arrows exist
                 let cfd_scale = ext * 0.18;
                 for (idx, arrow) in cfd.flow_arrows.iter().enumerate() {
                     let vel = Vec3::from_array(arrow.velocity_m_s);
@@ -1424,7 +1725,7 @@ impl ThermalRenderer3D {
         show_flux_arrows: bool,
         show_cfd_arrows: bool,
     ) {
-        self.render_ex_animated(
+        self.render_ex_flow(
             queue,
             encoder,
             target,
@@ -1437,6 +1738,7 @@ impl ThermalRenderer3D {
             false,
             false,
             0.35,
+            self.flow_style,
         );
     }
 
@@ -1455,7 +1757,7 @@ impl ThermalRenderer3D {
         show_wireframe: bool,
         xray_mode: bool,
     ) {
-        self.render_ex_animated(
+        self.render_ex_flow(
             queue,
             encoder,
             target,
@@ -1468,6 +1770,7 @@ impl ThermalRenderer3D {
             show_wireframe,
             xray_mode,
             0.35,
+            self.flow_style,
         );
     }
 
@@ -1486,6 +1789,40 @@ impl ThermalRenderer3D {
         show_wireframe: bool,
         xray_mode: bool,
         flow_anim_time: f32,
+    ) {
+        self.render_ex_flow(
+            queue,
+            encoder,
+            target,
+            camera,
+            slice_axis,
+            slice_frac,
+            show_isotherms,
+            show_flux_arrows,
+            show_cfd_arrows,
+            show_wireframe,
+            xray_mode,
+            flow_anim_time,
+            self.flow_style,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_ex_flow(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &OffscreenViewport,
+        camera: &OrbitCamera,
+        slice_axis: SliceAxis,
+        slice_frac: f32,
+        show_isotherms: bool,
+        show_flux_arrows: bool,
+        show_cfd_arrows: bool,
+        show_wireframe: bool,
+        xray_mode: bool,
+        flow_anim_time: f32,
+        flow_style: FlowVizSettings,
     ) {
         let aspect = target.width as f32 / target.height.max(1) as f32;
         let vp = camera.view_proj(aspect);
@@ -1517,9 +1854,56 @@ impl ThermalRenderer3D {
                 14.0,
                 if xray_mode { 0.34 } else { 1.0 },
             ],
-            flow_params: [flow_anim_time, 0.92, 1.0, 2.6],
+            flow_params: [
+                flow_anim_time,
+                0.90,
+                if flow_style.show_pulses { 1.0 } else { 0.0 },
+                2.6,
+            ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&globals));
+
+        // Build & upload real-time advected 3D luminous particles + curved comet trails
+        let fwd = (camera.target - eye).normalize_or_zero();
+        let cam_right = fwd.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X);
+        let cam_up = cam_right.cross(fwd).try_normalize().unwrap_or(Vec3::Z);
+        let mut flux_pcount = 0u32;
+        let mut cfd_pcount = 0u32;
+
+        if flow_style.show_particles {
+            if show_flux_arrows && !self.cached_flux_curves.is_empty() {
+                let pverts = emit_advected_particles(
+                    &self.cached_flux_curves,
+                    eye,
+                    cam_right,
+                    cam_up,
+                    self.flow_ext,
+                    flow_anim_time,
+                    flow_style,
+                    true,
+                );
+                if !pverts.is_empty() {
+                    flux_pcount = pverts.len() as u32;
+                    queue.write_buffer(&self.flux_particle_vbuf, 0, bytemuck::cast_slice(&pverts));
+                }
+            }
+            if show_cfd_arrows && !self.cached_cfd_curves.is_empty() {
+                let pverts = emit_advected_particles(
+                    &self.cached_cfd_curves,
+                    eye,
+                    cam_right,
+                    cam_up,
+                    self.flow_ext,
+                    flow_anim_time,
+                    flow_style,
+                    false,
+                );
+                if !pverts.is_empty() {
+                    cfd_pcount = pverts.len() as u32;
+                    queue.write_buffer(&self.cfd_particle_vbuf, 0, bytemuck::cast_slice(&pverts));
+                }
+            }
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("kthermo 3d pass"),
@@ -1583,7 +1967,7 @@ impl ThermalRenderer3D {
             }
         }
 
-        // Render 3D Shaded Heat-Flux Streamtubes (plus subtle inner thermal veins when solid is opaque!)
+        // Render 3D Shaded Heat-Flux Streamtubes + Real-Time Advected Thermal Energy Particles
         if show_flux_arrows {
             if let (Some(vbuf), Some(ibuf)) = (&self.flux_tube_vbuf, &self.flux_tube_ibuf) {
                 if self.flux_tube_icount > 0 {
@@ -1599,9 +1983,19 @@ impl ThermalRenderer3D {
                     pass.draw_indexed(0..self.flux_tube_icount, 0, 0..1);
                 }
             }
+            if flux_pcount > 0 {
+                if !xray_mode {
+                    pass.set_pipeline(&self.particle_ghost_pipeline);
+                    pass.set_vertex_buffer(0, self.flux_particle_vbuf.slice(..));
+                    pass.draw(0..flux_pcount, 0..1);
+                }
+                pass.set_pipeline(&self.particle_pipeline);
+                pass.set_vertex_buffer(0, self.flux_particle_vbuf.slice(..));
+                pass.draw(0..flux_pcount, 0..1);
+            }
         }
 
-        // Render 3D Shaded CFD Fluid Streamtubes (weaving cleanly around fins with proper depth occlusion!)
+        // Render 3D Shaded CFD Fluid Streamtubes + Real-Time Advected Coolant Comet Particles
         if show_cfd_arrows {
             if let (Some(vbuf), Some(ibuf)) = (&self.cfd_tube_vbuf, &self.cfd_tube_ibuf) {
                 if self.cfd_tube_icount > 0 {
@@ -1611,8 +2005,228 @@ impl ThermalRenderer3D {
                     pass.draw_indexed(0..self.cfd_tube_icount, 0, 0..1);
                 }
             }
+            if cfd_pcount > 0 {
+                pass.set_pipeline(&self.particle_pipeline);
+                pass.set_vertex_buffer(0, self.cfd_particle_vbuf.slice(..));
+                pass.draw(0..cfd_pcount, 0..1);
+            }
         }
     }
+}
+
+/// Evenly selects `round(total * keep_frac)` indices across `0..total` preserving spatial balance.
+fn select_evenly_spaced(total: usize, keep_frac: f32, min_keep: usize) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let want = ((total as f32 * keep_frac).round() as usize).clamp(min_keep.min(total), total);
+    if want >= total {
+        return (0..total).collect();
+    }
+    let mut out = Vec::with_capacity(want);
+    for k in 0..want {
+        let idx = ((k as f32 + 0.5) * (total as f32) / (want as f32)).floor() as usize;
+        out.push(idx.min(total - 1));
+    }
+    out.dedup();
+    out
+}
+
+/// Samples position, unit tangent, and color at normalized arc-length `u in [0..1]` along a curve.
+fn sample_curve_at(nodes: &[StreamNode], u: f32) -> (Vec3, Vec3, [f32; 4]) {
+    let n = nodes.len();
+    if n == 0 {
+        return (Vec3::ZERO, Vec3::X, [1.0; 4]);
+    }
+    if n == 1 {
+        return (nodes[0].pos, Vec3::X, nodes[0].color);
+    }
+    let u = u.clamp(0.0, 1.0);
+    // Binary search on monotonically increasing `arc_norm`
+    let mut lo = 0usize;
+    let mut hi = n - 1;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if nodes[mid].arc_norm <= u {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let a = &nodes[lo];
+    let b = &nodes[hi];
+    let span = (b.arc_norm - a.arc_norm).max(1e-5);
+    let w = ((u - a.arc_norm) / span).clamp(0.0, 1.0);
+    let pos = a.pos.lerp(b.pos, w);
+    let tan = (b.pos - a.pos).try_normalize().unwrap_or(Vec3::X);
+    let col = [
+        a.color[0] + (b.color[0] - a.color[0]) * w,
+        a.color[1] + (b.color[1] - a.color[1]) * w,
+        a.color[2] + (b.color[2] - a.color[2]) * w,
+        a.color[3] + (b.color[3] - a.color[3]) * w,
+    ];
+    (pos, tan, col)
+}
+
+/// Generates camera-facing optical pearl orbs + curved 5-segment luminous comet wake ribbons
+/// advecting along cached 3D streamlines with velocity/flux-modulated motion.
+#[allow(clippy::too_many_arguments)]
+fn emit_advected_particles(
+    curves: &[CachedFlowCurve],
+    eye: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    ext: f32,
+    anim_time: f32,
+    style: FlowVizSettings,
+    is_flux: bool,
+) -> Vec<ParticleVertex> {
+    let mut out = Vec::with_capacity((curves.len() * 120).min(MAX_PARTICLE_VERTS));
+    let thickness = style.thickness.clamp(0.45, 2.20);
+    let orb_r = (ext * 0.0088 * (0.55 + 0.45 * thickness)).max(0.00035);
+    let tail_half_w = orb_r * 0.48;
+    let base_advect_rate = if is_flux { 0.24 } else { 0.34 };
+    const TAIL_SEGS: usize = 5;
+
+    for curve in curves {
+        if curve.nodes.len() < 2 {
+            continue;
+        }
+        let n_particles: usize = if curve.total_len < ext * 0.28 {
+            2
+        } else if curve.total_len < ext * 0.72 {
+            3
+        } else {
+            4
+        };
+        let tail_arc = (if is_flux { 0.13 } else { 0.11 } * (0.75 + 0.35 * curve.speed_scale))
+            .clamp(0.06, 0.18);
+
+        for p_idx in 0..n_particles {
+            if out.len() + 6 + TAIL_SEGS * 6 > MAX_PARTICLE_VERTS {
+                return out;
+            }
+            let spacing = p_idx as f32 / n_particles as f32;
+            let u_head =
+                (curve.phase_offset + spacing + anim_time * base_advect_rate * curve.speed_scale)
+                    .rem_euclid(1.0);
+            // Smooth materialize/dissolve fade at streamline entry & exit
+            let edge_fade =
+                (u_head / 0.08).clamp(0.0, 1.0) * ((1.0 - u_head) / 0.10).clamp(0.0, 1.0);
+            if edge_fade < 0.04 {
+                continue;
+            }
+
+            // 1. Emit silky curved 5-segment comet wake ribbon hugging the 3D curve behind u_head
+            let u_tail = (u_head - tail_arc).max(0.0);
+            if u_head > u_tail + 0.008 {
+                let mut prev_l = Vec3::ZERO;
+                let mut prev_r = Vec3::ZERO;
+                let mut prev_col = [1.0_f32; 4];
+                let mut prev_t = 0.0_f32;
+                for s_i in 0..=TAIL_SEGS {
+                    let frac = s_i as f32 / TAIL_SEGS as f32;
+                    let u_s = u_tail + (u_head - u_tail) * frac;
+                    let (pos, tan, mut col) = sample_curve_at(&curve.nodes, u_s);
+                    col[3] *= edge_fade;
+                    let view_dir = (eye - pos).normalize_or_zero();
+                    let side = view_dir.cross(tan).try_normalize().unwrap_or(cam_right);
+                    let hw = tail_half_w * (0.20 + 0.80 * frac);
+                    let pl = pos - side * hw;
+                    let pr = pos + side * hw;
+                    if s_i > 0 {
+                        out.push(ParticleVertex {
+                            pos: prev_l.to_array(),
+                            color: prev_col,
+                            uv: [prev_t, -1.0],
+                            kind: 1.0,
+                        });
+                        out.push(ParticleVertex {
+                            pos: prev_r.to_array(),
+                            color: prev_col,
+                            uv: [prev_t, 1.0],
+                            kind: 1.0,
+                        });
+                        out.push(ParticleVertex {
+                            pos: pr.to_array(),
+                            color: col,
+                            uv: [frac, 1.0],
+                            kind: 1.0,
+                        });
+                        out.push(ParticleVertex {
+                            pos: prev_l.to_array(),
+                            color: prev_col,
+                            uv: [prev_t, -1.0],
+                            kind: 1.0,
+                        });
+                        out.push(ParticleVertex {
+                            pos: pr.to_array(),
+                            color: col,
+                            uv: [frac, 1.0],
+                            kind: 1.0,
+                        });
+                        out.push(ParticleVertex {
+                            pos: pl.to_array(),
+                            color: col,
+                            uv: [frac, -1.0],
+                            kind: 1.0,
+                        });
+                    }
+                    prev_l = pl;
+                    prev_r = pr;
+                    prev_col = col;
+                    prev_t = frac;
+                }
+            }
+
+            // 2. Emit radiant camera-facing optical bokeh pearl orb at u_head
+            let (head_pos, _, mut head_col) = sample_curve_at(&curve.nodes, u_head);
+            head_col[3] = (head_col[3] * edge_fade).clamp(0.0, 1.0);
+            let rx = cam_right * orb_r;
+            let uy = cam_up * orb_r;
+            let p00 = (head_pos - rx - uy).to_array();
+            let p10 = (head_pos + rx - uy).to_array();
+            let p11 = (head_pos + rx + uy).to_array();
+            let p01 = (head_pos - rx + uy).to_array();
+            out.push(ParticleVertex {
+                pos: p00,
+                color: head_col,
+                uv: [-1.0, -1.0],
+                kind: 0.0,
+            });
+            out.push(ParticleVertex {
+                pos: p10,
+                color: head_col,
+                uv: [1.0, -1.0],
+                kind: 0.0,
+            });
+            out.push(ParticleVertex {
+                pos: p11,
+                color: head_col,
+                uv: [1.0, 1.0],
+                kind: 0.0,
+            });
+            out.push(ParticleVertex {
+                pos: p00,
+                color: head_col,
+                uv: [-1.0, -1.0],
+                kind: 0.0,
+            });
+            out.push(ParticleVertex {
+                pos: p11,
+                color: head_col,
+                uv: [1.0, 1.0],
+                kind: 0.0,
+            });
+            out.push(ParticleVertex {
+                pos: p01,
+                color: head_col,
+                uv: [-1.0, 1.0],
+                kind: 0.0,
+            });
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

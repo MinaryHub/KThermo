@@ -815,8 +815,8 @@ fn build_cfd_streamlines(
         }
     }
 
-    // Subsample evenly to ~24 crisp internal channel ribbons (airy & non-cluttered)
-    let max_channel_seeds = 24usize;
+    // Build a rich pool (~36 channel + 9 bypass) so the UI density slider (35%..150%) can scale cleanly on GPU
+    let max_channel_seeds = 36usize;
     let step = (channel_candidates.len() / max_channel_seeds).max(1);
     let make_seed = |trans: f32, z: f32| -> [f32; 3] {
         if cfg.axis.is_y_axis() {
@@ -843,16 +843,16 @@ fn build_cfd_streamlines(
         seeds.push(make_seed(trans, z));
     }
 
-    // Add 6 graceful over-fin top-bypass streamlines skimming above the assembly into the buoyant wake
+    // Add 9 graceful over-fin top-bypass streamlines skimming above the assembly into the buoyant wake
     let (trans_min, trans_len) = if cfg.axis.is_y_axis() {
         (grid_min[0], domain_len[0])
     } else {
         (grid_min[1], domain_len[1])
     };
     let z_bypass = grid_max[2] + (domain_len[2] * 0.08).max(cell_size[2] * 0.65);
-    for k in 0..6 {
-        let f = (k as f32 + 0.5) / 6.0;
-        let trans = trans_min + (0.08 + 0.84 * f) * trans_len;
+    for k in 0..9 {
+        let f = (k as f32 + 0.5) / 9.0;
+        let trans = trans_min + (0.06 + 0.88 * f) * trans_len;
         seeds.push(make_seed(trans, z_bypass));
     }
 

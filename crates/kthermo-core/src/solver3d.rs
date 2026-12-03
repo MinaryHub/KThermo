@@ -2092,10 +2092,10 @@ fn build_heat_flux_streamlines(
         .collect();
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Spatially Poisson-like thin seeds so streamlines cover the 3D thermal paths without clumping
-    let min_sep = domain_diag * 0.085;
+    // Spatially Poisson-like thin seeds (rich 48-line pool for live 35%..150% UI density scaling)
+    let min_sep = domain_diag * 0.070;
     let min_sep2 = min_sep * min_sep;
-    let max_seeds = 34usize;
+    let max_seeds = 48usize;
     let mut seeds: Vec<[f32; 3]> = Vec::with_capacity(max_seeds);
     for (dof, _) in candidates {
         if seeds.len() >= max_seeds {
