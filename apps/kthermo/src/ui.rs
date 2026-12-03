@@ -60,6 +60,11 @@ use kthermo_core::solver3d::{
     solve_thermal_3d, solve_thermal_3d_with_progress, AuditVerdict, MeshConvergenceStudy,
     ThermalSolution3D,
 };
+use kthermo_core::updater::{
+    check_for_updates, download_and_apply_update, format_bytes, load_settings, now_unix_secs,
+    open_url_in_browser, save_settings, TargetPlatform, UpdateApplyReport, UpdateCheckResult,
+    UpdateProgress, UpdateSettings, CURRENT_VERSION,
+};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::ai_connect::{locate_sibling_mcp_binary, AiClientApp, ConnectStatus};
 use kthermo_kreate::bridge_client::{
@@ -114,6 +119,25 @@ pub struct ActiveAsyncJob {
     pub cancel_flag: Arc<AtomicBool>,
     pub rx: mpsc::Receiver<AsyncJobOutput>,
     pub started_at: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateUiStatus {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installed,
+    Error(String),
+}
+
+pub enum UpdateUiEvent {
+    CheckDone {
+        manual: bool,
+        result: Result<Box<UpdateCheckResult>, String>,
+    },
+    InstallDone(Result<UpdateApplyReport, String>),
 }
 
 pub struct AppState {
@@ -230,6 +254,16 @@ pub struct AppState {
     pub kreate_contact_tim_r_mm2: f64,
     pub local_bridge_port: Option<u16>,
     pub status_toast: String,
+
+    // --- Auto-Updater State (v0.8.2) ---
+    pub update_settings: UpdateSettings,
+    pub update_modal_open: bool,
+    pub update_status: UpdateUiStatus,
+    pub update_check_result: Option<UpdateCheckResult>,
+    pub update_apply_report: Option<UpdateApplyReport>,
+    pub update_progress: Option<UpdateProgress>,
+    pub update_rx: Option<mpsc::Receiver<UpdateUiEvent>>,
+    pub restart_requested: bool,
 }
 
 impl Default for AppState {
@@ -361,6 +395,14 @@ impl Default for AppState {
             kreate_contact_tim_r_mm2: 25.0,
             local_bridge_port: None,
             status_toast: "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.".into(),
+            update_settings: load_settings(),
+            update_modal_open: false,
+            update_status: UpdateUiStatus::Idle,
+            update_check_result: None,
+            update_apply_report: None,
+            update_progress: None,
+            update_rx: None,
+            restart_requested: false,
         }
     }
 }
@@ -840,6 +882,168 @@ impl AppState {
         }
     }
 
+    /// Triggers a silent startup update check if enabled and interval has elapsed.
+    pub fn maybe_start_startup_update_check(&mut self) {
+        if self.update_settings.should_auto_check(now_unix_secs()) {
+            self.start_update_check_async(false);
+        }
+    }
+
+    /// Starts a background thread to check GitHub Releases for a newer version.
+    pub fn start_update_check_async(&mut self, manual: bool) {
+        if matches!(
+            self.update_status,
+            UpdateUiStatus::Checking | UpdateUiStatus::Downloading
+        ) {
+            return;
+        }
+        let settings = self.update_settings.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_status = UpdateUiStatus::Checking;
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = check_for_updates(&settings)
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateUiEvent::CheckDone { manual, result });
+        });
+    }
+
+    /// Downloads, verifies SHA-256, and atomically installs the latest desktop update
+    /// (or launches the APK download intent on Android).
+    pub fn start_update_install_async(&mut self) {
+        if matches!(self.update_status, UpdateUiStatus::Downloading) {
+            return;
+        }
+        let Some(ref chk) = self.update_check_result else {
+            return;
+        };
+        let release = chk.latest.clone();
+        if !TargetPlatform::current().supports_in_place_update() {
+            let url = release
+                .asset
+                .as_ref()
+                .map(|a| a.download_url.as_str())
+                .unwrap_or(release.html_url.as_str());
+            match open_url_in_browser(url) {
+                Ok(()) => {
+                    self.status_toast = self
+                        .lang
+                        .pick(
+                            "브라우저에서 Android APK 다운로드를 열었습니다.",
+                            "Opened Android APK download in browser.",
+                        )
+                        .to_string();
+                }
+                Err(e) => {
+                    self.update_status = UpdateUiStatus::Error(e.to_string());
+                }
+            }
+            return;
+        }
+
+        let total_bytes = release.asset.as_ref().map(|a| a.size).unwrap_or(0);
+        let progress = UpdateProgress::new(total_bytes);
+        let p_worker = progress.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_status = UpdateUiStatus::Downloading;
+        self.update_progress = Some(progress);
+        self.update_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let res =
+                download_and_apply_update(&release, Some(&p_worker)).map_err(|e| e.to_string());
+            let _ = tx.send(UpdateUiEvent::InstallDone(res));
+        });
+    }
+
+    /// Polls background update check / download tasks. Returns `true` while active or just finished.
+    pub fn poll_update_events(&mut self) -> bool {
+        let Some(ref rx) = self.update_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(ev) => {
+                self.update_rx = None;
+                match ev {
+                    UpdateUiEvent::CheckDone { manual, result } => match result {
+                        Ok(chk) => {
+                            self.update_settings.last_checked_unix = chk.checked_at_unix;
+                            let _ = save_settings(&self.update_settings);
+                            if chk.update_available {
+                                self.update_status = UpdateUiStatus::Available;
+                                if !chk.skipped || manual {
+                                    self.status_toast = format!(
+                                        "{} {} -> {} ({})",
+                                        self.lang.pick("새 버전 출시:", "Update available:"),
+                                        chk.current_version,
+                                        chk.latest.tag_name,
+                                        self.lang.pick(
+                                            "상단 버전 버튼에서 원클릭 업데이트",
+                                            "Click top version pill to update"
+                                        )
+                                    );
+                                }
+                            } else {
+                                self.update_status = UpdateUiStatus::UpToDate;
+                                if manual {
+                                    self.status_toast = format!(
+                                        "{} (v{})",
+                                        self.lang.pick(
+                                            "최신 버전을 사용 중입니다",
+                                            "You are up to date"
+                                        ),
+                                        chk.current_version
+                                    );
+                                }
+                            }
+                            self.update_check_result = Some(*chk);
+                        }
+                        Err(e) => {
+                            if manual {
+                                self.update_status = UpdateUiStatus::Error(e.clone());
+                                self.status_toast = format!("업데이트 확인 오류: {e}");
+                            } else {
+                                // Silent startup failure (e.g. offline) — stay unobtrusive
+                                self.update_status = UpdateUiStatus::Idle;
+                            }
+                        }
+                    },
+                    UpdateUiEvent::InstallDone(res) => {
+                        self.update_progress = None;
+                        match res {
+                            Ok(report) => {
+                                self.status_toast = self
+                                    .lang
+                                    .pick(&report.summary_ko, &report.summary_en)
+                                    .to_string();
+                                self.update_apply_report = Some(report);
+                                self.update_status = UpdateUiStatus::Installed;
+                            }
+                            Err(e) => {
+                                self.status_toast = format!("업데이트 설치 오류: {e}");
+                                self.update_status = UpdateUiStatus::Error(e);
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                self.update_progress = None;
+                if matches!(
+                    self.update_status,
+                    UpdateUiStatus::Checking | UpdateUiStatus::Downloading
+                ) {
+                    self.update_status = UpdateUiStatus::Idle;
+                }
+                true
+            }
+        }
+    }
+
     pub fn handle_dropped_file(&mut self, path: &std::path::Path) {
         let ext = path
             .extension()
@@ -1279,6 +1483,66 @@ pub fn draw_app_ui(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // v0.8.2 Auto-Update version / status pill
+                    let (upd_label, upd_bg, upd_fg) = match &state.update_status {
+                        UpdateUiStatus::Checking => (
+                            state.lang.pick("확인중...", "Checking...").to_string(),
+                            Color32::from_rgb(30, 58, 95),
+                            Color32::from_rgb(125, 211, 252),
+                        ),
+                        UpdateUiStatus::Available => {
+                            let tag = state
+                                .update_check_result
+                                .as_ref()
+                                .map(|c| c.latest.tag_name.as_str())
+                                .unwrap_or("NEW");
+                            (
+                                format!("▲ {tag}"),
+                                Color32::from_rgb(16, 110, 68),
+                                Color32::from_rgb(236, 253, 245),
+                            )
+                        }
+                        UpdateUiStatus::Downloading => {
+                            let pct = state
+                                .update_progress
+                                .as_ref()
+                                .map(|p| p.progress_pct.load(Ordering::Relaxed))
+                                .unwrap_or(0);
+                            (
+                                format!("{} {pct}%", state.lang.pick("업데이트", "Updating")),
+                                Color32::from_rgb(24, 78, 128),
+                                Color32::from_rgb(186, 230, 253),
+                            )
+                        }
+                        UpdateUiStatus::Installed => (
+                            state.lang.pick("● 재시작", "● Restart").to_string(),
+                            Color32::from_rgb(180, 83, 9),
+                            Color32::from_rgb(254, 243, 199),
+                        ),
+                        UpdateUiStatus::UpToDate | UpdateUiStatus::Idle | UpdateUiStatus::Error(_) => (
+                            format!("v{CURRENT_VERSION}"),
+                            Color32::from_rgb(30, 39, 56),
+                            Color32::from_rgb(148, 163, 184),
+                        ),
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(upd_label).size(11.0).strong().color(upd_fg))
+                                .fill(upd_bg)
+                                .small(),
+                        )
+                        .on_hover_text(state.lang.pick(
+                            "KThermo 자동 업데이트 확인 및 설정",
+                            "Check for KThermo updates & auto-update settings",
+                        ))
+                        .clicked()
+                    {
+                        state.update_modal_open = true;
+                        if matches!(state.update_status, UpdateUiStatus::Idle) {
+                            state.start_update_check_async(true);
+                        }
+                    }
+
                     if ui
                         .button(match state.lang {
                             Lang::Ko => "EN",
@@ -1484,7 +1748,416 @@ pub fn draw_app_ui(
             });
     }
 
+    if state.update_modal_open {
+        draw_update_modal(&ctx, state);
+    }
+
     desired_viewport_px
+}
+
+fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
+    let lang = state.lang;
+    let mut open = state.update_modal_open;
+    let mut close_after = false;
+    let title = lang.pick("KThermo 자동 업데이트 센터", "KThermo Auto-Update Center");
+
+    // Subtle modal backdrop scrim so the Update Center pops cleanly over the 3D viewport
+    let screen_rect = ctx.content_rect();
+    egui::Area::new(egui::Id::new("kthermo_update_scrim"))
+        .fixed_pos(screen_rect.min)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.allocate_response(screen_rect.size(), Sense::click());
+            ui.painter().rect_filled(
+                screen_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(6, 10, 18, 155),
+            );
+        });
+
+    let modal_frame = egui::Frame::NONE
+        .fill(Color32::from_rgb(16, 22, 35))
+        .stroke(Stroke::new(1.5, Color32::from_rgb(56, 189, 248)))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::same(14));
+
+    egui::Window::new(title)
+        .open(&mut open)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .frame(modal_frame)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(520.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let platform = TargetPlatform::current();
+
+            // Header version & platform summary card
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(20, 27, 42))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(45, 58, 82)))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("KThermo v{CURRENT_VERSION}"))
+                                .size(15.0)
+                                .strong()
+                                .color(Color32::from_rgb(226, 232, 240)),
+                        );
+                        ui.separator();
+                        ui.label(
+                            RichText::new(lang.pick(platform.label_ko(), platform.label_en()))
+                                .size(12.0)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (badge_txt, badge_col) = match &state.update_status {
+                                UpdateUiStatus::Idle => (
+                                    lang.pick("○ 확인 대기", "○ Ready"),
+                                    Color32::from_rgb(148, 163, 184),
+                                ),
+                                UpdateUiStatus::Checking => (
+                                    lang.pick("● 확인 중...", "● Checking..."),
+                                    Color32::from_rgb(56, 189, 248),
+                                ),
+                                UpdateUiStatus::UpToDate => (
+                                    lang.pick("● 최신 버전", "● Up to date"),
+                                    Color32::from_rgb(74, 222, 128),
+                                ),
+                                UpdateUiStatus::Available => (
+                                    lang.pick("▲ 새 버전 출시", "▲ Update Available"),
+                                    Color32::from_rgb(52, 211, 153),
+                                ),
+                                UpdateUiStatus::Downloading => (
+                                    lang.pick("● 업데이트 중", "● Updating"),
+                                    Color32::from_rgb(56, 189, 248),
+                                ),
+                                UpdateUiStatus::Installed => (
+                                    lang.pick("● 설치 완료 (재시작 필요)", "● Installed (Restart)"),
+                                    Color32::from_rgb(251, 191, 36),
+                                ),
+                                UpdateUiStatus::Error(_) => (
+                                    lang.pick("▲ 오류 발생", "▲ Error"),
+                                    Color32::from_rgb(248, 113, 113),
+                                ),
+                            };
+                            ui.label(
+                                RichText::new(badge_txt)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(badge_col),
+                            );
+                        });
+                    });
+                });
+
+            ui.add_space(8.0);
+
+            // Live download / installation progress strip
+            if let Some(ref prog) = state.update_progress {
+                let pct = prog.progress_pct.load(Ordering::Relaxed);
+                let dl = prog.bytes_downloaded.load(Ordering::Relaxed);
+                let tot = prog.total_bytes.load(Ordering::Relaxed);
+                let stage = prog
+                    .stage_text
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&stage)
+                            .size(12.0)
+                            .color(Color32::from_rgb(186, 230, 253)),
+                    );
+                    if tot > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "({} / {})",
+                                format_bytes(dl),
+                                format_bytes(tot)
+                            ))
+                            .size(11.0)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new((pct as f32 / 100.0).clamp(0.0, 1.0))
+                            .show_percentage()
+                            .desired_width(380.0),
+                    );
+                    if ui.button(lang.pick("취소", "Cancel")).clicked() {
+                        prog.cancel_flag.store(true, Ordering::Relaxed);
+                    }
+                });
+                ui.add_space(8.0);
+            }
+
+            // Error box
+            if let UpdateUiStatus::Error(ref err) = state.update_status {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(56, 22, 26))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(220, 38, 38)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(err)
+                                .size(11.5)
+                                .color(Color32::from_rgb(254, 202, 202)),
+                        );
+                    });
+                ui.add_space(8.0);
+            }
+
+            // Installed confirmation box
+            if let Some(ref rep) = state.update_apply_report {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(18, 46, 36))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(16, 185, 129)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(lang.pick(&rep.summary_ko, &rep.summary_en))
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::from_rgb(167, 243, 208)),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "SHA-256: {}...",
+                                &rep.sha256_hex[..rep.sha256_hex.len().min(24)]
+                            ))
+                            .size(10.5)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+                ui.add_space(8.0);
+            }
+
+            // Release info & notes viewer
+            let mut trigger_install = false;
+            let mut trigger_skip = false;
+            let mut open_release_url: Option<String> = None;
+
+            if let Some(ref chk) = state.update_check_result {
+                let rel = &chk.latest;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {} ({})",
+                            lang.pick("최신 릴리즈", "Latest Release"),
+                            rel.name,
+                            rel.tag_name
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(Color32::from_rgb(241, 245, 249)),
+                    );
+                    if rel.prerelease {
+                        ui.label(
+                            RichText::new("[Pre-release]")
+                                .size(11.0)
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        );
+                    }
+                });
+
+                if let Some(ref asset) = rel.asset {
+                    let sha_badge = if rel.checksum_asset.is_some() {
+                        lang.pick("● SHA-256 검증 지원", "● SHA-256 verified")
+                    } else {
+                        lang.pick("● 파일 크기 검증", "● Size verified")
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {} ({})  |  {}",
+                            lang.pick("패키지", "Package"),
+                            asset.name,
+                            format_bytes(asset.size),
+                            sha_badge
+                        ))
+                        .size(11.0)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                }
+
+                ui.add_space(4.0);
+                let notes = if rel.body.trim().is_empty() {
+                    lang.pick(
+                        "릴리즈 노트가 등록되어 있지 않습니다.",
+                        "No release notes provided.",
+                    )
+                } else {
+                    rel.body.as_str()
+                };
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(15, 21, 34))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(38, 49, 70)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical().max_height(170.0).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(notes)
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(203, 213, 225)),
+                            );
+                        });
+                    });
+
+                ui.add_space(8.0);
+
+                // Action buttons row
+                ui.horizontal_wrapped(|ui| {
+                    let busy = matches!(
+                        state.update_status,
+                        UpdateUiStatus::Checking | UpdateUiStatus::Downloading
+                    );
+
+                    if state.update_status == UpdateUiStatus::Installed {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lang.pick("지금 재시작", "Restart Now"))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(16, 130, 82)),
+                            )
+                            .clicked()
+                        {
+                            state.restart_requested = true;
+                        }
+                    } else if chk.update_available && rel.asset.is_some() {
+                        let btn_text = if platform.supports_in_place_update() {
+                            lang.pick("자동 다운로드 및 업데이트", "Download & Install Update")
+                        } else {
+                            lang.pick("Android APK 다운로드 열기", "Open Android APK Download")
+                        };
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    RichText::new(btn_text).strong().color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(16, 130, 82)),
+                            )
+                            .clicked()
+                        {
+                            trigger_install = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(lang.pick("이 버전 건너뛰기", "Skip Version")),
+                            )
+                            .clicked()
+                        {
+                            trigger_skip = true;
+                        }
+                    }
+
+                    if !rel.html_url.is_empty()
+                        && ui
+                            .button(lang.pick("GitHub 릴리즈 열기", "Open Release Page"))
+                            .clicked()
+                    {
+                        open_release_url = Some(rel.html_url.clone());
+                    }
+                });
+            }
+
+            if trigger_install {
+                state.start_update_install_async();
+            }
+            if trigger_skip {
+                if let Some(ref mut chk) = state.update_check_result {
+                    state.update_settings.skipped_version = Some(chk.latest.tag_name.clone());
+                    chk.skipped = true;
+                    let _ = save_settings(&state.update_settings);
+                    state.status_toast = format!(
+                        "{}: {}",
+                        lang.pick("건너뛴 버전", "Skipped version"),
+                        chk.latest.tag_name
+                    );
+                }
+                close_after = true;
+            }
+            if let Some(url) = open_release_url {
+                if let Err(e) = open_url_in_browser(&url) {
+                    state.status_toast = format!("브라우저 열기 실패: {e}");
+                }
+            }
+
+            ui.separator();
+
+            // Persistent Settings & Manual Check
+            let mut settings_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(
+                        &mut state.update_settings.auto_check_on_startup,
+                        lang.pick("시작 시 자동 업데이트 확인", "Auto-check on startup"),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut state.update_settings.include_prereleases,
+                        lang.pick("프리릴리즈(베타) 포함", "Include pre-releases"),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+            });
+            if settings_changed {
+                let _ = save_settings(&state.update_settings);
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let busy = matches!(
+                    state.update_status,
+                    UpdateUiStatus::Checking | UpdateUiStatus::Downloading
+                );
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(lang.pick("지금 업데이트 확인", "Check Now")),
+                    )
+                    .clicked()
+                {
+                    state.start_update_check_async(true);
+                }
+                if state.update_settings.skipped_version.is_some()
+                    && ui
+                        .small_button(lang.pick("건너뛰기 초기화", "Reset Skipped"))
+                        .clicked()
+                {
+                    state.update_settings.skipped_version = None;
+                    let _ = save_settings(&state.update_settings);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Repo: {}", state.update_settings.repo))
+                            .size(10.5)
+                            .color(Color32::from_rgb(100, 116, 139)),
+                    );
+                });
+            });
+        });
+
+    state.update_modal_open = open && !close_after;
 }
 
 fn draw_thermal_3d_tab(

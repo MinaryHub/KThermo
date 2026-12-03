@@ -7,13 +7,20 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 
 /**
- * Thin NativeActivity subclass providing Android Storage Access Framework (SAF)
- * document picker for importing .stl / .obj CAD meshes into KThermo without extra permissions.
+ * Thin NativeActivity subclass providing:
+ * - Android Storage Access Framework (SAF) document picker for .stl/.obj CAD meshes
+ * - Native Android TLS HTTPS GET for GitHub Releases update checks
+ * - Browser / APK download intent launcher for Android updates
  */
 public class KThermoActivity extends NativeActivity {
     private static final int REQ_OPEN_MESH = 7301;
@@ -27,6 +34,56 @@ public class KThermoActivity extends NativeActivity {
             intent.setType("*/*");
             startActivityForResult(intent, REQ_OPEN_MESH);
         });
+    }
+
+    public String httpGet(String urlStr) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "KThermo-Android");
+            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                return null;
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[4096];
+                int n;
+                while ((n = br.read(buf)) > 0) {
+                    sb.append(buf, 0, n);
+                }
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    public boolean openUrl(String urlStr) {
+        try {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(urlStr));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                } catch (Exception ignored) {
+                }
+            });
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     @Override

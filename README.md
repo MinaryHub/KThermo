@@ -49,7 +49,8 @@
 ### 5. 초보자 & 전문가 듀얼 모드 + 크로스 플랫폼 배포
 - **초보자 모드(Beginner)**: 직관적인 한국어/영어 가이드, 프리셋 원클릭 해석, 핵심 요약 지표 및 `PASS`/`MARGINAL`/`FAIL` 자동 판정 배너
 - **전문가 모드(Expert)**: 격자 해상도, Newton/PCG 수렴 허용오차, 이방성/PCM/히트파이프 물성, 펄스/PWM 과도 발열, 3D 표면 Ray-Picking & 열변형 시각화, Foster/Cauer RC + SPICE, 팬 P-Q & 병렬 유로, NAFEMS V&V 인증, ASME GCI, IEC/JEDEC JESD51, DOE 매트릭스, CFD 유동 연성
-- **지원 플랫폼 & 패키징**: Windows (`.zip` + `-setup.exe` 인스톨러), macOS Apple Silicon & Intel (`.dmg` + `.tar.gz`), Linux (`.tar.gz`), Android (서명·정렬된 `arm64-v8a` APK)
+- **지원 플랫폼 & 패키징**: Windows (`.zip` + `-setup.exe` 인스톨러), macOS Apple Silicon & Intel (`.dmg` + `.tar.gz`), Linux (`.tar.gz`), Android (서명·정렬된 `arm64-v8a` APK) + **`SHA256SUMS.txt` 무결성 체크섬 매니페스트**
+- **5대 플랫폼 자동 업데이트 (`kthermo-core::updater`)**: 앱 시작 시 백그라운드 GitHub Releases 최신 버전 자동 확인(12시간 주기, 프리릴리즈 옵션, 버전 건너뛰기), 상단 버전 배지 및 **자동 업데이트 센터 모달**, **FIPS 180-4 SHA-256 무결성 검증**, 데스크톱(`kthermo`, `kthermo-cli`, `kthermo-mcp`, macOS `.app` 번들 포함) **원자적 인플레이스 교체 + 자동 롤백 + 원클릭 재시작**, Android 네이티브 JNI HTTPS 확인 및 서명 APK 다운로드 실행, CLI(`kthermo-cli update --apply`) 지원
 
 ---
 
@@ -67,10 +68,10 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 }
 ```
 
-### 제공 MCP 도구 (29개)
+### 제공 MCP 도구 (30개)
 - `fluid_state` — 실제 유체 상태량(PT/PH/PS/PX/TX) 계산
 - `estimate_convection` — 대류 열전달 계수 $h$, Re, Pr, Nu 계산
-- `solve_cycle` — 9종 열역학 사이클(CCGT·sCO₂·ORC 포함) 및 엑서지 해석
+- `solve_cycle` — 10종 열역학 사이클(Turbojet·CCGT·sCO₂·ORC 포함) 및 엑서지 해석
 - `parametric_cycle_sweep` — 사이클 설계 변수 민감도 스윕(압력비·최고온도·터빈효율·재생기)
 - `psychrometric_state` — ASHRAE 습공기 물성, ASHRAE 55 쾌적영역, 냉각·제습 코일 및 단열 혼합
 - `design_heat_exchanger` — $\varepsilon$-NTU / LMTD 열교환기 설계
@@ -97,6 +98,7 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 - `export_thermal_mesh` — 열화상 컬러맵이 입혀진 `.glb`/`.obj` 내보내기
 - `export_thermal_report` — SVG 차트 포함 HTML 엔지니어링 보고서 및 CSV 내보내기
 - `capture_thermal_viewport` — 실행 중인 KThermo 3D 뷰포트 PNG 캡처
+- `check_updates` — GitHub Releases 최신 버전 확인 및 플랫폼별 업데이트 패키지 메타데이터 조회
 
 ---
 

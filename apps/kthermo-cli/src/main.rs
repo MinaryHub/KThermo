@@ -26,6 +26,10 @@ use kthermo_core::reliability::{
 };
 use kthermo_core::report::{export_thermal_csv, export_thermal_html_report};
 use kthermo_core::solver3d::{run_mesh_convergence_study, solve_thermal_3d};
+use kthermo_core::updater::{
+    check_for_updates, cleanup_old_backups_near_current_exe, download_and_apply_update,
+    format_bytes, load_settings, now_unix_secs, save_settings,
+};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::{
     detect_kreate_contacts, discover_kreate, push_battery_coldplate_to_kreate,
@@ -39,21 +43,22 @@ fn print_help() {
 
 사용법:
   kthermo-cli state <Fluid> <P_Pa> <T_K>          실제유체 상태량 계산 (예: Water 8000000 773.15)
-  kthermo-cli cycle <Rankine|Brayton|CCGT|sCO2|ORC|VCC|Otto|Diesel|Stirling>
+  kthermo-cli cycle <Rankine|Brayton|Turbojet|CCGT|sCO2|ORC|VCC|Otto|Diesel|Stirling>
                                                   열역학 사이클 해석 및 엑서지 분석 JSON 출력
   kthermo-cli psychro <T_db_C> <RH_pct> [T_coil_C]
                                                   ASHRAE 습공기 물성 및 냉각·제습 코일 부하 계산
-  kthermo-cli thermal3d [Cpu|Battery|Pipe|Pcb] [out.glb] [--cfd] [--velocity 3.5] [--transient 60]
+  kthermo-cli thermal3d [Cpu|Battery|Pipe|Pcb|Jet] [out.glb] [--cfd] [--velocity 3.5] [--transient 60]
                         [--contact-r 2.5e-5] [--html report.html] [--csv report.csv]
                                                   3D 유한체적 열전달·CFD 해석 및 GLB/HTML/CSV 내보내기
-  kthermo-cli convergence [Cpu|Battery|Pipe|Pcb]  ASME V&V 20 다중 격자 수렴성 검증(GCI & 리처드슨 외삽)
-  kthermo-cli doe [Cpu|Battery|Pipe|Pcb] [MaterialAirflow|Tim|Power|Ambient] [--html out.html] [--csv out.csv]
+  kthermo-cli convergence [Cpu|Battery|Pipe|Pcb|Jet]
+                                                  ASME V&V 20 다중 격자 수렴성 검증(GCI & 리처드슨 외삽)
+  kthermo-cli doe [Cpu|Battery|Pipe|Pcb|Jet] [MaterialAirflow|Tim|Power|Ambient] [--html out.html] [--csv out.csv]
                                                   다중 시나리오 DOE 병렬 비교 매트릭스 및 파레토 최적화
-  kthermo-cli jedec [Cpu|Battery|Pcb] [--csv jedec.csv]
+  kthermo-cli jedec [Cpu|Battery|Pcb|Jet] [--csv jedec.csv]
                                                   IEC 60747-15 / JEDEC JESD51 열저항(θ_JA, θ_JC, θ_JB, Ψ_JT, Ψ_JB)
-  kthermo-cli rc [Cpu|Battery|Pcb] [--spice net.cir]
+  kthermo-cli rc [Cpu|Battery|Pcb|Jet] [--spice net.cir]
                                                   Foster/Cauer 동적 RC 열회로망 추출 & SPICE 넷리스트 내보내기
-  kthermo-cli fan-pq [Cpu|Battery|Pcb] [40mm|80mm|120mm|blower]
+  kthermo-cli fan-pq [Cpu|Battery|Pcb|Jet] [40mm|80mm|120mm|blower]
                                                   팬 P-Q 곡선과 3D 채널 CFD 유동저항 운전점 매칭
   kthermo-cli flow-net [total_kg_s]               병렬 냉각수 매니폴드 유량 분배·압력강하 네트워크 해석
   kthermo-cli benchmark [--html vv_cert.html]     NAFEMS / 해석해 4종 V&V 표준 검증 스위트 및 인증서 출력
@@ -63,14 +68,17 @@ fn print_help() {
   kthermo-cli kreate-battery [rows] [cols] [W]    실행 중인 Kreate에 EV 배터리+수냉 콜드플레이트 생성
   kthermo-cli kreate-hx                           실행 중인 Kreate에 다관식 열교환기 3D 어셈블리 생성
   kthermo-cli kreate-contacts                     실행 중인 Kreate 어셈블리의 접촉면(TIM)/간섭 자동감지
-  kthermo-cli kreate-overlay [Cpu|Battery|Pipe|Pcb]
+  kthermo-cli kreate-overlay [Cpu|Battery|Pipe|Pcb|Jet]
                                                   3D 열해석 후 열화상 GLB + 핫스팟 마커를 Kreate에 전송
+  kthermo-cli update [--check] [--apply] [--force] [--prerelease] [--json]
+                                                  GitHub Releases 최신 버전 확인 및 SHA-256 검증 자동 업데이트
 ",
         env!("CARGO_PKG_VERSION")
     );
 }
 
 fn main() -> anyhow::Result<()> {
+    cleanup_old_backups_near_current_exe();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_help();
@@ -576,6 +584,64 @@ fn main() -> anyhow::Result<()> {
                 i += 1;
             }
             println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        "update" | "self-update" => {
+            let apply = args.iter().any(|a| a == "--apply") || args[0] == "self-update";
+            let force = args.iter().any(|a| a == "--force");
+            let prerelease = args.iter().any(|a| a == "--prerelease");
+            let as_json = args.iter().any(|a| a == "--json");
+
+            let mut settings = load_settings();
+            if prerelease {
+                settings.include_prereleases = true;
+            }
+            let chk = check_for_updates(&settings)?;
+            settings.last_checked_unix = now_unix_secs();
+            let _ = save_settings(&settings);
+
+            if apply && (chk.update_available || force) {
+                let report = download_and_apply_update(&chk.latest, None)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "check": chk,
+                            "applied": report
+                        }))?
+                    );
+                } else {
+                    println!("{}", report.summary_ko);
+                    println!("SHA-256: {}", report.sha256_hex);
+                }
+            } else if as_json {
+                println!("{}", serde_json::to_string_pretty(&chk)?);
+            } else {
+                println!(
+                    "현재 버전: v{} ({})",
+                    chk.current_version,
+                    chk.platform.label_ko()
+                );
+                println!("최신 릴리즈: {} ({})", chk.latest.name, chk.latest.tag_name);
+                if let Some(ref asset) = chk.latest.asset {
+                    println!(
+                        "패키지: {} ({}) | SHA-256: {}",
+                        asset.name,
+                        format_bytes(asset.size),
+                        if chk.latest.checksum_asset.is_some() {
+                            "SHA256SUMS.txt 제공"
+                        } else {
+                            "크기 검증"
+                        }
+                    );
+                }
+                if chk.update_available {
+                    println!(
+                        "새 버전이 있습니다! 'kthermo-cli update --apply' 로 자동 업데이트할 수 있습니다."
+                    );
+                } else {
+                    println!("이미 최신 버전을 사용 중입니다.");
+                }
+            }
         }
         _ => print_help(),
     }

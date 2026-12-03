@@ -597,6 +597,17 @@ pub fn tools() -> Value {
                 }
             },
             "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "check_updates",
+            "description": "Checks GitHub Releases for a newer version of KThermo, returning current version, latest release metadata, platform package asset URL/size, and whether an update is available.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_prereleases": { "type": "boolean", "default": false, "description": "Include pre-release / beta tags" }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
         }
     ])
 }
@@ -2440,6 +2451,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }
             text_ok(serde_json::to_value(&res).unwrap_or_default())
         }
+        "check_updates" => {
+            let mut settings = kthermo_core::updater::load_settings();
+            if let Some(pre) = args.get("include_prereleases").and_then(Value::as_bool) {
+                settings.include_prereleases = pre;
+            }
+            let chk = kthermo_core::updater::check_for_updates(&settings)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            text_ok(serde_json::to_value(&chk).unwrap_or_default())
+        }
         unknown => Err(ProtocolOrToolErr::UnknownTool(unknown.to_string())),
     }
 }
@@ -2465,7 +2485,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 29);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 30);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",

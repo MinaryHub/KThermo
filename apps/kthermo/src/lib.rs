@@ -28,6 +28,15 @@ use crate::i18n::WorkspaceTab;
 use crate::renderer3d::{OffscreenViewport, ThermalRenderer3D};
 use crate::ui::{draw_app_ui, install_korean_fonts_and_theme, AppState};
 
+/// Registers platform HTTPS GET and URL opener hooks (used by Android JNI).
+pub fn register_android_updater_hooks(
+    http_get: impl Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+    open_url: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+) {
+    kthermo_core::updater::register_http_get_hook(http_get);
+    kthermo_core::updater::register_open_url_hook(open_url);
+}
+
 struct GpuSurfaceState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -198,8 +207,20 @@ impl KThermoApp {
             self.state.load_mesh_file(&picked);
         }
         let job_active = self.state.poll_async_job();
+        let update_active = self.state.poll_update_events();
         let animating = self.state.tick_transient_animation();
         let watch_active = self.state.tick_kreate_live_watch();
+
+        if self.state.restart_requested {
+            self.state.restart_requested = false;
+            match kthermo_core::updater::relaunch_current_executable() {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    self.state.status_toast =
+                        format!("자동 재시작 실패 (수동으로 다시 실행해 주세요): {e}");
+                }
+            }
+        }
 
         let Some(ref mut g) = self.gpu else {
             return;
@@ -405,7 +426,10 @@ impl KThermoApp {
             || self.state.transient_playing
             || watch_active
             || job_active
+            || update_active
             || self.state.active_job.is_some()
+            || self.state.update_rx.is_some()
+            || self.state.restart_requested
         {
             g.window.request_redraw();
         }
@@ -417,6 +441,8 @@ impl ApplicationHandler for KThermoApp {
         if self.gpu.is_some() {
             return;
         }
+        kthermo_core::updater::cleanup_old_backups_near_current_exe();
+        self.state.maybe_start_startup_update_check();
         let attrs = Window::default_attributes()
             .with_title("KThermo — 열역학 & 3D 열전달 시뮬레이터 (Kreate + MCP)")
             .with_inner_size(winit::dpi::LogicalSize::new(1380.0, 860.0));
@@ -615,11 +641,13 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         (WorkspaceTab::Cycles, "kthermo_ui_cycles.png"),
         (WorkspaceTab::PropsAndHx, "kthermo_ui_psychro_hx.png"),
         (WorkspaceTab::KreateMcp, "kthermo_ui_kreate_mcp.png"),
+        (WorkspaceTab::Thermal3D, "kthermo_ui_updater.png"),
     ]
     .into_iter()
     .enumerate()
     {
         state.tab = tab;
+        state.update_modal_open = false;
         if idx == 1 {
             // Showcase v0.2.0: Conjugate CFD streamlines + Transient 0->60s heating + Contact R
             state.scene_3d.cfd.enabled = true;
@@ -667,6 +695,40 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             // Showcase v0.3.0: Combined-Cycle Gas Turbine (CCGT) + Parametric Sensitivity Sweep
             state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::CombinedCycle);
             state.run_cycle_solver();
+        } else if idx == 7 {
+            // Showcase v0.8.2: Auto-Update Center Modal with verified release notes
+            state.update_modal_open = true;
+            state.update_status = crate::ui::UpdateUiStatus::Available;
+            let plat = kthermo_core::updater::TargetPlatform::current();
+            state.update_check_result = Some(kthermo_core::updater::UpdateCheckResult {
+                current_version: kthermo_core::updater::CURRENT_VERSION.to_string(),
+                platform: plat,
+                latest: kthermo_core::updater::ReleaseInfo {
+                    tag_name: "v0.9.0".to_string(),
+                    version: kthermo_core::updater::SemVer::parse("0.9.0").unwrap(),
+                    name: "KThermo v0.9.0 (Preview)".to_string(),
+                    body: "## 주요 변경사항\n- 5대 플랫폼 자동 업데이트(GitHub Releases + SHA-256 무결성 검증)\n- 제트엔진 터보제트 추진 사이클 및 3D 고압 터빈 블레이드(Inconel 718 + YSZ TBC)\n- 백그라운드 비동기 솔버 및 Kreate 3D CAD 실시간 양방향 연동".to_string(),
+                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v0.9.0".to_string(),
+                    published_at: "2026-12-03T10:00:00Z".to_string(),
+                    prerelease: false,
+                    asset: Some(kthermo_core::updater::ReleaseAsset {
+                        name: "kthermo-linux-x86_64.tar.gz".to_string(),
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v0.9.0/kthermo-linux-x86_64.tar.gz".to_string(),
+                        size: 35_120_000,
+                        content_type: "application/gzip".to_string(),
+                    }),
+                    checksum_asset: Some(kthermo_core::updater::ReleaseAsset {
+                        name: "SHA256SUMS.txt".to_string(),
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v0.9.0/SHA256SUMS.txt".to_string(),
+                        size: 512,
+                        content_type: "text/plain".to_string(),
+                    }),
+                    manual_asset: None,
+                },
+                update_available: true,
+                skipped: false,
+                checked_at_unix: kthermo_core::updater::now_unix_secs(),
+            });
         }
         // Run two passes so egui layout settles exact sizes and textures
         for _ in 0..2 {

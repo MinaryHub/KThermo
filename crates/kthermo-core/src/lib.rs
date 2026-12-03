@@ -16,6 +16,7 @@ pub mod psychrometrics;
 pub mod reliability;
 pub mod report;
 pub mod solver3d;
+pub mod updater;
 
 use serde::{Deserialize, Serialize};
 

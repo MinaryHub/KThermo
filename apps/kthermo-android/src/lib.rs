@@ -88,6 +88,165 @@ fn invoke_open_mesh_picker(android: &AndroidApp) {
     }
 }
 
+fn invoke_android_http_get(android: &AndroidApp, url: &str) -> Result<String, String> {
+    let c_url = std::ffi::CString::new(url).map_err(|_| "invalid URL string".to_string())?;
+    unsafe {
+        let vm = android.vm_as_ptr() as *mut JavaVM;
+        let activity = android.activity_as_ptr() as jobject;
+        if vm.is_null() || activity.is_null() {
+            return Err("Android VM unavailable".into());
+        }
+        let mut env: *mut c_void = null_mut();
+        let get_env = (**vm).GetEnv;
+        let attach = (**vm).AttachCurrentThread;
+        let detach = (**vm).DetachCurrentThread;
+        let mut attached = false;
+        let rc = get_env
+            .map(|f| f(vm, &mut env, JNI_VERSION_1_6))
+            .unwrap_or(-1);
+        if rc != JNI_OK {
+            if attach.map(|f| f(vm, &mut env, null_mut())).unwrap_or(-1) != JNI_OK {
+                return Err("JNI attach failed".into());
+            }
+            attached = true;
+        }
+        let env = env as *mut JNIEnv;
+        let mut out: Result<String, String> = Err("Android HTTPS request failed".into());
+        if !env.is_null() {
+            if let (
+                Some(get_cls),
+                Some(get_mid),
+                Some(new_str),
+                Some(call_obj),
+                Some(get_utf),
+                Some(rel_utf),
+                Some(del_local),
+            ) = (
+                (**env).GetObjectClass,
+                (**env).GetMethodID,
+                (**env).NewStringUTF,
+                (**env).CallObjectMethod,
+                (**env).GetStringUTFChars,
+                (**env).ReleaseStringUTFChars,
+                (**env).DeleteLocalRef,
+            ) {
+                let cls = get_cls(env, activity);
+                if !cls.is_null() {
+                    let mid = get_mid(
+                        env,
+                        cls,
+                        c"httpGet".as_ptr(),
+                        c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+                    );
+                    if !mid.is_null() {
+                        let j_url = new_str(env, c_url.as_ptr());
+                        if !j_url.is_null() {
+                            let res_obj = call_obj(env, activity, mid, j_url);
+                            del_local(env, j_url);
+                            if !res_obj.is_null() {
+                                let res_str = res_obj as jstring;
+                                let ptr = get_utf(env, res_str, null_mut());
+                                if !ptr.is_null() {
+                                    if let Ok(s) = CStr::from_ptr(ptr).to_str() {
+                                        out = Ok(s.to_string());
+                                    }
+                                    rel_utf(env, res_str, ptr);
+                                }
+                                del_local(env, res_obj);
+                            }
+                        }
+                    }
+                    del_local(env, cls);
+                }
+            }
+            if let Some(exc_check) = (**env).ExceptionCheck {
+                if exc_check(env) != 0 {
+                    if let Some(exc_clear) = (**env).ExceptionClear {
+                        exc_clear(env);
+                    }
+                }
+            }
+        }
+        if attached {
+            if let Some(detach_fn) = detach {
+                let _ = detach_fn(vm);
+            }
+        }
+        out
+    }
+}
+
+fn invoke_android_open_url(android: &AndroidApp, url: &str) -> Result<(), String> {
+    let c_url = std::ffi::CString::new(url).map_err(|_| "invalid URL string".to_string())?;
+    unsafe {
+        let vm = android.vm_as_ptr() as *mut JavaVM;
+        let activity = android.activity_as_ptr() as jobject;
+        if vm.is_null() || activity.is_null() {
+            return Err("Android VM unavailable".into());
+        }
+        let mut env: *mut c_void = null_mut();
+        let get_env = (**vm).GetEnv;
+        let attach = (**vm).AttachCurrentThread;
+        let detach = (**vm).DetachCurrentThread;
+        let mut attached = false;
+        let rc = get_env
+            .map(|f| f(vm, &mut env, JNI_VERSION_1_6))
+            .unwrap_or(-1);
+        if rc != JNI_OK {
+            if attach.map(|f| f(vm, &mut env, null_mut())).unwrap_or(-1) != JNI_OK {
+                return Err("JNI attach failed".into());
+            }
+            attached = true;
+        }
+        let env = env as *mut JNIEnv;
+        let mut ok = false;
+        if !env.is_null() {
+            if let (Some(get_cls), Some(get_mid), Some(new_str), Some(call_bool), Some(del_local)) = (
+                (**env).GetObjectClass,
+                (**env).GetMethodID,
+                (**env).NewStringUTF,
+                (**env).CallBooleanMethod,
+                (**env).DeleteLocalRef,
+            ) {
+                let cls = get_cls(env, activity);
+                if !cls.is_null() {
+                    let mid = get_mid(
+                        env,
+                        cls,
+                        c"openUrl".as_ptr(),
+                        c"(Ljava/lang/String;)Z".as_ptr(),
+                    );
+                    if !mid.is_null() {
+                        let j_url = new_str(env, c_url.as_ptr());
+                        if !j_url.is_null() {
+                            ok = call_bool(env, activity, mid, j_url) != 0;
+                            del_local(env, j_url);
+                        }
+                    }
+                    del_local(env, cls);
+                }
+            }
+            if let Some(exc_check) = (**env).ExceptionCheck {
+                if exc_check(env) != 0 {
+                    if let Some(exc_clear) = (**env).ExceptionClear {
+                        exc_clear(env);
+                    }
+                }
+            }
+        }
+        if attached {
+            if let Some(detach_fn) = detach {
+                let _ = detach_fn(vm);
+            }
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err("Android openUrl failed".into())
+        }
+    }
+}
+
 #[no_mangle]
 fn android_main(android: AndroidApp) {
     let internal = android.internal_data_path();
@@ -105,6 +264,12 @@ fn android_main(android: AndroidApp) {
     let picker_app = android.clone();
     kthermo::android_bridge::register_open_picker(move || {
         invoke_open_mesh_picker(&picker_app);
+    });
+
+    let http_app = android.clone();
+    kthermo::register_android_updater_hooks(move |url| invoke_android_http_get(&http_app, url), {
+        let url_app = android.clone();
+        move |url| invoke_android_open_url(&url_app, url)
     });
 
     let event_loop = EventLoop::builder()
