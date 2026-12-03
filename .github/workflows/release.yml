@@ -190,25 +190,57 @@ jobs:
 
       - name: Assemble & Sign Release APK
         working-directory: apps/kthermo-android/gradle
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          export KTHERMO_VERSION_CODE="${{ github.run_number }}"
+          set -euo pipefail
           export KTHERMO_VERSION_NAME="$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' ../../../Cargo.toml)"
+          IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${KTHERMO_VERSION_NAME%%-*}"
+          export KTHERMO_VERSION_CODE="$(( V_MAJ * 100000 + V_MIN * 1000 + V_PAT * 10 ))"
+          echo "Building Android APK versionName=${KTHERMO_VERSION_NAME} versionCode=${KTHERMO_VERSION_CODE}"
           gradle --no-daemon assembleRelease
           mkdir -p ../../../dist
           RAW_APK="app/build/outputs/apk/release/app-release.apk"
           OUT_APK="../../../dist/kthermo-${KTHERMO_VERSION_NAME}-android-arm64.apk"
           BUILD_TOOLS="$(ls -d ${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
-            keytool -genkeypair -v -keystore /tmp/kthermo-release.jks -storepass kthermo2026 -keypass kthermo2026 \
-              -alias kthermo -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=KThermo, OU=Engineering, O=KThermo, L=Seoul, C=KR"
-            "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/kthermo-aligned.apk
-            "$BUILD_TOOLS/apksigner" sign --ks /tmp/kthermo-release.jks --ks-key-alias kthermo \
-              --ks-pass pass:kthermo2026 --key-pass pass:kthermo2026 --out "$OUT_APK" /tmp/kthermo-aligned.apk
-            "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
-          else
-            cp "$RAW_APK" "$OUT_APK"
+          if [ -z "$BUILD_TOOLS" ] || [ ! -x "$BUILD_TOOLS/zipalign" ] || [ ! -x "$BUILD_TOOLS/apksigner" ]; then
+            echo "ERROR: Android build-tools (zipalign/apksigner) not found" >&2
+            exit 1
           fi
+          KS_PATH="/tmp/kthermo-release.jks"
+          trap 'rm -f "$KS_PATH" /tmp/kthermo-aligned.apk' EXIT
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-kthermo}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is required for tagged releases so in-place Android updates work!" >&2
+            exit 1
+          else
+            # Non-release branch CI fallback only (never used for tagged releases)
+            KS_PASS="kthermo-ci-dev"
+            KEY_ALIAS="kthermo"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -keystore "$KS_PATH" -storetype PKCS12 -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 365 \
+              -dname "CN=KThermo CI Dev, OU=Engineering, O=KThermo, L=Seoul, C=KR"
+          fi
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/kthermo-aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --ks "$KS_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:${KS_PASS}" \
+            --key-pass "pass:${KEY_PASS}" \
+            --out "$OUT_APK" \
+            /tmp/kthermo-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
 
       - uses: actions/upload-artifact@v4
         with:
