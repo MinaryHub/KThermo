@@ -226,6 +226,10 @@ pub struct AppState {
     pub show_inspector: bool,
     /// Keyboard shortcut / help overlay (`F1`).
     pub show_shortcuts_help: bool,
+    /// Last persisted UI preferences (saved again only when something changes).
+    pub saved_prefs: crate::prefs::UiPrefs,
+    /// `true` once the persisted UI scale has been applied to the egui context.
+    pub prefs_zoom_applied: bool,
 
     // Face BC builder UI state
     pub new_bc_side: FaceSide,
@@ -310,6 +314,7 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
+        let prefs = crate::prefs::load();
         let heatsink_params = HeatsinkParams::default();
         let battery_spec = BatteryColdplateSpec::default();
         let scene_3d = ThermalScene3D::from_heatsink(&heatsink_params);
@@ -340,11 +345,11 @@ impl Default for AppState {
         let kreate_objects = snap.map(|s| s.objects).unwrap_or_default();
 
         Self {
-            lang: Lang::Ko,
-            ux_level: UxLevel::Beginner,
-            tab: WorkspaceTab::Thermal3D,
+            lang: prefs.lang,
+            ux_level: prefs.ux_level,
+            tab: prefs.tab,
             sidebar_3d_tab: Sidebar3DTab::Geometry,
-            ui_scale: 1.0,
+            ui_scale: prefs.ui_scale,
             mobile_drawer_open: false,
             mobile_sheet_snap: MobileSheetSnap::Collapsed,
             mobile_menu_open: false,
@@ -359,7 +364,7 @@ impl Default for AppState {
             mesh_dirty_gpu: true,
             color_dirty_gpu: false,
             camera,
-            colormap: ColormapKind::Ironbow,
+            colormap: prefs.colormap,
             field_mode: FieldMode3D::Temperature,
             slice_axis: SliceAxis::None,
             slice_frac: 0.55,
@@ -393,8 +398,10 @@ impl Default for AppState {
             last_solved_scene: None,
             pending_solve_at: None,
             hover_pick_key: None,
-            show_inspector: true,
+            show_inspector: prefs.show_inspector,
             show_shortcuts_help: false,
+            saved_prefs: prefs.clone(),
+            prefs_zoom_applied: false,
             new_bc_side: FaceSide::PosZ,
             new_bc_kind_idx: 0,
             new_bc_value: 5_000.0,
@@ -505,7 +512,7 @@ impl AppState {
         let (mn, mx) = self.scene_3d.bounds();
         self.camera.fit_bounds(mn, mx);
         self.run_cycle_solver();
-        self.run_3d_solver();
+        self.start_3d_solver_async();
     }
 
     pub fn load_mesh_file(&mut self, path: &std::path::Path) {
@@ -566,7 +573,7 @@ impl AppState {
                 self.convergence_study = None;
                 self.doe_result = None;
                 self.camera.fit_bounds(mn, mx);
-                self.run_3d_solver();
+                self.start_3d_solver_async();
                 self.status_toast = format!(
                     "{} 불러오기 완료 ({}개 솔리드 | 단위: {}, ×{:.4}, 원본 최대 {:.1})",
                     asm.format.label(),
@@ -1520,6 +1527,7 @@ pub fn draw_app_ui(
     scalar_range: (f32, f32),
 ) -> Option<(u32, u32)> {
     let ctx = root_ui.ctx().clone();
+    sync_ui_prefs(&ctx, state);
     let screen_rect = ctx.content_rect();
     let is_mobile =
         screen_rect.width() < 860.0 || cfg!(target_os = "android") || state.mobile_ui_preview;
@@ -2221,6 +2229,34 @@ pub fn draw_app_ui(
     }
 
     desired_viewport_px
+}
+
+/// Applies the persisted UI scale once, keeps `ui_scale` in sync with egui's own Ctrl +/- zoom,
+/// and saves preferences whenever one of them changes.
+fn sync_ui_prefs(ctx: &egui::Context, state: &mut AppState) {
+    if !state.prefs_zoom_applied {
+        state.prefs_zoom_applied = true;
+        if (state.ui_scale - 1.0).abs() > 0.01 {
+            ctx.set_zoom_factor(state.ui_scale);
+        }
+    } else {
+        let z = ctx.zoom_factor();
+        if z.is_finite() && (z - state.ui_scale).abs() > 0.005 {
+            state.ui_scale = z.clamp(0.5, 3.0);
+        }
+    }
+    let current = crate::prefs::UiPrefs {
+        lang: state.lang,
+        ux_level: state.ux_level,
+        ui_scale: state.ui_scale.clamp(0.8, 1.6),
+        colormap: state.colormap,
+        show_inspector: state.show_inspector,
+        tab: state.tab,
+    };
+    if current != state.saved_prefs {
+        crate::prefs::save(&current);
+        state.saved_prefs = current;
+    }
 }
 
 /// Keyboard shortcuts shared by every workspace (see the `F1` help overlay for the full list).
@@ -4489,6 +4525,7 @@ fn draw_thermal_3d_tab(
                                     } else {
                                         state.new_probe_name.trim().to_string()
                                     };
+                                    state.push_undo_snapshot();
                                     state.scene_3d.probes.push(ThermalProbe {
                                         name,
                                         pos_m: [
@@ -4497,7 +4534,7 @@ fn draw_thermal_3d_tab(
                                             state.new_probe_mm[2] * 1e-3,
                                         ],
                                     });
-                                    state.run_3d_solver();
+                                    state.start_3d_solver_async();
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -4878,10 +4915,11 @@ fn draw_thermal_3d_tab(
                                         .small_button(lang.pick("CFD 유속 적용", "Apply to CFD"))
                                         .clicked()
                                     {
+                                        state.push_undo_snapshot();
                                         state.scene_3d.cfd.enabled = true;
                                         state.scene_3d.cfd.inlet_velocity_m_s =
                                             op.operating_velocity_m_s;
-                                        state.run_3d_solver();
+                                        state.start_3d_solver_async();
                                     }
                                 }
                             });
@@ -7579,10 +7617,12 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     ));
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(lang.pick("▶ 3D 해석", "▶ Solve 3D")).clicked() {
+                            state.push_undo_snapshot();
                             state.scene_3d = ThermalScene3D::from_heatsink(&state.heatsink_params);
+                            state.sync_hidden_bodies_len();
                             let (mn, mx) = state.scene_3d.bounds();
                             state.camera.fit_bounds(mn, mx);
-                            state.run_3d_solver();
+                            state.start_3d_solver_async();
                             state.tab = WorkspaceTab::Thermal3D;
                         }
                         if ui
@@ -7638,11 +7678,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(lang.pick("▶ 3D 해석", "▶ Solve 3D")).clicked() {
+                            state.push_undo_snapshot();
                             state.scene_3d =
                                 ThermalScene3D::from_battery_coldplate(&state.battery_spec);
+                            state.sync_hidden_bodies_len();
                             let (mn, mx) = state.scene_3d.bounds();
                             state.camera.fit_bounds(mn, mx);
-                            state.run_3d_solver();
+                            state.start_3d_solver_async();
                             state.tab = WorkspaceTab::Thermal3D;
                         }
                         if ui

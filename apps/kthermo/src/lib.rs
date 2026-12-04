@@ -5,6 +5,7 @@ pub mod android_bridge;
 pub mod gpu_solver;
 pub mod i18n;
 pub mod plots;
+pub mod prefs;
 pub mod renderer3d;
 pub mod theme;
 pub mod ui;

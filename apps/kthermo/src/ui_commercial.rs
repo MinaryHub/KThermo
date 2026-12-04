@@ -1626,6 +1626,7 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         },
                         _ => kthermo_core::mesh3d::FaceBoundaryKind::Adiabatic,
                     };
+                    state.push_undo_snapshot();
                     state.scene_3d.face_bcs.retain(|bc| {
                         !(bc.side == face.face_side
                             && bc.body_name.as_deref() == Some(face.body_name.as_str()))
@@ -1639,7 +1640,7 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                             kind,
                         });
                     state.cae.picked_face = None;
-                    state.run_3d_solver();
+                    state.start_3d_solver_async();
                 }
                 if ui.small_button("×").clicked() {
                     state.cae.picked_face = None;
