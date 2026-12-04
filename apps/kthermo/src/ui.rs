@@ -75,17 +75,36 @@ use kthermo_kreate::bridge_client::{
     push_warped_glb_to_kreate, KreateContactPair, KreateEndpoint, KreateObjectSummary,
 };
 
-use crate::theme;
 use crate::i18n::{CoolingEnvironmentPreset, Lang, UxLevel, WorkspaceTab};
 use crate::plots::{
     draw_colorbar_overlay, draw_cycle_diagram, draw_doe_comparison_chart, draw_exergy_bars,
-    draw_jedec_derating_chart, draw_line_profile_chart, draw_parametric_sweep_chart,
-    draw_psychrometric_chart, draw_transient_curve, DiagramKind,
+    draw_flow_legend, draw_jedec_derating_chart, draw_line_profile_chart,
+    draw_parametric_sweep_chart, draw_psychrometric_chart, draw_transient_curve, DiagramKind,
 };
 use crate::renderer3d::{
     pick_body_face, pick_surface_point_ex, CameraViewPreset, FieldMode3D, FlowVizSettings,
-    OrbitCamera, PickedSurfacePoint, SliceAxis,
+    GlyphField, GlyphSliceSettings, OrbitCamera, PickedSurfacePoint, SliceAxis, FLOW_DENSITY_MAX,
 };
+use crate::theme;
+
+/// Legend ranges of the magnitude-colored flow overlays.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlowLegendInfo {
+    /// Max heat-flux magnitude of the heat-flow streamlines [W/m²].
+    pub flux_max: Option<f32>,
+    /// `(min, max)` CFD streamline speed [m/s].
+    pub cfd_range: Option<(f32, f32)>,
+    /// Glyph plane field + max magnitude.
+    pub glyph: Option<(GlyphField, f32)>,
+}
+
+/// Playback speed presets shared by every animated view (transient field, flow particles, EV
+/// runaway). `1×` plays a whole transient run in [`TRANSIENT_PLAYBACK_BASE_S`] seconds.
+pub const PLAYBACK_PRESETS: [f32; 6] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0];
+/// Default playback speed: slow enough to follow particles and the heating front comfortably.
+pub const DEFAULT_PLAYBACK_SPEED: f32 = 0.5;
+/// Real seconds a full transient (or EV runaway) run takes at `1×` playback.
+pub const TRANSIENT_PLAYBACK_BASE_S: f64 = 10.0;
 use crate::ui_commercial::{
     draw_3d_commercial_toolbar_extras, draw_commercial_cae_tab, draw_picked_face_bc_bar,
     CommercialCaeState,
@@ -205,10 +224,26 @@ pub struct AppState {
     pub flow_anim_time: f32,
     pub last_flow_tick: Option<Instant>,
     pub cae: CommercialCaeState,
+    /// Transient frame at or before the playback time (the one probes / picking read).
     pub transient_frame_idx: Option<usize>,
+    /// Blend `0..1` from `transient_frame_idx` toward the next frame (smooth slow motion).
+    pub transient_alpha: f32,
+    /// Continuous simulated playback time [s] on the transient timeline.
+    pub transient_time_s: f64,
     pub transient_playing: bool,
-    pub transient_play_speed: f32,
-    pub transient_accum_s: f64,
+    /// Global playback speed multiplier (transient, flow particles, EV runaway).
+    pub playback_speed: f32,
+    /// Loop playback at the end of the timeline instead of stopping.
+    pub playback_loop: bool,
+    /// Movable vector-glyph slice plane (heat flux / 3D CFD velocity).
+    pub glyph_slice: GlyphSliceSettings,
+    /// Isotherm contour bands across the color range.
+    pub isotherm_bands: u32,
+    /// Key of the last uploaded slice cap / glyph plane (rebuild only when inputs change).
+    pub slice_cap_key: Option<[u64; 7]>,
+    pub glyph_key: Option<[u64; 8]>,
+    /// Legend ranges of the magnitude-colored flow overlays (copied from the renderer each sync).
+    pub flow_legend: FlowLegendInfo,
     pub last_anim_instant: Option<Instant>,
     pub pending_html_report_path: Option<PathBuf>,
 
@@ -387,9 +422,16 @@ impl Default for AppState {
             last_flow_tick: None,
             cae: CommercialCaeState::default(),
             transient_frame_idx: None,
+            transient_alpha: 0.0,
+            transient_time_s: 0.0,
             transient_playing: false,
-            transient_play_speed: 1.0,
-            transient_accum_s: 0.0,
+            playback_speed: prefs.playback_speed,
+            playback_loop: prefs.playback_loop,
+            glyph_slice: GlyphSliceSettings::default(),
+            isotherm_bands: 14,
+            slice_cap_key: None,
+            glyph_key: None,
+            flow_legend: FlowLegendInfo::default(),
             last_anim_instant: None,
             pending_html_report_path: None,
             active_job: None,
@@ -621,43 +663,151 @@ impl AppState {
             .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0, 0.05))
             .unwrap_or(0.016);
         self.last_flow_tick = Some(now);
-        let speed = self.flow_style.speed.clamp(0.25, 2.50);
-        self.flow_anim_time = (self.flow_anim_time + dt * speed) % 1000.0;
+        let speed = self.flow_style.speed.clamp(0.25, 2.50) * self.playback_speed.clamp(0.01, 4.0);
+        self.flow_anim_time = (self.flow_anim_time + dt * speed).rem_euclid(1000.0);
         true
     }
 
+    /// `(t_start, t_end)` of the current transient timeline (needs at least two frames).
+    pub fn transient_span(&self) -> Option<(f64, f64)> {
+        let frames = &self.solution_3d.as_ref()?.transient_frames;
+        if frames.len() < 2 {
+            return None;
+        }
+        let t0 = frames.first()?.time_s;
+        let t1 = frames.last()?.time_s;
+        (t0.is_finite() && t1.is_finite() && t1 > t0).then_some((t0, t1))
+    }
+
+    /// Seeks the transient timeline to simulated time `t` [s]: picks the bracketing frames and the
+    /// blend factor so the GPU recolor interpolates smoothly between solver steps.
+    pub fn set_transient_time(&mut self, t: f64) {
+        let Some(sol) = self.solution_3d.as_ref() else {
+            return;
+        };
+        let frames = &sol.transient_frames;
+        let Some((t0, t1)) = self.transient_span() else {
+            return;
+        };
+        let t = if t.is_finite() { t.clamp(t0, t1) } else { t1 };
+        let n = frames.len();
+        let hi = frames.partition_point(|f| f.time_s <= t).clamp(1, n - 1);
+        let lo = hi - 1;
+        let span = (frames[hi].time_s - frames[lo].time_s).max(1e-12);
+        let mut alpha = ((t - frames[lo].time_s) / span).clamp(0.0, 1.0) as f32;
+        let mut idx = lo;
+        if alpha > 0.9999 {
+            idx = hi;
+            alpha = 0.0;
+        }
+        self.transient_time_s = t;
+        if self.transient_frame_idx != Some(idx) || (self.transient_alpha - alpha).abs() > 1e-6 {
+            self.transient_frame_idx = Some(idx);
+            self.transient_alpha = alpha;
+            self.color_dirty_gpu = true;
+        }
+    }
+
+    /// Play / pause the transient timeline (restarts from the beginning when at the end).
+    pub fn toggle_transient_play(&mut self) {
+        let Some((t0, t1)) = self.transient_span() else {
+            return;
+        };
+        self.transient_playing = !self.transient_playing;
+        if self.transient_playing && self.transient_time_s >= t1 - 1e-9 {
+            self.set_transient_time(t0);
+        }
+    }
+
+    /// Steps one solver frame forward (`dir > 0`) or backward on the transient timeline, or one
+    /// 1/24 s animation tick of the flow particles when no transient run exists. Pauses playback.
+    pub fn step_playback(&mut self, dir: i32) {
+        if self.tab == WorkspaceTab::CommercialCae {
+            self.cae.step_battery_playback(dir);
+            return;
+        }
+        if self.transient_span().is_some() {
+            self.transient_playing = false;
+            let times: Vec<f64> = self
+                .solution_3d
+                .as_ref()
+                .map(|s| s.transient_frames.iter().map(|f| f.time_s).collect())
+                .unwrap_or_default();
+            let t = self.transient_time_s;
+            let target = if dir > 0 {
+                times.iter().copied().find(|&ft| ft > t + 1e-9)
+            } else {
+                times.iter().rev().copied().find(|&ft| ft < t - 1e-9)
+            };
+            if let Some(ft) = target {
+                self.set_transient_time(ft);
+            }
+        } else {
+            self.animate_flow = false;
+            let tick = self.flow_style.speed.clamp(0.25, 2.5) / 24.0;
+            self.flow_anim_time =
+                (self.flow_anim_time + dir.signum() as f32 * tick).rem_euclid(1000.0);
+        }
+    }
+
+    /// Moves the global playback speed to the next slower (`dir < 0`) / faster preset.
+    pub fn cycle_playback_speed(&mut self, dir: i32) {
+        let cur = self.playback_speed;
+        let next = if dir > 0 {
+            PLAYBACK_PRESETS.iter().copied().find(|&p| p > cur + 1e-4)
+        } else {
+            PLAYBACK_PRESETS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| p < cur - 1e-4)
+        };
+        if let Some(p) = next {
+            self.playback_speed = p;
+        }
+    }
+
+    /// Whether any timeline-driven animation is running (keeps the event loop repainting).
+    pub fn is_playback_animating(&self) -> bool {
+        self.transient_playing
+            || (self.tab == WorkspaceTab::CommercialCae && self.cae.battery_playing)
+    }
+
     pub fn tick_transient_animation(&mut self) -> bool {
+        let battery = self.cae.tick_battery_playback(
+            self.tab == WorkspaceTab::CommercialCae,
+            self.playback_speed,
+            self.playback_loop,
+        );
         if !self.transient_playing {
             self.last_anim_instant = None;
-            return false;
+            return battery;
         }
-        let n_frames = self
-            .solution_3d
-            .as_ref()
-            .map(|s| s.transient_frames.len())
-            .unwrap_or(0);
-        if n_frames < 2 {
+        let Some((t0, t1)) = self.transient_span() else {
             self.transient_playing = false;
             self.last_anim_instant = None;
-            return false;
-        }
+            return battery;
+        };
         let now = Instant::now();
         let dt = self
             .last_anim_instant
-            .map(|prev| now.duration_since(prev).as_secs_f64().min(0.25))
+            .map(|prev| now.duration_since(prev).as_secs_f64().min(0.1))
             .unwrap_or(0.0);
         self.last_anim_instant = Some(now);
-        self.transient_accum_s += dt * self.transient_play_speed as f64;
-        // Advance ~5 frames per second at 1x speed
-        let step_interval = 0.20;
-        if self.transient_accum_s >= step_interval {
-            let steps = (self.transient_accum_s / step_interval).floor() as usize;
-            self.transient_accum_s -= steps as f64 * step_interval;
-            let cur = self.transient_frame_idx.unwrap_or(0);
-            let next = (cur + steps) % n_frames;
-            self.transient_frame_idx = Some(next);
-            self.color_dirty_gpu = true;
+        // Animation time is decoupled from frame rate and solver step size: simulated seconds
+        // advance at `(duration / base) * speed` per real second.
+        let dur = t1 - t0;
+        let rate = dur / TRANSIENT_PLAYBACK_BASE_S * self.playback_speed.clamp(0.01, 4.0) as f64;
+        let mut t = self.transient_time_s.clamp(t0, t1) + dt * rate;
+        if t >= t1 {
+            if self.playback_loop {
+                t = t0 + (t - t1).rem_euclid(dur);
+            } else {
+                t = t1;
+                self.transient_playing = false;
+            }
         }
+        self.set_transient_time(t);
         true
     }
 
@@ -760,10 +910,13 @@ impl AppState {
     }
 
     fn apply_3d_solution(&mut self, sol: ThermalSolution3D) {
+        self.transient_alpha = 0.0;
         if sol.transient_frames.len() >= 2 {
             self.transient_frame_idx = Some(sol.transient_frames.len() - 1);
+            self.transient_time_s = sol.transient_frames.last().map_or(0.0, |f| f.time_s);
         } else {
             self.transient_frame_idx = None;
+            self.transient_time_s = 0.0;
             self.transient_playing = false;
         }
         if !self.lock_color_range {
@@ -1193,7 +1346,13 @@ impl AppState {
                 .scene_3d
                 .title
                 .chars()
-                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             if t.trim_matches('_').is_empty() {
                 "project.kthermo".to_string()
@@ -2252,8 +2411,11 @@ fn sync_ui_prefs(ctx: &egui::Context, state: &mut AppState) {
         colormap: state.colormap,
         show_inspector: state.show_inspector,
         tab: state.tab,
+        playback_speed: state.playback_speed,
+        playback_loop: state.playback_loop,
     };
-    if current != state.saved_prefs {
+    // Persist after the pointer is released (no file write per frame while dragging a slider)
+    if current != state.saved_prefs && !ctx.input(|i| i.pointer.any_down()) {
         crate::prefs::save(&current);
         state.saved_prefs = current;
     }
@@ -2279,6 +2441,13 @@ fn handle_global_shortcuts(ctx: &egui::Context, state: &mut AppState) {
         xray: bool,
         iso: bool,
         heat: bool,
+        slower: bool,
+        faster: bool,
+        step_back: bool,
+        step_fwd: bool,
+        loop_toggle: bool,
+        home: bool,
+        end: bool,
     }
     let k = ctx.input(|i| {
         let cmd = i.modifiers.command || i.modifiers.ctrl;
@@ -2315,7 +2484,8 @@ fn handle_global_shortcuts(ctx: &egui::Context, state: &mut AppState) {
             f5: i.key_pressed(Key::F5),
             esc: i.key_pressed(Key::Escape),
             undo: cmd && !i.modifiers.shift && i.key_pressed(Key::Z),
-            redo: (cmd && i.key_pressed(Key::Y)) || (cmd && i.modifiers.shift && i.key_pressed(Key::Z)),
+            redo: (cmd && i.key_pressed(Key::Y))
+                || (cmd && i.modifiers.shift && i.key_pressed(Key::Z)),
             save: cmd && i.key_pressed(Key::S),
             open: cmd && i.key_pressed(Key::O),
             toggle_inspector: cmd && i.key_pressed(Key::B),
@@ -2327,6 +2497,13 @@ fn handle_global_shortcuts(ctx: &egui::Context, state: &mut AppState) {
             xray: plain && i.key_pressed(Key::X),
             iso: plain && i.key_pressed(Key::I),
             heat: plain && i.key_pressed(Key::H),
+            slower: plain && i.key_pressed(Key::OpenBracket),
+            faster: plain && i.key_pressed(Key::CloseBracket),
+            step_back: plain && i.key_pressed(Key::Comma),
+            step_fwd: plain && i.key_pressed(Key::Period),
+            loop_toggle: plain && i.key_pressed(Key::L),
+            home: plain && i.key_pressed(Key::Home),
+            end: plain && i.key_pressed(Key::End),
         }
     });
 
@@ -2373,8 +2550,39 @@ fn handle_global_shortcuts(ctx: &egui::Context, state: &mut AppState) {
         state.redo_3d();
         return;
     }
+    // Playback (transient timeline / flow particles / EV runaway)
+    if !matches!(
+        state.tab,
+        WorkspaceTab::Thermal3D | WorkspaceTab::CommercialCae
+    ) {
+        return;
+    }
+    if k.slower {
+        state.cycle_playback_speed(-1);
+    }
+    if k.faster {
+        state.cycle_playback_speed(1);
+    }
+    if k.loop_toggle {
+        state.playback_loop = !state.playback_loop;
+    }
+    if k.step_back {
+        state.step_playback(-1);
+    }
+    if k.step_fwd {
+        state.step_playback(1);
+    }
+    if state.tab == WorkspaceTab::CommercialCae && k.space {
+        state.cae.toggle_battery_play();
+    }
     if state.tab != WorkspaceTab::Thermal3D {
         return;
+    }
+    if let Some((t0, t1)) = state.transient_span() {
+        if k.home || k.end {
+            state.transient_playing = false;
+            state.set_transient_time(if k.home { t0 } else { t1 });
+        }
     }
     if k.f5 {
         state.start_3d_solver_async();
@@ -2387,13 +2595,12 @@ fn handle_global_shortcuts(ctx: &egui::Context, state: &mut AppState) {
     if let Some(v) = k.view {
         state.camera.set_preset(v);
     }
-    if k.space
-        && state
-            .solution_3d
-            .as_ref()
-            .is_some_and(|s| s.transient_frames.len() >= 2)
-    {
-        state.transient_playing = !state.transient_playing;
+    if k.space {
+        if state.transient_span().is_some() {
+            state.toggle_transient_play();
+        } else {
+            state.animate_flow = !state.animate_flow;
+        }
     }
     if k.wire {
         state.show_wireframe = !state.show_wireframe;
@@ -2409,23 +2616,411 @@ fn handle_global_shortcuts(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+/// Probe `T(t)` [°C] at a pinned surface point, one value per transient frame.
+fn probe_temperature_series(sol: &ThermalSolution3D, p: &PickedSurfacePoint) -> Option<Vec<f64>> {
+    if sol.transient_frames.len() < 2 {
+        return None;
+    }
+    sol.transient_frames
+        .iter()
+        .map(|f| {
+            let mut acc = 0.0_f64;
+            for (&vi, &w) in p.tri.iter().zip(&p.bary) {
+                acc += *f.vertex_temps_k.get(vi as usize)? as f64 * w as f64;
+            }
+            Some(acc - 273.15)
+        })
+        .collect()
+}
+
+fn speed_label(v: f32) -> String {
+    let txt = format!("{v:.2}");
+    format!("{}×", txt.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// Speed presets + fine logarithmic slider shared by every animated view.
+pub(crate) fn draw_speed_controls(ui: &mut Ui, state: &mut AppState, lang: Lang, compact: bool) {
+    ui.label(
+        RichText::new(lang.pick("속도", "Speed"))
+            .size(11.0)
+            .color(theme::TEXT_MUTED),
+    )
+    .on_hover_text(lang.pick(
+        "재생 속도 ([ / ] 키). 1× = 과도 해석 전체를 10초에 재생, 흐름 입자는 기본 속도",
+        "Playback speed ([ / ] keys). 1× plays a whole transient run in 10 s",
+    ));
+    if compact {
+        // Narrow panels / phones: one compact dropdown instead of six preset buttons
+        egui::ComboBox::from_id_salt(("playback_speed", ui.id()))
+            .width(64.0)
+            .selected_text(speed_label(state.playback_speed))
+            .show_ui(ui, |ui| {
+                for p in PLAYBACK_PRESETS {
+                    let sel = (state.playback_speed - p).abs() < 1e-4;
+                    if ui.selectable_label(sel, speed_label(p)).clicked() {
+                        state.playback_speed = p;
+                    }
+                }
+            });
+        return;
+    }
+    for p in PLAYBACK_PRESETS {
+        let sel = (state.playback_speed - p).abs() < 1e-4;
+        if ui
+            .add(egui::Button::new(RichText::new(speed_label(p)).size(11.0)).selected(sel))
+            .clicked()
+        {
+            state.playback_speed = p;
+        }
+    }
+    ui.add(
+        egui::Slider::new(&mut state.playback_speed, 0.02..=4.0)
+            .logarithmic(true)
+            .show_value(false),
+    )
+    .on_hover_text(lang.pick("미세 속도 조절 (0.02× ~ 4×)", "Fine speed (0.02× – 4×)"));
+    ui.label(
+        RichText::new(format!("{:.2}×", state.playback_speed))
+            .monospace()
+            .size(11.0)
+            .color(theme::ACCENT_BRIGHT),
+    );
+}
+
+/// Transport controls (start / step / play / step / loop) + speed + timeline scrubber for the
+/// transient field; falls back to flow-particle controls when there is no transient run.
+fn draw_playback_controls(ui: &mut Ui, state: &mut AppState, lang: Lang, compact: bool) {
+    let span = state.transient_span();
+    let flow_visible = state.solution_3d.as_ref().is_some_and(|s| {
+        state.show_flux_arrows || (state.show_cfd_arrows && s.cfd_result.is_some())
+    }) || (state.show_cfd_arrows && state.cae.cfd3d_result.is_some());
+    if span.is_none() && !flow_visible {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if let Some((t0, _)) = span {
+            if ui
+                .small_button("⏮")
+                .on_hover_text(lang.pick("처음으로 (Home)", "Go to start (Home)"))
+                .clicked()
+            {
+                state.transient_playing = false;
+                state.set_transient_time(t0);
+            }
+        }
+        if ui
+            .small_button("⏪")
+            .on_hover_text(lang.pick("한 프레임 뒤로 ( , )", "Step back one frame ( , )"))
+            .clicked()
+        {
+            state.step_playback(-1);
+        }
+        let playing = if span.is_some() {
+            state.transient_playing
+        } else {
+            state.animate_flow
+        };
+        let play_lbl = if playing {
+            lang.pick("⏸ 일시정지", "⏸ Pause")
+        } else {
+            lang.pick("▶ 재생", "▶ Play")
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(play_lbl).strong()).selected(playing))
+            .on_hover_text(lang.pick("재생 / 일시정지 (Space)", "Play / pause (Space)"))
+            .clicked()
+        {
+            if span.is_some() {
+                state.toggle_transient_play();
+            } else {
+                state.animate_flow = !state.animate_flow;
+            }
+        }
+        if ui
+            .small_button("⏩")
+            .on_hover_text(lang.pick("한 프레임 앞으로 ( . )", "Step forward one frame ( . )"))
+            .clicked()
+        {
+            state.step_playback(1);
+        }
+        if span.is_some() {
+            if let Some((_, t1)) = span {
+                if ui
+                    .small_button("⏭")
+                    .on_hover_text(lang.pick("끝으로 (End)", "Go to end (End)"))
+                    .clicked()
+                {
+                    state.transient_playing = false;
+                    state.set_transient_time(t1);
+                }
+            }
+            ui.add(egui::Button::new(RichText::new("🔁").size(12.0)).selected(state.playback_loop))
+                .on_hover_text(lang.pick("반복 재생 (L)", "Loop playback (L)"))
+                .clicked()
+                .then(|| state.playback_loop = !state.playback_loop);
+        }
+        ui.separator();
+        draw_speed_controls(ui, state, lang, compact);
+    });
+
+    if let Some((t0, t1)) = span {
+        let mut t = state.transient_time_s.clamp(t0, t1);
+        let (tmax_c, q_w) = state
+            .solution_3d
+            .as_ref()
+            .map(|s| {
+                let frames = &s.transient_frames;
+                let hi = frames
+                    .partition_point(|f| f.time_s <= t)
+                    .clamp(1, frames.len() - 1);
+                let (a, b) = (&frames[hi - 1], &frames[hi]);
+                let w = ((t - a.time_s) / (b.time_s - a.time_s).max(1e-9)).clamp(0.0, 1.0);
+                (
+                    a.t_max_k + (b.t_max_k - a.t_max_k) * w - 273.15,
+                    a.heat_in_w + (b.heat_in_w - a.heat_in_w) * w,
+                )
+            })
+            .unwrap_or((f64::NAN, f64::NAN));
+        let sim_rate = (t1 - t0) / TRANSIENT_PLAYBACK_BASE_S * state.playback_speed as f64;
+        let readout = format!(
+            "t = {:.1} / {:.0} s · Tmax {:.1}°C · Q {:.1} W",
+            state.transient_time_s, t1, tmax_c, q_w
+        );
+        let mut scrub = |ui: &mut Ui, width: f32| {
+            ui.spacing_mut().slider_width = width;
+            if ui
+                .add(
+                    Slider::new(&mut t, t0..=t1)
+                        .show_value(false)
+                        .clamping(egui::SliderClamping::Always),
+                )
+                .on_hover_text(lang.pick(
+                    "타임라인 스크럽 (시뮬레이션 시간)",
+                    "Scrub the timeline (simulated time)",
+                ))
+                .changed()
+            {
+                state.transient_playing = false;
+                state.set_transient_time(t);
+            }
+        };
+        let rate_lbl = format!("{} {:.2} s/s", lang.pick("시뮬", "sim"), sim_rate);
+        let rate_tip = lang.pick(
+            "실제 1초당 진행되는 시뮬레이션 시간",
+            "Simulated seconds advanced per real second",
+        );
+        if compact {
+            // Narrow panels: full-width scrubber, readout wrapped underneath (never widens the panel)
+            let w = (ui.available_width() - 4.0).max(80.0);
+            scrub(ui, w);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(readout)
+                        .monospace()
+                        .size(10.5)
+                        .color(theme::TEXT),
+                );
+                ui.label(RichText::new(rate_lbl).size(10.5).color(theme::TEXT_MUTED))
+                    .on_hover_text(rate_tip);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() * 0.5).clamp(110.0, 520.0);
+                scrub(ui, w);
+                ui.label(
+                    RichText::new(readout)
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::TEXT),
+                );
+                ui.label(RichText::new(rate_lbl).size(10.5).color(theme::TEXT_MUTED))
+                    .on_hover_text(rate_tip);
+            });
+        }
+    } else if !compact {
+        ui.label(
+            RichText::new(lang.pick(
+                "흐름 애니메이션 — 입자는 실제 국부 속도 비율로 이동합니다 (빠른 채널에서 가속).",
+                "Flow animation — particles move with the local speed ratio (faster in narrow channels).",
+            ))
+            .size(10.5)
+            .color(theme::TEXT_MUTED),
+        );
+    }
+}
+
+/// Vector-glyph slice plane controls (field, axis, position, density, scale).
+fn draw_glyph_slice_controls(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    ui.label(
+        RichText::new(lang.pick("벡터 단면", "Vectors"))
+            .size(11.0)
+            .color(theme::TEXT_MUTED),
+    );
+    let has_cfd3d = state.cae.cfd3d_result.is_some();
+    let g = &mut state.glyph_slice;
+    ui.selectable_value(
+        &mut g.field,
+        GlyphField::HeatFlux,
+        lang.pick("열유속", "q″"),
+    )
+    .on_hover_text(lang.pick(
+        "고체 내부 전도 열유속 q″ = -k∇T",
+        "Conduction heat flux q″ = -k∇T",
+    ));
+    ui.add_enabled_ui(has_cfd3d, |ui| {
+        ui.selectable_value(&mut g.field, GlyphField::Velocity, lang.pick("유속", "u"))
+            .on_hover_text(lang.pick(
+                "3D Navier-Stokes 유체 속도 (상용 CAE 탭에서 3D CFD 실행 필요)",
+                "3D Navier-Stokes velocity (run 3D CFD in the Commercial CAE tab)",
+            ))
+            .on_disabled_hover_text(lang.pick(
+                "상용 CAE › 멀티피직스에서 3D CFD를 먼저 실행하세요",
+                "Run 3D CFD in Commercial CAE › Multiphysics first",
+            ));
+    });
+    if !has_cfd3d && g.field == GlyphField::Velocity {
+        g.field = GlyphField::HeatFlux;
+    }
+    for (ax, lbl) in [
+        (SliceAxis::X, "X"),
+        (SliceAxis::Y, "Y"),
+        (SliceAxis::Z, "Z"),
+    ] {
+        ui.selectable_value(&mut g.axis, ax, lbl);
+    }
+    ui.add(
+        egui::Slider::new(&mut g.frac, 0.0..=1.0)
+            .show_value(false)
+            .clamping(egui::SliderClamping::Always),
+    )
+    .on_hover_text(lang.pick("단면 위치", "Plane position"));
+    ui.add(
+        egui::DragValue::new(&mut g.resolution)
+            .range(8..=56)
+            .speed(0.3)
+            .prefix(lang.pick("격자 ", "n ")),
+    )
+    .on_hover_text(lang.pick("화살표 격자 밀도", "Arrow lattice density"));
+    ui.add(
+        egui::DragValue::new(&mut g.scale)
+            .range(0.4..=2.5)
+            .speed(0.02)
+            .fixed_decimals(1)
+            .suffix("×"),
+    )
+    .on_hover_text(lang.pick("화살표 크기", "Arrow size"));
+}
+
+/// Viewport strip under the toolbar: playback controls + CFD telemetry.
+fn draw_playback_strip(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    let Some(sol) = state.solution_3d.clone() else {
+        return;
+    };
+    let has_trans = sol.transient_frames.len() >= 2;
+    let flow_visible = state.show_flux_arrows
+        || (state.show_cfd_arrows
+            && (sol.cfd_result.is_some() || state.cae.cfd3d_result.is_some()));
+    let has_cfd = sol.cfd_result.is_some();
+    if !(has_trans || has_cfd || flow_visible) {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(15, 20, 30))
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            draw_playback_controls(ui, state, lang, ui.available_width() < 760.0);
+            if let Some(ref cfd) = sol.cfd_result {
+                ui.label(
+                    RichText::new(format!(
+                        "CFD ΔP={:.1} Pa | W_fan={:.3} W | T_out={:.1}°C | h_avg={:.1} W/m²K | Re={:.0}",
+                        cfd.pressure_drop_pa,
+                        cfd.pumping_power_w,
+                        cfd.t_outlet_k - 273.15,
+                        cfd.mean_h_w_m2_k,
+                        cfd.mean_reynolds
+                    ))
+                    .size(11.5)
+                    .color(theme::INFO),
+                );
+            }
+        });
+}
+
 /// `F1` overlay listing every keyboard / mouse shortcut.
 fn draw_shortcuts_help(ctx: &egui::Context, state: &mut AppState) {
     let lang = state.lang;
     let mut open = true;
     let rows: &[(&str, &str, &str)] = &[
         ("F1", "단축키 도움말 열기/닫기", "Toggle this shortcut help"),
-        ("F5", "3D 열해석 실행 (백그라운드)", "Run 3D thermal solve (background)"),
-        ("Ctrl+Z / Ctrl+Y", "실행 취소 / 다시 실행", "Undo / Redo scene change"),
-        ("Ctrl+S / Ctrl+O", "프로젝트 저장 / 열기", "Save / Open project"),
+        (
+            "F5",
+            "3D 열해석 실행 (백그라운드)",
+            "Run 3D thermal solve (background)",
+        ),
+        (
+            "Ctrl+Z / Ctrl+Y",
+            "실행 취소 / 다시 실행",
+            "Undo / Redo scene change",
+        ),
+        (
+            "Ctrl+S / Ctrl+O",
+            "프로젝트 저장 / 열기",
+            "Save / Open project",
+        ),
         ("Ctrl+1 … Ctrl+5", "작업 탭 전환", "Switch workspace tab"),
-        ("Ctrl+B", "좌측 설정 패널 숨기기/보이기", "Hide / show inspector panel"),
-        ("1 / 2 / 3 / 4", "카메라 Iso / Top / Front / Right", "Camera Iso / Top / Front / Right"),
-        ("R · 더블클릭", "카메라 맞춤(리셋)", "Fit / reset camera (or double-click)"),
-        ("Space", "과도 애니메이션 재생/정지", "Play / pause transient animation"),
-        ("W / X / I / H", "와이어 / X-Ray / 등온선 / 열흐름", "Wireframe / X-Ray / Isotherms / Heat flow"),
-        ("Esc", "창 닫기 · 선택 해제", "Close dialog · clear selection"),
-        ("좌클릭 드래그", "회전 (클릭: 표면 프로브)", "Orbit (click: surface probe)"),
+        (
+            "Ctrl+B",
+            "좌측 설정 패널 숨기기/보이기",
+            "Hide / show inspector panel",
+        ),
+        (
+            "1 / 2 / 3 / 4",
+            "카메라 Iso / Top / Front / Right",
+            "Camera Iso / Top / Front / Right",
+        ),
+        (
+            "R · 더블클릭",
+            "카메라 맞춤(리셋)",
+            "Fit / reset camera (or double-click)",
+        ),
+        (
+            "Space",
+            "재생/일시정지 (과도 · 흐름 · 열폭주)",
+            "Play / pause (transient · flow · runaway)",
+        ),
+        (
+            "[ / ]",
+            "재생 속도 느리게 / 빠르게 (0.05× … 2×)",
+            "Playback slower / faster (0.05× … 2×)",
+        ),
+        (
+            ", / .",
+            "한 프레임 뒤로 / 앞으로",
+            "Step one frame back / forward",
+        ),
+        (
+            "Home / End · L",
+            "타임라인 처음 / 끝 · 반복 재생",
+            "Timeline start / end · loop",
+        ),
+        (
+            "W / X / I / H",
+            "와이어 / X-Ray / 등온선 / 열흐름",
+            "Wireframe / X-Ray / Isotherms / Heat flow",
+        ),
+        (
+            "Esc",
+            "창 닫기 · 선택 해제",
+            "Close dialog · clear selection",
+        ),
+        (
+            "좌클릭 드래그",
+            "회전 (클릭: 표면 프로브)",
+            "Orbit (click: surface probe)",
+        ),
         ("우/휠 드래그", "이동(Pan)", "Pan"),
         ("휠 · 핀치", "확대/축소", "Zoom"),
     ];
@@ -2782,18 +3377,16 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (badge_txt, badge_col) = match &state.update_status {
-                                UpdateUiStatus::Idle => (
-                                    lang.pick("○ 확인 대기", "○ Ready"),
-                                    theme::TEXT_MUTED,
-                                ),
+                                UpdateUiStatus::Idle => {
+                                    (lang.pick("○ 확인 대기", "○ Ready"), theme::TEXT_MUTED)
+                                }
                                 UpdateUiStatus::Checking => (
                                     lang.pick("● 확인 중...", "● Checking..."),
                                     theme::ACCENT_BRIGHT,
                                 ),
-                                UpdateUiStatus::UpToDate => (
-                                    lang.pick("● 최신 버전", "● Up to date"),
-                                    theme::SUCCESS,
-                                ),
+                                UpdateUiStatus::UpToDate => {
+                                    (lang.pick("● 최신 버전", "● Up to date"), theme::SUCCESS)
+                                }
                                 UpdateUiStatus::Available => (
                                     lang.pick("▲ 새 버전 출시", "▲ Update Available"),
                                     Color32::from_rgb(52, 211, 153),
@@ -2806,10 +3399,9 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                                     lang.pick("● 설치 완료 (재시작 필요)", "● Installed (Restart)"),
                                     theme::WARNING,
                                 ),
-                                UpdateUiStatus::Error(_) => (
-                                    lang.pick("▲ 오류 발생", "▲ Error"),
-                                    theme::DANGER,
-                                ),
+                                UpdateUiStatus::Error(_) => {
+                                    (lang.pick("▲ 오류 발생", "▲ Error"), theme::DANGER)
+                                }
                             };
                             ui.label(
                                 RichText::new(badge_txt)
@@ -2835,11 +3427,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                     .unwrap_or_default();
 
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&stage)
-                            .size(12.0)
-                            .color(theme::ACCENT_SOFT),
-                    );
+                    ui.label(RichText::new(&stage).size(12.0).color(theme::ACCENT_SOFT));
                     if tot > 0 {
                         ui.label(
                             RichText::new(format!(
@@ -3198,9 +3786,7 @@ fn draw_thermal_3d_tab(
                         if let Some(ref sol) = state.solution_3d {
                             let (badge_col, badge_txt) = match sol.spec_audit.overall {
                                 AuditVerdict::Pass => (theme::SUCCESS, "● PASS"),
-                                AuditVerdict::Marginal => {
-                                    (theme::WARNING, "▲ MARGINAL")
-                                }
+                                AuditVerdict::Marginal => (theme::WARNING, "▲ MARGINAL"),
                                 AuditVerdict::Fail => (theme::DANGER, "× FAIL"),
                             };
                             ui.label(
@@ -4420,50 +5006,33 @@ fn draw_thermal_3d_tab(
                             );
                         }
 
-                        if !sol.transient_frames.is_empty() {
+                        if sol.transient_frames.len() >= 2 {
                             ui.add_space(4.0);
-                            let max_fi = sol.transient_frames.len() - 1;
-                            let mut idx = state.transient_frame_idx.unwrap_or(max_fi).min(max_fi);
-                            let fr = &sol.transient_frames[idx];
-                            ui.horizontal_wrapped(|ui| {
-                                let play_lbl = if state.transient_playing {
-                                    lang.pick("⏸ 일시정지", "⏸ Pause")
-                                } else {
-                                    lang.pick("▶ 애니메이션 재생", "▶ Play")
-                                };
-                                if ui.button(play_lbl).clicked() {
-                                    state.transient_playing = !state.transient_playing;
-                                    if state.transient_playing && idx == max_fi {
-                                        state.transient_frame_idx = Some(0);
-                                        state.color_dirty_gpu = true;
-                                    }
-                                }
-                                if ui.small_button("⏮").clicked() {
-                                    state.transient_frame_idx = Some(0);
-                                    state.color_dirty_gpu = true;
-                                }
-                                for spd in [0.5_f32, 1.0, 2.0, 4.0] {
-                                    ui.selectable_value(
-                                        &mut state.transient_play_speed,
-                                        spd,
-                                        format!("{spd}×"),
-                                    );
-                                }
-                            });
-                            if ui
-                                .add(Slider::new(&mut idx, 0..=max_fi).text(format!(
-                                    "t = {:.1}s ({:.1}°C | Q={:.1}W)",
-                                    fr.time_s,
-                                    fr.t_max_k - 273.15,
-                                    fr.heat_in_w
-                                )))
-                                .changed()
-                            {
+                            draw_playback_controls(ui, state, lang, true);
+                            let probe = state
+                                .picked_point
+                                .as_ref()
+                                .and_then(|p| probe_temperature_series(sol, p));
+                            if let Some(t) = draw_transient_curve(
+                                ui,
+                                &sol.transient_frames,
+                                lang,
+                                Some(state.transient_time_s),
+                                probe.as_deref(),
+                            ) {
                                 state.transient_playing = false;
-                                state.transient_frame_idx = Some(idx);
-                                state.color_dirty_gpu = true;
+                                state.set_transient_time(t);
                             }
-                            draw_transient_curve(ui, &sol.transient_frames, lang);
+                            if probe.is_none() {
+                                ui.label(
+                                    RichText::new(lang.pick(
+                                        "표면을 클릭해 프로브를 고정하면 해당 지점의 T(t) 곡선이 함께 표시됩니다.",
+                                        "Click the surface to pin a probe and overlay its T(t) curve.",
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                            }
                         }
 
                         // v0.5.0 Virtual Thermocouple Probes & 1D Spatial Line Profile T(x/y/z)
@@ -5251,7 +5820,23 @@ fn draw_thermal_3d_tab(
                                     }
                                 }
                             });
-                        ui.checkbox(&mut state.show_isotherms, lang.pick("등온", "Iso"));
+                        ui.checkbox(&mut state.show_isotherms, lang.pick("등온", "Iso"))
+                            .on_hover_text(lang.pick(
+                                "표면·단면 등온선 표시 (I)",
+                                "Isotherm contours on surfaces & cut faces (I)",
+                            ));
+                        if state.show_isotherms {
+                            ui.add(
+                                egui::DragValue::new(&mut state.isotherm_bands)
+                                    .range(6..=40)
+                                    .speed(0.25)
+                                    .suffix(lang.pick("단", " lv")),
+                            )
+                            .on_hover_text(lang.pick(
+                                "등온선 개수 (색 범위를 몇 단계로 나눌지)",
+                                "Number of isotherm bands across the color range",
+                            ));
+                        }
                         ui.checkbox(&mut state.show_wireframe, lang.pick("와이어", "Wire"))
                             .on_hover_text(lang.pick(
                                 "메쉬 삼각형 엣지 와이어프레임 오버레이 표시",
@@ -5269,6 +5854,14 @@ fn draw_thermal_3d_tab(
                         .on_hover_text(lang.pick(
                             "고온 발열원에서 방열면까지의 3D 열유속 유선(Streamtube) 및 이동 펄스 시각화",
                             "3D shaded heat-flux streamtubes with traveling thermal-energy pulses",
+                        ));
+                        ui.checkbox(
+                            &mut state.glyph_slice.enabled,
+                            lang.pick("벡터 단면", "Vector slice"),
+                        )
+                        .on_hover_text(lang.pick(
+                            "이동 가능한 단면 위에 열유속(-k∇T) 또는 3D CFD 속도 화살표를 크기별 색으로 표시",
+                            "Movable slice plane of heat-flux (-k∇T) or 3D CFD velocity arrows colored by magnitude",
                         ));
                         if state.scene_3d.cfd.enabled {
                             ui.checkbox(
@@ -5447,8 +6040,9 @@ fn draw_thermal_3d_tab(
                     });
 
                     // Row 3 (Contextual): Flow Visualization Controls (Particle Advection, Density, Width, Speed)
-                    let cfd_flow_on = state.scene_3d.cfd.enabled && state.show_cfd_arrows;
-                    if state.show_flux_arrows || cfd_flow_on {
+                    let cfd_flow_on = (state.scene_3d.cfd.enabled || state.cae.cfd3d_result.is_some())
+                        && state.show_cfd_arrows;
+                    if state.show_flux_arrows || cfd_flow_on || state.glyph_slice.enabled {
                         ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -5472,6 +6066,19 @@ fn draw_thermal_3d_tab(
                                 "유선관 표면을 따라 흐르는 발광 혜성 펄스 켜기/끄기",
                                 "Toggle traveling luminous comet pulses along streamtubes",
                             ));
+                            if ui
+                                .checkbox(
+                                    &mut state.flow_style.color_by_magnitude,
+                                    lang.pick("크기별 색", "Color by |v|"),
+                                )
+                                .on_hover_text(lang.pick(
+                                    "유선·입자를 국부 속도(CFD) / 열유속 크기로 색칠하고 범례 표시 (끄면 온도 톤 팔레트)",
+                                    "Color streamlines & particles by local speed / heat-flux magnitude with a legend",
+                                ))
+                                .changed()
+                            {
+                                state.flow_dirty_gpu = true;
+                            }
                             let anim_lbl = if state.animate_flow { "⏸" } else { "▶" };
                             if ui
                                 .small_button(anim_lbl)
@@ -5494,17 +6101,18 @@ fn draw_thermal_3d_tab(
                             if ui
                                 .add(
                                     egui::DragValue::new(&mut dens_pct)
-                                        .range(35.0..=150.0)
+                                        .range(35.0..=FLOW_DENSITY_MAX * 100.0)
                                         .speed(2.0)
                                         .suffix("%"),
                                 )
                                 .on_hover_text(lang.pick(
-                                    "3D 유선 개수 밀도 실시간 조절 (35% ~ 150%, 재해석 불필요)",
-                                    "Adjust 3D streamline density live (35% - 150%, instant GPU rebuild)",
+                                    "3D 유선·입자 밀도 실시간 조절 (35% ~ 300%, 재해석 불필요 · 노드 예산 LOD 자동 적용)",
+                                    "Streamline & particle density live (35% - 300%, instant GPU rebuild with LOD budget)",
                                 ))
                                 .changed()
                             {
-                                state.flow_style.density = (dens_pct / 100.0).clamp(0.35, 1.50);
+                                state.flow_style.density =
+                                    (dens_pct / 100.0).clamp(0.35, FLOW_DENSITY_MAX);
                                 state.flow_dirty_gpu = true;
                             }
 
@@ -5532,7 +6140,7 @@ fn draw_thermal_3d_tab(
                             }
 
                             ui.label(
-                                RichText::new(lang.pick("속도", "Speed"))
+                                RichText::new(lang.pick("입자 속도", "Particle rate"))
                                     .size(11.0)
                                     .color(Color32::from_rgb(165, 180, 200)),
                             );
@@ -5544,8 +6152,8 @@ fn draw_thermal_3d_tab(
                                     .suffix("×"),
                             )
                             .on_hover_text(lang.pick(
-                                "입자 비행 및 발광 펄스 이동 속도 배율 (0.25× ~ 2.50×)",
-                                "Particle advection & luminous pulse speed multiplier",
+                                "입자·펄스 상대 속도 배율 (전체 재생 속도와 곱해짐, 0.25× ~ 2.50×)",
+                                "Relative particle & pulse rate (multiplied by the global playback speed)",
                             ));
 
                             if !state.flow_style.is_default()
@@ -5557,8 +6165,12 @@ fn draw_thermal_3d_tab(
                                 state.flow_dirty_gpu = true;
                             }
 
+                            if state.glyph_slice.enabled {
+                                ui.separator();
+                                draw_glyph_slice_controls(ui, state, lang);
+                            }
                             ui.separator();
-                            if state.show_flux_arrows {
+                            if state.show_flux_arrows && !state.flow_style.color_by_magnitude {
                                 ui.label(
                                     RichText::new(lang.pick(
                                         "● 열유속: 백금→산호",
@@ -5568,7 +6180,7 @@ fn draw_thermal_3d_tab(
                                     .color(Color32::from_rgb(252, 204, 112)),
                                 );
                             }
-                            if cfd_flow_on {
+                            if cfd_flow_on && !state.flow_style.color_by_magnitude {
                                 ui.label(
                                     RichText::new(lang.pick(
                                         "● CFD: 청록→호박",
@@ -5585,81 +6197,8 @@ fn draw_thermal_3d_tab(
 
             draw_picked_face_bc_bar(ui, state, lang);
 
-            // Compact Viewport Transient Timeline & CFD Telemetry Strip
-            if let Some(ref sol) = state.solution_3d.clone() {
-                let has_trans = sol.transient_frames.len() >= 2;
-                let has_cfd = sol.cfd_result.is_some();
-                if has_trans || has_cfd {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(15, 20, 30))
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                if has_trans {
-                                    let max_fi = sol.transient_frames.len() - 1;
-                                    let mut idx =
-                                        state.transient_frame_idx.unwrap_or(max_fi).min(max_fi);
-                                    let fr = &sol.transient_frames[idx];
-                                    let play_btn = if state.transient_playing {
-                                        lang.pick("⏸ 일시정지", "⏸ Pause")
-                                    } else {
-                                        lang.pick("▶ 재생", "▶ Play")
-                                    };
-                                    if ui.button(play_btn).clicked() {
-                                        state.transient_playing = !state.transient_playing;
-                                        if state.transient_playing && idx == max_fi {
-                                            state.transient_frame_idx = Some(0);
-                                            state.color_dirty_gpu = true;
-                                        }
-                                    }
-                                    if ui.small_button("⏮").clicked() {
-                                        state.transient_frame_idx = Some(0);
-                                        state.color_dirty_gpu = true;
-                                    }
-                                    if ui
-                                        .add(Slider::new(&mut idx, 0..=max_fi).text(format!(
-                                            "t = {:.1}s / {:.0}s  (Tmax {:.1}°C)",
-                                            fr.time_s,
-                                            state.scene_3d.transient_duration_s,
-                                            fr.t_max_k - 273.15
-                                        )))
-                                        .changed()
-                                    {
-                                        state.transient_playing = false;
-                                        state.transient_frame_idx = Some(idx);
-                                        state.color_dirty_gpu = true;
-                                    }
-                                    for spd in [0.5_f32, 1.0, 2.0, 4.0] {
-                                        ui.selectable_value(
-                                            &mut state.transient_play_speed,
-                                            spd,
-                                            format!("{spd}×"),
-                                        );
-                                    }
-                                }
-                                if has_trans && has_cfd {
-                                    ui.separator();
-                                }
-                                if let Some(ref cfd) = sol.cfd_result {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "CFD ΔP={:.1} Pa | W_fan={:.3} W | T_out={:.1}°C | h_avg={:.1} W/m²K | Re={:.0}",
-                                            cfd.pressure_drop_pa,
-                                            cfd.pumping_power_w,
-                                            cfd.t_outlet_k - 273.15,
-                                            cfd.mean_h_w_m2_k,
-                                            cfd.mean_reynolds
-                                        ))
-                                        .size(12.0)
-                                        .color(theme::INFO),
-                                    );
-                                }
-                            });
-                        });
-                }
-            }
+            // Viewport playback strip: transient timeline / flow animation controls + CFD telemetry
+            draw_playback_strip(ui, state, lang);
 
             let avail = ui.available_size();
             let ppp = ctx.pixels_per_point();
@@ -5787,6 +6326,66 @@ fn draw_thermal_3d_tab(
                 scalar_range.1,
                 unit,
             );
+
+            // Magnitude legends for the flow overlays (bottom-left, stacked)
+            {
+                let FlowLegendInfo {
+                    flux_max,
+                    cfd_range: cfd_max,
+                    glyph,
+                } = state.flow_legend;
+                let mut slot = 0usize;
+                // Keep clear of the ray-pick HUD in the bottom-left corner
+                let pad = match (&state.picked_point, is_mobile) {
+                    (Some(_), true) => 84.0,
+                    (Some(_), false) => 58.0,
+                    (None, _) => 0.0,
+                };
+                if let Some((field, gmax)) = glyph.filter(|_| state.glyph_slice.enabled) {
+                    type ColorFn = fn(f32) -> [f32; 3];
+                    let (title, unit, cfn): (&str, &str, ColorFn) = match field {
+                        GlyphField::HeatFlux => (
+                            lang.pick("벡터 단면 |q″|", "Slice |q″|"),
+                            "W/m²",
+                            crate::renderer3d::flux_mag_legend_color,
+                        ),
+                        GlyphField::Velocity => (
+                            lang.pick("벡터 단면 |u|", "Slice |u|"),
+                            "m/s",
+                            crate::renderer3d::flow_speed_color,
+                        ),
+                    };
+                    draw_flow_legend(ui.painter(), rect, pad, slot, title, (0.0, gmax), unit, cfn);
+                    slot += 1;
+                }
+                if state.flow_style.color_by_magnitude {
+                    if let Some(m) = cfd_max.filter(|_| state.show_cfd_arrows) {
+                        draw_flow_legend(
+                            ui.painter(),
+                            rect,
+                            pad,
+                            slot,
+                            lang.pick("유속 |u|", "Flow speed |u|"),
+                            m,
+                            "m/s",
+                            crate::renderer3d::flow_speed_color,
+                        );
+                        slot += 1;
+                    }
+                    if let Some(m) = flux_max.filter(|_| state.show_flux_arrows) {
+                        draw_flow_legend(
+                            ui.painter(),
+                            rect,
+                            pad,
+                            slot,
+                            lang.pick("열유속 |q″|", "Heat flux |q″|"),
+                            (0.0, m),
+                            "W/m²",
+                            crate::renderer3d::flux_mag_legend_color,
+                        );
+                    }
+                }
+            }
 
             // Live Hover Cursor Temperature Tooltip (Desktop)
             if let (Some(hp), Some(ptr)) = (&state.hover_point, resp.hover_pos()) {
@@ -6212,9 +6811,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(spd_lbl)
-                                            .size(10.5)
-                                            .color(theme::ACCENT_SOFT),
+                                        RichText::new(spd_lbl).size(10.5).color(theme::ACCENT_SOFT),
                                     )
                                     .fill(Color32::from_rgb(28, 36, 52))
                                     .small(),
@@ -7835,4 +8432,55 @@ fn metric_box(ui: &mut Ui, title: &str, value: &str, accent: Color32) {
             );
             ui.label(RichText::new(value).size(15.0).strong().color(accent));
         });
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn transient_playback_interpolates_between_frames_and_loops() {
+        let mut st = AppState::default();
+        st.scene_3d.grid_resolution = 14;
+        st.scene_3d.transient_duration_s = 30.0;
+        st.scene_3d.transient_dt_s = 3.0;
+        st.run_3d_solver();
+        let (t0, t1) = st.transient_span().expect("transient frames");
+        assert!(t1 > t0);
+        // Mid-way between two solver frames -> fractional blend, frame index before it
+        let frames: Vec<f64> = st
+            .solution_3d
+            .as_ref()
+            .unwrap()
+            .transient_frames
+            .iter()
+            .map(|f| f.time_s)
+            .collect();
+        let mid = 0.5 * (frames[1] + frames[2]);
+        st.set_transient_time(mid);
+        assert_eq!(st.transient_frame_idx, Some(1));
+        assert!((st.transient_alpha - 0.5).abs() < 1e-3);
+        // Stepping snaps to solver frames
+        st.step_playback(1);
+        assert_eq!(st.transient_frame_idx, Some(2));
+        assert_eq!(st.transient_alpha, 0.0);
+        st.step_playback(-1);
+        assert_eq!(st.transient_frame_idx, Some(1));
+        // End of timeline = last frame, no blend; out-of-range is clamped
+        st.set_transient_time(t1 + 100.0);
+        assert_eq!(st.transient_frame_idx, Some(frames.len() - 1));
+        assert_eq!(st.transient_alpha, 0.0);
+        // Speed presets cycle and clamp at both ends
+        st.playback_speed = 0.5;
+        st.cycle_playback_speed(1);
+        assert_eq!(st.playback_speed, 1.0);
+        for _ in 0..10 {
+            st.cycle_playback_speed(-1);
+        }
+        assert_eq!(st.playback_speed, PLAYBACK_PRESETS[0]);
+        // Play from the end restarts at the beginning
+        st.toggle_transient_play();
+        assert!(st.transient_playing);
+        assert!((st.transient_time_s - t0).abs() < 1e-9);
+    }
 }

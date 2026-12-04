@@ -103,6 +103,9 @@ fn sync_gpu_scene_and_commercial(
         }
     }
 
+    thermal_renderer.transient_alpha = state.transient_alpha;
+    thermal_renderer.isotherm_bands = state.isotherm_bands as f32;
+
     // Fast path: colormap / field-mode / transient-frame / legend-range changes only rewrite the
     // vertex colors of the already-uploaded mesh (no index, wireframe or streamtube rebuild).
     if state.color_dirty_gpu && !state.mesh_dirty_gpu {
@@ -186,7 +189,12 @@ fn sync_gpu_scene_and_commercial(
         state.flow_dirty_gpu = false;
     } else if state.flow_dirty_gpu {
         if let Some(ref sol) = state.solution_3d {
+            let keep_cfd3d = thermal_renderer.cfd3d_active;
             thermal_renderer.rebuild_flow_geometry(device, sol, state.flow_style);
+            // Style changes must not swap 3D Navier-Stokes streamlines back to channel CFD
+            if keep_cfd3d && state.cae.cfd3d_result.is_some() {
+                state.cae.cfd3d_dirty_gpu = true;
+            }
         }
         state.flow_dirty_gpu = false;
     }
@@ -208,9 +216,65 @@ fn sync_gpu_scene_and_commercial(
         state.cae.cfd3d_dirty_gpu = false;
         if let Some(ref cfd3d) = state.cae.cfd3d_result {
             thermal_renderer.upload_cfd_3d_streamlines(device, cfd3d, state.flow_style);
-            state.show_cfd_arrows = true;
         }
     }
+
+    // Temperature cross-section cap on the clip plane (isotherms continue across the cut face).
+    // Rebuilt only when the slice, solution or legend range changes.
+    if let Some(ref sol) = state.solution_3d {
+        let last_frame = sol.transient_frames.len().checked_sub(1);
+        let show_cap = state.tab == WorkspaceTab::Thermal3D
+            && state.field_mode == FieldMode3D::Temperature
+            && !state.cae.topo_preview_active
+            && state.slice_axis != crate::renderer3d::SliceAxis::None
+            && (state.transient_frame_idx.is_none()
+                || (state.transient_frame_idx == last_frame && state.transient_alpha == 0.0));
+        let (lo, hi) = thermal_renderer.scalar_range;
+        let key = [
+            Arc::as_ptr(sol) as usize as u64,
+            state.slice_axis as u64,
+            state.slice_frac.to_bits() as u64,
+            lo.to_bits() as u64,
+            hi.to_bits() as u64,
+            show_cap as u64,
+            state.field_mode as u64,
+        ];
+        if state.slice_cap_key != Some(key) {
+            state.slice_cap_key = Some(key);
+            thermal_renderer.rebuild_slice_cap(
+                device,
+                sol,
+                state.slice_axis,
+                state.slice_frac,
+                show_cap,
+            );
+        }
+
+        // Movable vector-glyph slice plane
+        let g = state.glyph_slice;
+        let cfd3d = state.cae.cfd3d_result.as_ref();
+        let gkey = [
+            Arc::as_ptr(sol) as usize as u64,
+            cfd3d.map_or(0, |c| c as *const _ as usize as u64),
+            g.enabled as u64 | ((g.field as u64) << 1) | ((g.axis as u64) << 3),
+            g.frac.to_bits() as u64,
+            g.resolution as u64,
+            g.scale.to_bits() as u64,
+            (state.tab == WorkspaceTab::Thermal3D) as u64,
+            cfd3d.map_or(0, |c| c.streamlines.len() as u64),
+        ];
+        if state.glyph_key != Some(gkey) {
+            state.glyph_key = Some(gkey);
+            let mut gs = g;
+            gs.enabled &= state.tab == WorkspaceTab::Thermal3D;
+            thermal_renderer.rebuild_glyph_slice(device, sol, cfd3d, gs);
+        }
+    }
+    state.flow_legend = crate::ui::FlowLegendInfo {
+        flux_max: thermal_renderer.flux_mag_max,
+        cfd_range: thermal_renderer.cfd_speed_range,
+        glyph: thermal_renderer.glyph_legend,
+    };
 }
 
 pub struct KThermoApp {
@@ -522,7 +586,7 @@ impl KThermoApp {
             .unwrap_or(Duration::MAX);
         let continuous = animating
             || flow_anim
-            || self.state.transient_playing
+            || self.state.is_playback_animating()
             || self.state.restart_requested
             || egui_delay.is_zero();
         if continuous {
@@ -774,6 +838,8 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         (WorkspaceTab::CommercialCae, "kthermo_ui_commercial_mp.png"),
         (WorkspaceTab::Thermal3D, "kthermo_ui_topo_3d.png"),
         (WorkspaceTab::Thermal3D, "kthermo_ui_updater.png"),
+        (WorkspaceTab::Thermal3D, "kthermo_ui_flow_detail.png"),
+        (WorkspaceTab::Thermal3D, "kthermo_ui_transient_slowmo.png"),
     ]
     .into_iter()
     .enumerate()
@@ -903,6 +969,66 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 state.camera.yaw = -0.68;
                 state.camera.pitch = 0.52;
             }
+        } else if idx == 12 {
+            // Showcase v1.2.0: dense RK4 CFD streamlines colored by speed + cut-face temperature cap
+            // with isotherms + heat-flux vector-glyph slice plane
+            state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
+            state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
+            state.sync_hidden_bodies_len();
+            state.scene_3d.cfd.enabled = true;
+            state.scene_3d.cfd.inlet_velocity_m_s = 3.5;
+            state.show_cfd_arrows = true;
+            state.show_flux_arrows = false;
+            state.show_wireframe = false;
+            state.slice_axis = crate::renderer3d::SliceAxis::Y;
+            state.slice_frac = 0.55;
+            state.glyph_slice = crate::renderer3d::GlyphSliceSettings {
+                enabled: true,
+                field: crate::renderer3d::GlyphField::HeatFlux,
+                axis: crate::renderer3d::SliceAxis::Y,
+                frac: 0.55,
+                resolution: 30,
+                scale: 1.1,
+            };
+            state.isotherm_bands = 18;
+            let (mn, mx) = state.scene_3d.bounds();
+            state.camera.fit_bounds(mn, mx);
+            state.camera.yaw = 2.45;
+            state.camera.pitch = 0.46;
+            state.run_3d_solver();
+            state.mesh_dirty_gpu = true;
+        } else if idx == 13 {
+            // Showcase v1.2.0: slow-motion transient playback (interpolated between solver frames)
+            // with the probe T(t) curve + synced timeline cursor
+            state.glyph_slice.enabled = false;
+            state.slice_axis = crate::renderer3d::SliceAxis::None;
+            state.scene_3d.cfd.enabled = false;
+            state.show_cfd_arrows = false;
+            state.show_flux_arrows = true;
+            state.scene_3d.transient_duration_s = 60.0;
+            state.scene_3d.transient_dt_s = 3.0;
+            state.camera.yaw = -0.66;
+            state.camera.pitch = 0.50;
+            state.run_3d_solver();
+            state.sidebar_3d_tab = crate::ui::Sidebar3DTab::Analysis;
+            state.playback_speed = 0.1;
+            if let Some((t0, t1)) = state.transient_span() {
+                state.set_transient_time(t0 + (t1 - t0) * 0.37);
+            }
+            if let Some(sol) = state.solution_3d.clone() {
+                state.picked_point = crate::renderer3d::pick_surface_point_ex(
+                    &state.camera,
+                    980.0 / 780.0,
+                    0.52,
+                    0.56,
+                    &sol,
+                    None,
+                    state.transient_frame_idx,
+                    state.slice_axis,
+                    state.slice_frac,
+                );
+            }
+            state.mesh_dirty_gpu = true;
         } else if idx == 11 {
             // Showcase v1.0.0: Auto-Update Center Modal with verified release notes
             state.cae.topo_preview_active = false;
@@ -915,22 +1041,22 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 current_version: kthermo_core::updater::CURRENT_VERSION.to_string(),
                 platform: plat,
                 latest: kthermo_core::updater::ReleaseInfo {
-                    tag_name: "v1.1.1".to_string(),
-                    version: kthermo_core::updater::SemVer::parse("1.1.1").unwrap(),
-                    name: "KThermo v1.1.1 (Preview)".to_string(),
+                    tag_name: "v1.2.1".to_string(),
+                    version: kthermo_core::updater::SemVer::parse("1.2.1").unwrap(),
+                    name: "KThermo v1.2.1 (Preview)".to_string(),
                     body: "## 주요 변경사항\n- 상용 CAE 스튜디오: 3D Navier-Stokes CFD · S2S 복사 · EV 열폭주 · PCB/Joule · DELPHI\n- NSGA-II 파레토 최적화 · Monte Carlo UQ · 3D SIMP 위상 최적화 · WGSL GPU Compute\n- VTK/FMI 2.0/PDF/FLIR CSV · 5대 플랫폼 자동 업데이트 & 영구 서명 Android APK".to_string(),
-                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v1.1.1".to_string(),
+                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v1.2.1".to_string(),
                     published_at: "2026-12-03T16:00:00Z".to_string(),
                     prerelease: false,
                     asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "kthermo-linux-x86_64.tar.gz".to_string(),
-                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.1.1/kthermo-linux-x86_64.tar.gz".to_string(),
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.2.1/kthermo-linux-x86_64.tar.gz".to_string(),
                         size: 36_200_000,
                         content_type: "application/gzip".to_string(),
                     }),
                     checksum_asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "SHA256SUMS.txt".to_string(),
-                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.1.1/SHA256SUMS.txt".to_string(),
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.2.1/SHA256SUMS.txt".to_string(),
                         size: 512,
                         content_type: "text/plain".to_string(),
                     }),
@@ -1043,6 +1169,9 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     state.sync_hidden_bodies_len();
     state.show_cfd_arrows = false;
     state.slice_axis = crate::renderer3d::SliceAxis::None;
+    state.glyph_slice.enabled = false;
+    state.picked_point = None;
+    state.playback_speed = crate::ui::DEFAULT_PLAYBACK_SPEED;
     let (mn, mx) = state.scene_3d.bounds();
     state.camera.fit_bounds(mn, mx);
     state.camera.yaw = -0.78;
@@ -1088,6 +1217,8 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 temp_c: 1094.2,
                 flux_w_m2: 118_400.0,
                 stress_mpa: 242.5,
+                tri: [0, 0, 0],
+                bary: [1.0, 0.0, 0.0],
             });
         } else {
             state.show_flux_arrows = false;

@@ -32,9 +32,9 @@ use kthermo_core::topology_opt::{run_thermal_topology_opt, TopologyOptConfig, To
 use kthermo_core::ColormapKind;
 
 use crate::gpu_solver::GpuComputeBenchmark;
-use crate::theme;
 use crate::i18n::{Lang, WorkspaceTab};
 use crate::renderer3d::{FieldMode3D, PickedBodyFace};
+use crate::theme;
 use crate::ui::AppState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +78,10 @@ pub struct CommercialCaeState {
     pub joule_result: Option<JouleHeatingResult>,
     pub battery_cfg: BatteryRunawayConfig,
     pub battery_result: Option<BatteryRunawayResult>,
+    /// Playback time [s] on the EV runaway timeline (`None` = show the final state).
+    pub battery_play_t: Option<f64>,
+    pub battery_playing: bool,
+    pub battery_last_tick: Option<std::time::Instant>,
     pub delphi_ctm: Option<DelphiCompactModel>,
 
     // Phase 3: Pareto, Monte Carlo UQ, SIMP Topology Opt, WGSL GPU Compute
@@ -130,6 +134,9 @@ impl Default for CommercialCaeState {
             joule_result,
             battery_cfg: BatteryRunawayConfig::default(),
             battery_result: None,
+            battery_play_t: None,
+            battery_playing: false,
+            battery_last_tick: None,
             delphi_ctm: None,
             pareto_cfg: ParetoOptConfig::default(),
             pareto_result: None,
@@ -144,6 +151,68 @@ impl Default for CommercialCaeState {
             gpu_bench_iters: 120,
             gpu_bench_result: None,
         }
+    }
+}
+
+impl CommercialCaeState {
+    fn battery_span(&self) -> Option<(f64, f64)> {
+        let r = self.battery_result.as_ref()?;
+        let t0 = *r.times_s.first()?;
+        let t1 = *r.times_s.last()?;
+        (t0.is_finite() && t1.is_finite() && t1 > t0).then_some((t0, t1))
+    }
+
+    /// Advances EV runaway playback (whole run in `TRANSIENT_PLAYBACK_BASE_S / speed` seconds).
+    /// Returns `true` while animating.
+    pub fn tick_battery_playback(&mut self, visible: bool, speed: f32, looping: bool) -> bool {
+        if !self.battery_playing || !visible {
+            self.battery_last_tick = None;
+            return false;
+        }
+        let Some((t0, t1)) = self.battery_span() else {
+            self.battery_playing = false;
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let dt = self
+            .battery_last_tick
+            .map(|p| now.duration_since(p).as_secs_f64().min(0.1))
+            .unwrap_or(0.0);
+        self.battery_last_tick = Some(now);
+        let dur = t1 - t0;
+        let rate = dur / crate::ui::TRANSIENT_PLAYBACK_BASE_S * speed.clamp(0.01, 4.0) as f64;
+        let mut t = self.battery_play_t.unwrap_or(t0).clamp(t0, t1) + dt * rate;
+        if t >= t1 {
+            if looping {
+                t = t0 + (t - t1).rem_euclid(dur);
+            } else {
+                t = t1;
+                self.battery_playing = false;
+            }
+        }
+        self.battery_play_t = Some(t);
+        true
+    }
+
+    pub fn toggle_battery_play(&mut self) {
+        let Some((t0, t1)) = self.battery_span() else {
+            return;
+        };
+        self.battery_playing = !self.battery_playing;
+        if self.battery_playing && self.battery_play_t.is_none_or(|t| t >= t1 - 1e-9) {
+            self.battery_play_t = Some(t0);
+        }
+    }
+
+    /// Steps 1/60 of the EV runaway timeline forward / backward (pauses playback).
+    pub fn step_battery_playback(&mut self, dir: i32) {
+        let Some((t0, t1)) = self.battery_span() else {
+            return;
+        };
+        self.battery_playing = false;
+        let step = (t1 - t0) / 60.0;
+        let t = self.battery_play_t.unwrap_or(t1) + dir.signum() as f64 * step;
+        self.battery_play_t = Some(t.clamp(t0, t1));
     }
 }
 
@@ -536,7 +605,11 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         }),
                 );
                 ui.add_space(4.0);
-                draw_battery_runaway_chart(ui, br);
+                draw_battery_runaway_chart(ui, br, state.cae.battery_play_t);
+            }
+            if state.cae.battery_result.is_some() {
+                ui.add_space(4.0);
+                draw_battery_playback(ui, state, lang);
             }
         });
 
@@ -1064,7 +1137,7 @@ fn draw_interop_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
 // Reusable Interactive Vector Charts (Battery Runaway, Pareto, UQ, Tornado, Cut-Plane)
 // ===========================================================================
 
-fn draw_battery_runaway_chart(ui: &mut Ui, res: &BatteryRunawayResult) {
+fn draw_battery_runaway_chart(ui: &mut Ui, res: &BatteryRunawayResult, cursor_t: Option<f64>) {
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(260.0), 185.0),
         egui::Sense::hover(),
@@ -1144,6 +1217,171 @@ fn draw_battery_runaway_chart(ui: &mut Ui, res: &BatteryRunawayResult) {
         egui::FontId::proportional(9.5),
         theme::TEXT_MUTED,
     );
+    // Playback cursor synced with the runaway timeline
+    if let Some(ct) = cursor_t.filter(|t| t.is_finite()) {
+        let x = plot.left() + (ct / t_max).clamp(0.0, 1.0) as f32 * plot.width();
+        p.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 236, 160, 210)),
+        );
+        for (ci, series) in res.cell_temps_c.iter().enumerate() {
+            if let Some(tc) = interp_series(&res.times_s, series, ct) {
+                let y = plot.bottom() - (tc.clamp(0.0, y_max) / y_max) as f32 * plot.height();
+                p.circle_filled(Pos2::new(x, y), 3.2, palette[ci % palette.len()]);
+            }
+        }
+    }
+}
+
+/// Linear interpolation of `values(times)` at `t` (clamped to the series range).
+fn interp_series(times: &[f64], values: &[f64], t: f64) -> Option<f64> {
+    let n = times.len().min(values.len());
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        return values.first().copied();
+    }
+    let hi = times[..n].partition_point(|&x| x <= t).clamp(1, n - 1);
+    let (ta, tb) = (times[hi - 1], times[hi]);
+    let w = ((t - ta) / (tb - ta).max(1e-12)).clamp(0.0, 1.0);
+    Some(values[hi - 1] + (values[hi] - values[hi - 1]) * w)
+}
+
+/// EV runaway playback: transport controls, shared speed presets, timeline scrubber and a
+/// cell-by-cell pack strip colored by the interpolated temperature at the playback time.
+fn draw_battery_playback(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    let Some((t0, t1)) = state
+        .cae
+        .battery_result
+        .as_ref()
+        .and_then(|r| Some((*r.times_s.first()?, *r.times_s.last()?)))
+        .filter(|(a, b)| b > a)
+    else {
+        return;
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui.small_button("⏮").clicked() {
+            state.cae.battery_playing = false;
+            state.cae.battery_play_t = Some(t0);
+        }
+        if ui
+            .small_button("⏪")
+            .on_hover_text(lang.pick("뒤로 ( , )", "Step back ( , )"))
+            .clicked()
+        {
+            state.cae.step_battery_playback(-1);
+        }
+        let playing = state.cae.battery_playing;
+        let lbl = if playing {
+            lang.pick("⏸ 일시정지", "⏸ Pause")
+        } else {
+            lang.pick("▶ 전파 재생", "▶ Play propagation")
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(lbl).strong()).selected(playing))
+            .on_hover_text(lang.pick("재생 / 일시정지 (Space)", "Play / pause (Space)"))
+            .clicked()
+        {
+            state.cae.toggle_battery_play();
+        }
+        if ui
+            .small_button("⏩")
+            .on_hover_text(lang.pick("앞으로 ( . )", "Step forward ( . )"))
+            .clicked()
+        {
+            state.cae.step_battery_playback(1);
+        }
+        ui.add(egui::Button::new(RichText::new("🔁").size(12.0)).selected(state.playback_loop))
+            .on_hover_text(lang.pick("반복 재생 (L)", "Loop playback (L)"))
+            .clicked()
+            .then(|| state.playback_loop = !state.playback_loop);
+        ui.separator();
+        crate::ui::draw_speed_controls(ui, state, lang, true);
+    });
+    let mut t = state.cae.battery_play_t.unwrap_or(t1).clamp(t0, t1);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() * 0.6).clamp(110.0, 420.0);
+        if ui
+            .add(egui::Slider::new(&mut t, t0..=t1).show_value(false))
+            .changed()
+        {
+            state.cae.battery_playing = false;
+            state.cae.battery_play_t = Some(t);
+        }
+        ui.label(
+            RichText::new(format!("t = {t:.0} / {t1:.0} s"))
+                .monospace()
+                .size(11.0),
+        );
+    });
+
+    // Cell pack strip at the playback time
+    let Some(res) = state.cae.battery_result.as_ref() else {
+        return;
+    };
+    let n = res.cell_temps_c.len().max(1);
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(200.0), 46.0),
+        egui::Sense::hover(),
+    );
+    let p = ui.painter_at(rect);
+    let gap = 4.0;
+    let cw = ((rect.width() - gap * (n as f32 - 1.0)) / n as f32).max(8.0);
+    let t_lo = res
+        .cell_temps_c
+        .iter()
+        .filter_map(|s| s.first().copied())
+        .fold(f64::INFINITY, f64::min)
+        .min(25.0);
+    let t_hi = res.peak_temp_c.max(250.0);
+    for (ci, series) in res.cell_temps_c.iter().enumerate() {
+        let tc = interp_series(&res.times_s, series, t).unwrap_or(t_lo);
+        let f = ((tc - t_lo) / (t_hi - t_lo).max(1.0)).clamp(0.0, 1.0) as f32;
+        let c = ColormapKind::Inferno.sample(0.10 + 0.88 * f);
+        let fill = Color32::from_rgb(
+            (c[0] * 255.0) as u8,
+            (c[1] * 255.0) as u8,
+            (c[2] * 255.0) as u8,
+        );
+        let x = rect.left() + ci as f32 * (cw + gap);
+        let cell = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(cw, rect.height()));
+        p.rect_filled(cell, 4.0, fill);
+        let runaway = tc >= 180.0;
+        p.rect_stroke(
+            cell,
+            4.0,
+            Stroke::new(
+                if runaway { 2.0 } else { 1.0 },
+                if runaway {
+                    theme::DANGER
+                } else {
+                    Color32::from_rgb(60, 72, 96)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let txt_col = if f > 0.55 {
+            Color32::from_rgb(20, 16, 12)
+        } else {
+            Color32::WHITE
+        };
+        p.text(
+            Pos2::new(cell.center().x, cell.top() + 4.0),
+            egui::Align2::CENTER_TOP,
+            format!("C{}", ci + 1),
+            egui::FontId::proportional(10.0),
+            txt_col,
+        );
+        p.text(
+            Pos2::new(cell.center().x, cell.bottom() - 4.0),
+            egui::Align2::CENTER_BOTTOM,
+            format!("{tc:.0}°C"),
+            egui::FontId::monospace(10.0),
+            txt_col,
+        );
+    }
 }
 
 fn draw_pareto_scatter(ui: &mut Ui, res: &ParetoOptResult) {

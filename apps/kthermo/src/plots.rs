@@ -184,7 +184,11 @@ pub fn draw_cycle_diagram(ui: &mut Ui, cycle: &CycleResult, kind: DiagramKind, l
         let mut t = Vec::new();
         let d0 = y0.floor() as i32;
         let d1 = y1.ceil() as i32;
-        let subs: &[f64] = if d1 - d0 <= 3 { &[1.0, 2.0, 5.0] } else { &[1.0] };
+        let subs: &[f64] = if d1 - d0 <= 3 {
+            &[1.0, 2.0, 5.0]
+        } else {
+            &[1.0]
+        };
         for d in d0..=d1 {
             for m in subs {
                 let v = (m * 10_f64.powi(d)).log10();
@@ -406,13 +410,21 @@ pub fn draw_exergy_bars(ui: &mut Ui, cycle: &CycleResult, lang: Lang) {
 }
 
 /// Draws transient `T_max(t)` and `T_mean(t)` curves (with time/temperature ticks and a legend)
-/// when transient frames exist.
-pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: Lang) {
+/// when transient frames exist, plus an optional probe `T(t)` series (`probe_c`, one value per
+/// frame) and a playback cursor at `cursor_t`. Clicking / dragging on the plot returns the
+/// simulated time to scrub to.
+pub fn draw_transient_curve(
+    ui: &mut Ui,
+    frames: &[TransientStepRecord],
+    lang: Lang,
+    cursor_t: Option<f64>,
+    probe_c: Option<&[f64]>,
+) -> Option<f64> {
     if frames.len() < 2 {
-        return;
+        return None;
     }
     let desired = Vec2::new(ui.available_width().max(180.0), 150.0);
-    let (resp, painter) = ui.allocate_painter(desired, Sense::hover());
+    let (resp, painter) = ui.allocate_painter(desired, Sense::click_and_drag());
     let r = resp.rect;
     painter.rect_filled(r, 6.0, Color32::from_rgb(14, 18, 28));
     painter.rect_stroke(
@@ -426,7 +438,7 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
         Pos2::new(r.right() - 10.0, r.bottom() - 20.0),
     );
     if plot.width() < 30.0 || plot.height() < 30.0 {
-        return;
+        return None;
     }
     let t_end = frames
         .last()
@@ -444,8 +456,16 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
         .filter_map(|f| finite_c(f.t_max_k))
         .fold(f64::NEG_INFINITY, f64::max);
     if !c_min_raw.is_finite() || !c_max_raw.is_finite() {
-        return;
+        return None;
     }
+    let probe_c = probe_c.filter(|p| p.len() == frames.len());
+    let (c_min_raw, c_max_raw) = probe_c
+        .into_iter()
+        .flatten()
+        .filter(|c| c.is_finite())
+        .fold((c_min_raw, c_max_raw), |(lo, hi), &c| {
+            (lo.min(c), hi.max(c))
+        });
     let pad = ((c_max_raw - c_min_raw) * 0.08).max(0.5);
     let (c_min, c_max) = (c_min_raw - pad, c_max_raw + pad);
 
@@ -464,7 +484,10 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
     let yd = crate::theme::tick_decimals(&yt);
     for &c in &yt {
         let y = map(0.0, c).y;
-        painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], grid);
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            grid,
+        );
         painter.text(
             Pos2::new(plot.left() - 5.0, y),
             Align2::RIGHT_CENTER,
@@ -477,7 +500,10 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
     let xd = crate::theme::tick_decimals(&xt);
     for &t in &xt {
         let x = map(t, c_min).x;
-        painter.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], grid);
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            grid,
+        );
         painter.text(
             Pos2::new(x, plot.bottom() + 3.0),
             Align2::CENTER_TOP,
@@ -499,6 +525,48 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
         .collect();
     painter.add(egui::Shape::line(mean_pts, Stroke::new(1.8, mean_col)));
     painter.add(egui::Shape::line(max_pts, Stroke::new(2.2, max_col)));
+    let probe_col = Color32::from_rgb(134, 239, 172);
+    if let Some(pc) = probe_c {
+        let pts: Vec<Pos2> = frames
+            .iter()
+            .zip(pc)
+            .filter(|(_, c)| c.is_finite())
+            .map(|(f, &c)| map(f.time_s, c))
+            .collect();
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(pts, Stroke::new(1.8, probe_col)));
+        }
+    }
+
+    // Playback cursor (synced with the viewport timeline) + interpolated readouts
+    if let Some(ct) = cursor_t.filter(|t| t.is_finite()) {
+        let ct = ct.clamp(0.0, t_end);
+        let x = map(ct, c_min).x;
+        painter.line_segment(
+            [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+            Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 236, 160, 200)),
+        );
+        let hi_i = frames
+            .partition_point(|f| f.time_s <= ct)
+            .clamp(1, frames.len() - 1);
+        let (fa, fb) = (&frames[hi_i - 1], &frames[hi_i]);
+        let w = ((ct - fa.time_s) / (fb.time_s - fa.time_s).max(1e-9)).clamp(0.0, 1.0);
+        let lerp = |a: f64, b: f64| a + (b - a) * w;
+        let mut dots = vec![
+            (lerp(fa.t_max_k, fb.t_max_k) - 273.15, max_col),
+            (lerp(fa.t_mean_k, fb.t_mean_k) - 273.15, mean_col),
+        ];
+        if let Some(pc) = probe_c {
+            dots.push((lerp(pc[hi_i - 1], pc[hi_i]), probe_col));
+        }
+        for (c, col) in dots {
+            if c.is_finite() {
+                let p = map(ct, c);
+                painter.circle_filled(p, 3.6, col);
+                painter.circle_stroke(p, 3.6, Stroke::new(1.0, Color32::from_rgb(14, 18, 28)));
+            }
+        }
+    }
 
     painter.text(
         Pos2::new(r.left() + 8.0, r.top() + 4.0),
@@ -514,7 +582,11 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
     );
     // Legend
     let mut lx = r.right() - 10.0;
-    for (lbl, col) in [("T_mean", mean_col), ("T_max", max_col)] {
+    let mut legend = vec![("T_mean", mean_col), ("T_max", max_col)];
+    if probe_c.is_some() {
+        legend.insert(0, ("Probe", probe_col));
+    }
+    for (lbl, col) in legend {
         let g = painter.layout_no_wrap(lbl.to_string(), FontId::proportional(10.5), col);
         lx -= g.size().x;
         painter.galley(Pos2::new(lx, r.top() + 5.0), g.clone(), col);
@@ -544,7 +616,7 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
                     [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
                     Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 230, 245, 110)),
                 );
-                resp.on_hover_text(format!(
+                resp.clone().on_hover_text(format!(
                     "t = {:.1} s\nT_max = {:.2} °C\nT_mean = {:.2} °C",
                     f.time_s,
                     f.t_max_k - 273.15,
@@ -553,6 +625,112 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
             }
         }
     }
+
+    // Click / drag to scrub the playback timeline
+    if resp.clicked() || resp.dragged() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let fx = ((p.x - plot.left()) / plot.width()).clamp(0.0, 1.0) as f64;
+            return Some(fx * t_end);
+        }
+    }
+    None
+}
+
+/// Compact horizontal legend for magnitude-colored flow overlays (CFD speed, heat-flux magnitude,
+/// glyph plane). Drawn bottom-left inside the 3D viewport, stacked by `slot`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_flow_legend(
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    bottom_pad: f32,
+    slot: usize,
+    title: &str,
+    range: (f32, f32),
+    unit: &str,
+    color_fn: fn(f32) -> [f32; 3],
+) {
+    let (min_val, max_val) = range;
+    if !max_val.is_finite() || !min_val.is_finite() || max_val <= min_val {
+        return;
+    }
+    let w = (viewport_rect.width() * 0.26).clamp(150.0, 230.0);
+    let h = 40.0;
+    let x0 = viewport_rect.left() + 12.0;
+    let y0 = viewport_rect.bottom() - 12.0 - bottom_pad - (slot as f32 + 1.0) * (h + 6.0);
+    let panel = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(w, h));
+    painter.rect_filled(panel, 6.0, Color32::from_rgba_unmultiplied(10, 14, 22, 205));
+    painter.rect_stroke(
+        panel,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 86, 112, 160)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(panel.left() + 8.0, panel.top() + 4.0),
+        Align2::LEFT_TOP,
+        format!("{title} [{unit}]"),
+        FontId::proportional(10.5),
+        Color32::from_rgb(200, 212, 230),
+    );
+    let bar = Rect::from_min_max(
+        Pos2::new(panel.left() + 8.0, panel.top() + 19.0),
+        Pos2::new(panel.right() - 8.0, panel.top() + 27.0),
+    );
+    let mut mesh = egui::Mesh::default();
+    let steps = 32;
+    for i in 0..=steps {
+        let f = i as f32 / steps as f32;
+        let c = color_fn(f);
+        let col = Color32::from_rgb(
+            (c[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0) as u8,
+        );
+        let x = bar.left() + f * bar.width();
+        mesh.colored_vertex(Pos2::new(x, bar.top()), col);
+        mesh.colored_vertex(Pos2::new(x, bar.bottom()), col);
+        if i > 0 {
+            let b = (i as u32) * 2;
+            mesh.add_triangle(b - 2, b - 1, b);
+            mesh.add_triangle(b - 1, b + 1, b);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    let fmt = |v: f32| {
+        if v.abs() >= 1.0e3 {
+            crate::theme::format_compact(v)
+        } else if v.abs() >= 10.0 {
+            format!("{v:.0}")
+        } else {
+            format!("{v:.2}")
+        }
+    };
+    let tick_col = Color32::from_rgb(150, 164, 188);
+    painter.text(
+        Pos2::new(bar.left(), bar.bottom() + 1.0),
+        Align2::LEFT_TOP,
+        if min_val == 0.0 {
+            "0".to_string()
+        } else {
+            fmt(min_val)
+        },
+        FontId::monospace(9.5),
+        tick_col,
+    );
+    painter.text(
+        Pos2::new(bar.center().x, bar.bottom() + 1.0),
+        Align2::CENTER_TOP,
+        fmt(0.5 * (min_val + max_val)),
+        FontId::monospace(9.5),
+        tick_col,
+    );
+    painter.text(
+        Pos2::new(bar.right(), bar.bottom() + 1.0),
+        Align2::RIGHT_TOP,
+        fmt(max_val),
+        FontId::monospace(9.5),
+        tick_col,
+    );
 }
 
 /// Draws a vertical scientific colorbar legend on top of the 3D viewport: smooth GPU-gradient bar,
@@ -593,7 +771,10 @@ pub fn draw_colorbar_overlay(
     let max_label_w = ticks
         .iter()
         .map(|v| fmt(*v))
-        .chain([crate::theme::format_compact(lo), crate::theme::format_compact(hi)])
+        .chain([
+            crate::theme::format_compact(lo),
+            crate::theme::format_compact(hi),
+        ])
         .map(|txt| {
             painter
                 .layout_no_wrap(txt, label_font.clone(), Color32::WHITE)

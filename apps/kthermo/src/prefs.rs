@@ -17,6 +17,9 @@ pub struct UiPrefs {
     pub colormap: ColormapKind,
     pub show_inspector: bool,
     pub tab: WorkspaceTab,
+    /// Global animation playback speed (transient / flow / EV runaway).
+    pub playback_speed: f32,
+    pub playback_loop: bool,
 }
 
 impl Default for UiPrefs {
@@ -28,6 +31,8 @@ impl Default for UiPrefs {
             colormap: ColormapKind::Ironbow,
             show_inspector: true,
             tab: WorkspaceTab::Thermal3D,
+            playback_speed: crate::ui::DEFAULT_PLAYBACK_SPEED,
+            playback_loop: true,
         }
     }
 }
@@ -39,6 +44,10 @@ impl UiPrefs {
             self.ui_scale = 1.0;
         }
         self.ui_scale = self.ui_scale.clamp(0.8, 1.6);
+        if !self.playback_speed.is_finite() {
+            self.playback_speed = crate::ui::DEFAULT_PLAYBACK_SPEED;
+        }
+        self.playback_speed = self.playback_speed.clamp(0.02, 4.0);
         self
     }
 }
@@ -90,6 +99,8 @@ mod tests {
             colormap: ColormapKind::Viridis,
             show_inspector: false,
             tab: WorkspaceTab::Cycles,
+            playback_speed: 0.1,
+            playback_loop: false,
         };
         let json = serde_json::to_string(&p).unwrap();
         let back: UiPrefs = serde_json::from_str::<UiPrefs>(&json).unwrap().sanitized();
@@ -99,5 +110,7 @@ mod tests {
         let partial: UiPrefs = serde_json::from_str(r#"{"lang":"En"}"#).unwrap();
         assert_eq!(partial.ux_level, UxLevel::Beginner);
         assert!(partial.show_inspector);
+        assert_eq!(partial.playback_speed, crate::ui::DEFAULT_PLAYBACK_SPEED);
+        assert_eq!(back.playback_speed, 0.1);
     }
 }

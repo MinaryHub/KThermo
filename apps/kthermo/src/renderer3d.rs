@@ -3,11 +3,15 @@
 //! - Isotherm contour lines directly on 3D surfaces
 //! - Interactive X/Y/Z cross-section slicing plane with two-sided lighting
 //! - Heat-flux 3D vector arrows (`q'' = -k \nabla T`) & reference coordinate grid
+//! - Fragment-shader colormap LUT (smooth gradation), temperature cross-section caps with isotherms
+//! - Movable vector-glyph slice plane (heat flux `-k grad T` / 3D CFD velocity) colored by magnitude
 //! - Offscreen PNG capture (`capture_png_bytes`) for MCP `capture_thermal_viewport` and headless tests!
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
+
+use std::cell::{Cell, RefCell};
 
 use kthermo_core::solver3d::ThermalSolution3D;
 use kthermo_core::ColormapKind;
@@ -47,7 +51,7 @@ pub struct LineVertex {
 /// Interactive 3D flow visualization style controls (density, thickness, speed, particles, pulses).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlowVizSettings {
-    /// Streamline density multiplier (`0.35..=1.50`, default `1.0`).
+    /// Streamline density multiplier (`0.35..=FLOW_DENSITY_MAX`, default `1.5`).
     pub density: f32,
     /// Streamtube, dart, and particle thickness scale (`0.45..=2.20`, default `1.0`).
     pub thickness: f32,
@@ -57,27 +61,89 @@ pub struct FlowVizSettings {
     pub show_particles: bool,
     /// Render animated luminous comet pulses traveling along streamtubes.
     pub show_pulses: bool,
+    /// Color streamlines & particles by local speed / heat-flux magnitude (with a legend) instead
+    /// of the artistic temperature-tinted palette.
+    pub color_by_magnitude: bool,
 }
+
+/// Upper bound of the streamline density slider (fraction of the solver's streamline pool x 3).
+pub const FLOW_DENSITY_MAX: f32 = 3.0;
+/// Total streamtube node budget per flow kind (level-of-detail cap for dense streamline webs).
+const FLOW_NODE_BUDGET: usize = 26_000;
 
 impl Default for FlowVizSettings {
     fn default() -> Self {
         Self {
-            density: 1.0,
+            density: 1.5,
             thickness: 1.0,
             speed: 1.0,
             show_particles: true,
             show_pulses: true,
+            color_by_magnitude: true,
         }
     }
 }
 
 impl FlowVizSettings {
     pub fn is_default(&self) -> bool {
-        (self.density - 1.0).abs() < 0.01
+        (self.density - 1.5).abs() < 0.01
             && (self.thickness - 1.0).abs() < 0.01
             && (self.speed - 1.0).abs() < 0.01
             && self.show_particles
             && self.show_pulses
+            && self.color_by_magnitude
+    }
+
+    /// Fraction of the streamline pool to draw for the current density.
+    fn keep_frac(&self) -> f32 {
+        (self.density.clamp(0.35, FLOW_DENSITY_MAX) / FLOW_DENSITY_MAX).clamp(0.12, 1.0)
+    }
+}
+
+/// Flow-speed palette (Viridis lifted off black so slow flow stays visible on the dark backdrop).
+pub fn flow_speed_color(frac: f32) -> [f32; 3] {
+    ColormapKind::Viridis.sample(0.10 + 0.90 * frac.clamp(0.0, 1.0))
+}
+
+/// Heat-flux magnitude palette (Inferno lifted off black).
+pub fn flux_mag_color(frac: f32) -> [f32; 3] {
+    ColormapKind::Inferno.sample(0.22 + 0.76 * frac.clamp(0.0, 1.0))
+}
+
+/// Which vector field the glyph slice plane samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphField {
+    /// Conduction heat flux `q'' = -k grad T` inside solids [W/m^2].
+    HeatFlux,
+    /// 3D Navier-Stokes fluid velocity [m/s] (needs a 3D CFD result).
+    Velocity,
+}
+
+/// Movable vector-glyph slice plane settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphSliceSettings {
+    pub enabled: bool,
+    pub field: GlyphField,
+    /// Plane normal axis (`SliceAxis::None` is treated as Z).
+    pub axis: SliceAxis,
+    /// Plane position along `axis` as a fraction of the domain (`0..=1`).
+    pub frac: f32,
+    /// Glyph count along the longer in-plane axis (`8..=56`).
+    pub resolution: u32,
+    /// Arrow length / thickness scale (`0.4..=2.5`).
+    pub scale: f32,
+}
+
+impl Default for GlyphSliceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            field: GlyphField::HeatFlux,
+            axis: SliceAxis::Z,
+            frac: 0.5,
+            resolution: 24,
+            scale: 1.0,
+        }
     }
 }
 
@@ -104,7 +170,9 @@ pub struct ParticleVertex {
     pub kind: f32,
 }
 
-const MAX_PARTICLE_VERTS: usize = 24_576;
+const MAX_PARTICLE_VERTS: usize = 65_536;
+/// Resolution of the fragment-shader colormap lookup texture.
+const LUT_SIZE: u32 = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -221,6 +289,9 @@ pub struct PickedSurfacePoint {
     pub temp_c: f32,
     pub flux_w_m2: f32,
     pub stress_mpa: f32,
+    /// Hit triangle vertex indices + barycentric weights (probe `T(t)` over transient frames).
+    pub tri: [u32; 3],
+    pub bary: [f32; 3],
 }
 
 /// Performs exact Möller–Trumbore ray-triangle intersection against `sol.combined_mesh`
@@ -327,6 +398,8 @@ pub fn pick_surface_point_ex(
                 temp_c: interp(temps) - 273.15,
                 flux_w_m2: interp(&sol.vertex_flux_w_m2),
                 stress_mpa: interp(&sol.vertex_stress_mpa),
+                tri: [i0, i1, i2],
+                bary: [w0, u, v],
             });
         }
     }
@@ -430,6 +503,10 @@ struct Globals {
 
 @group(0) @binding(0)
 var<uniform> u_globals: Globals;
+@group(0) @binding(1)
+var lut_tex: texture_2d<f32>;
+@group(0) @binding(2)
+var lut_samp: sampler;
 
 struct BgOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -515,14 +592,24 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     // Cool rim light separates silhouettes from the dark backdrop
     let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
 
-    // Linearize vertex sRGB color so hardware Rgba8UnormSrgb encodes once accurately
-    let base_lin = pow(clamp(in.color, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    // scalar_norm >= 0: sample the colormap LUT per fragment (smooth gradation across large
+    // triangles); < 0: vertex-colored mesh (A/B diff, isosurface) encoded as `-s - 1`.
+    var base_srgb = in.color;
+    var s_iso = in.scalar_norm;
+    if in.scalar_norm >= 0.0 {
+        let u = (clamp(in.scalar_norm, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
+        base_srgb = textureSampleLevel(lut_tex, lut_samp, vec2<f32>(u, 0.5), 0.0).rgb;
+    } else {
+        s_iso = -in.scalar_norm - 1.0;
+    }
+    // Linearize sRGB color so hardware Rgba8UnormSrgb encodes once accurately
+    let base_lin = pow(clamp(base_srgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     var lit = base_lin * shade + vec3<f32>(spec) + vec3<f32>(0.30, 0.42, 0.62) * (rim * 0.10);
 
     // Crisp anti-aliased isotherm contour lines
     if u_globals.params.y > 0.5 {
         let bands = max(u_globals.params.z, 4.0);
-        let scaled = in.scalar_norm * bands;
+        let scaled = s_iso * bands;
         let dist = abs(fract(scaled + 0.5) - 0.5);
         let fw = max(fwidth(scaled), 0.002);
         let line_alpha = 1.0 - smoothstep(0.0, fw * 1.35, dist);
@@ -592,7 +679,9 @@ fn vs_flow(in: FlowIn) -> FlowOut {
 }
 
 fn eval_flow_color(in: FlowOut, ghost_scale: f32) -> vec4<f32> {
-    if u_globals.params.x > 0.5 {
+    // flow_uv.y >= 2.0 marks static vector glyphs: no pulses and never clipped by the slice plane
+    let is_static = in.flow_uv.y >= 2.0;
+    if u_globals.params.x > 0.5 && !is_static {
         let d = dot(in.world_pos, u_globals.clip_plane.xyz);
         if d > u_globals.clip_plane.w {
             discard;
@@ -613,7 +702,7 @@ fn eval_flow_color(in: FlowOut, ghost_scale: f32) -> vec4<f32> {
     // Animated traveling luminous comet pulses with golden-ratio per-streamline staggered phase
     // `flow_uv.y` packs `kind` (0.0=CFD, 1.0=HeatFlux) + `phase_offset` in [0.0..0.48].
     let s = clamp(in.flow_uv.x, 0.0, 1.0);
-    let is_flux = in.flow_uv.y >= 0.5;
+    let is_flux = in.flow_uv.y >= 0.5 && !is_static;
     let phase_off = fract(in.flow_uv.y * 2.0);
     let anim_t = u_globals.flow_params.x;
     let freq = max(u_globals.flow_params.w, 1.0);
@@ -621,7 +710,7 @@ fn eval_flow_color(in: FlowOut, ghost_scale: f32) -> vec4<f32> {
     let phase = fract(s * freq - anim_t * speed + phase_off);
     let trail = pow(smoothstep(0.18, 0.96, phase), 1.8);
     let head = pow(phase, 13.0);
-    let pulse = (0.30 * trail + 1.25 * head) * u_globals.flow_params.z;
+    let pulse = (0.30 * trail + 1.25 * head) * u_globals.flow_params.z * select(1.0, 0.0, is_static);
 
     let pulse_tint = select(
         vec3<f32>(0.72, 0.97, 1.0),
@@ -726,6 +815,9 @@ fn fs_particle_ghost(in: ParticleOut) -> @location(0) vec4<f32> {
 #[derive(Clone)]
 struct CachedFlowCurve {
     nodes: Vec<StreamNode>,
+    /// Normalized time-of-flight `0..=1` per node (`int ds / |u|`): particles accelerate through
+    /// fast channels and linger in slow recirculation instead of moving at constant arc speed.
+    time_norm: Vec<f32>,
     total_len: f32,
     speed_scale: f32,
     phase_offset: f32,
@@ -771,6 +863,32 @@ pub struct ThermalRenderer3D {
     pub flow_style: FlowVizSettings,
     pub scene_bounds: ([f32; 3], [f32; 3]),
     pub scalar_range: (f32, f32),
+    /// Blend factor `0..1` between `transient_frame` and the next frame (smooth slow-motion playback).
+    pub transient_alpha: f32,
+    /// Number of isotherm contour bands drawn across the color range.
+    pub isotherm_bands: f32,
+    /// Max heat-flux magnitude of the drawn heat-flow streamlines [W/m^2] (legend range).
+    pub flux_mag_max: Option<f32>,
+    /// Fluid speed range `(min, max)` of the drawn CFD streamlines [m/s] (legend range).
+    pub cfd_speed_range: Option<(f32, f32)>,
+    /// Field and max magnitude of the glyph slice plane (legend range).
+    pub glyph_legend: Option<(GlyphField, f32)>,
+    /// `true` while the CFD tube buffers hold 3D Navier-Stokes streamlines (not channel CFD).
+    pub cfd3d_active: bool,
+    lut_texture: wgpu::Texture,
+    /// Colormap the mesh scalars were last mapped with (drives the LUT texture).
+    current_colormap: ColormapKind,
+    lut_uploaded: Cell<Option<ColormapKind>>,
+    vert_scratch: Vec<ThermalVertex>,
+    particle_scratch: RefCell<Vec<ParticleVertex>>,
+    cap_vbuf: Option<wgpu::Buffer>,
+    cap_ibuf: Option<wgpu::Buffer>,
+    cap_icount: u32,
+    glyph_vbuf: Option<wgpu::Buffer>,
+    glyph_ibuf: Option<wgpu::Buffer>,
+    glyph_icount: u32,
+    glyph_line_buf: Option<wgpu::Buffer>,
+    glyph_line_count: u32,
 }
 
 pub struct OffscreenViewport {
@@ -982,16 +1100,60 @@ impl ThermalRenderer3D {
 
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kthermo globals layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        // 256-entry colormap lookup texture: the mesh shader samples it per fragment so color
+        // gradation stays smooth across large triangles (no RGB interpolation banding).
+        let lut_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kthermo colormap lut"),
+            size: wgpu::Extent3d {
+                width: LUT_SIZE,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let lut_view = lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let lut_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("kthermo colormap lut sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1009,10 +1171,20 @@ impl ThermalRenderer3D {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kthermo globals bg"),
             layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&lut_sampler),
+                },
+            ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1423,7 +1595,63 @@ impl ThermalRenderer3D {
             flow_style: FlowVizSettings::default(),
             scene_bounds: ([-0.05; 3], [0.05; 3]),
             scalar_range: (25.0, 75.0),
+            transient_alpha: 0.0,
+            isotherm_bands: 14.0,
+            flux_mag_max: None,
+            cfd_speed_range: None,
+            glyph_legend: None,
+            cfd3d_active: false,
+            lut_texture,
+            current_colormap: ColormapKind::Ironbow,
+            lut_uploaded: Cell::new(None),
+            vert_scratch: Vec::new(),
+            particle_scratch: RefCell::new(Vec::with_capacity(8192)),
+            cap_vbuf: None,
+            cap_ibuf: None,
+            cap_icount: 0,
+            glyph_vbuf: None,
+            glyph_ibuf: None,
+            glyph_icount: 0,
+            glyph_line_buf: None,
+            glyph_line_count: 0,
         }
+    }
+
+    /// Uploads the colormap lookup texture when the mapped colormap changed.
+    fn ensure_lut(&self, queue: &wgpu::Queue) {
+        if self.lut_uploaded.get() == Some(self.current_colormap) {
+            return;
+        }
+        let mut texels = Vec::with_capacity((LUT_SIZE * 4) as usize);
+        for i in 0..LUT_SIZE {
+            let c = self
+                .current_colormap
+                .sample(i as f32 / (LUT_SIZE - 1) as f32);
+            for ch in c {
+                texels.push((ch.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            texels.push(255);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.lut_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &texels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(LUT_SIZE * 4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: LUT_SIZE,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.lut_uploaded.set(Some(self.current_colormap));
     }
 
     pub fn upload_solution(
@@ -1458,7 +1686,8 @@ impl ThermalRenderer3D {
     }
 
     /// Maps the selected scalar field (temperature / heat flux / stress, optionally at a transient
-    /// frame) to colormapped vertices and updates `scalar_range` for the legend.
+    /// frame blended with the next one by `transient_alpha`) to colormapped vertices in
+    /// `vert_scratch` (reused across frames) and updates `scalar_range` for the legend.
     fn build_colored_vertices(
         &mut self,
         sol: &ThermalSolution3D,
@@ -1467,22 +1696,43 @@ impl ThermalRenderer3D {
         field_mode: FieldMode3D,
         transient_frame: Option<usize>,
         manual_range: Option<(f32, f32)>,
-    ) -> Vec<ThermalVertex> {
-        let scalars: &[f32];
-        let celsius: Vec<f32>;
-        match field_mode {
-            FieldMode3D::Temperature => {
-                let src = transient_frame
-                    .and_then(|idx| sol.transient_frames.get(idx))
-                    .map(|fi| fi.vertex_temps_k.as_slice())
-                    .unwrap_or(sol.vertex_temps_k.as_slice());
-                celsius = src.iter().map(|&k| k - 273.15).collect();
-                scalars = &celsius;
-            }
-            FieldMode3D::HeatFlux => scalars = &sol.vertex_flux_w_m2,
-            FieldMode3D::ThermalStress => scalars = &sol.vertex_stress_mpa,
-            FieldMode3D::DeltaT => scalars = &[],
-        }
+    ) {
+        self.current_colormap = colormap;
+        let alpha = self.transient_alpha.clamp(0.0, 1.0);
+        let (temps_a, temps_b): (&[f32], Option<&[f32]>) =
+            match transient_frame.and_then(|idx| sol.transient_frames.get(idx).map(|f| (idx, f))) {
+                Some((idx, fa)) => {
+                    let next = (alpha > 1e-4)
+                        .then(|| sol.transient_frames.get(idx + 1))
+                        .flatten()
+                        .map(|fb| fb.vertex_temps_k.as_slice())
+                        .filter(|b| b.len() == fa.vertex_temps_k.len());
+                    (fa.vertex_temps_k.as_slice(), next)
+                }
+                None => (sol.vertex_temps_k.as_slice(), None),
+            };
+        let n_vals = match field_mode {
+            FieldMode3D::Temperature => temps_a.len(),
+            FieldMode3D::HeatFlux => sol.vertex_flux_w_m2.len(),
+            FieldMode3D::ThermalStress => sol.vertex_stress_mpa.len(),
+            FieldMode3D::DeltaT => 0,
+        };
+        let scalar_at = |i: usize| -> Option<f32> {
+            let v = match field_mode {
+                FieldMode3D::Temperature => {
+                    let a = *temps_a.get(i)?;
+                    let k = match temps_b.and_then(|b| b.get(i)) {
+                        Some(&b) => a + (b - a) * alpha,
+                        None => a,
+                    };
+                    k - 273.15
+                }
+                FieldMode3D::HeatFlux => *sol.vertex_flux_w_m2.get(i)?,
+                FieldMode3D::ThermalStress => *sol.vertex_stress_mpa.get(i)?,
+                FieldMode3D::DeltaT => return None,
+            };
+            v.is_finite().then_some(v)
+        };
 
         // Keep color legend fixed across the full transient range during animation playback
         let (s_min, s_max) = if let Some((mlo, mhi)) = manual_range {
@@ -1504,10 +1754,8 @@ impl ThermalRenderer3D {
             (g_min, g_max)
         } else {
             // NaN-safe min/max (fluid/void samples are skipped)
-            scalars
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
+            (0..n_vals)
+                .filter_map(scalar_at)
                 .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
                     (lo.min(v), hi.max(v))
                 })
@@ -1524,21 +1772,20 @@ impl ThermalRenderer3D {
         self.scalar_range = (lo, hi);
         let span = (hi - lo).max(1e-4);
 
-        mesh.positions
-            .iter()
-            .enumerate()
-            .map(|(i, &pos)| {
-                let nrm = mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
-                let val = scalars.get(i).copied().filter(|v| v.is_finite()).unwrap_or(lo);
-                let norm = ((val - lo) / span).clamp(0.0, 1.0);
-                ThermalVertex {
-                    pos,
-                    normal: nrm,
-                    color: colormap.sample(norm),
-                    scalar_norm: norm,
-                }
-            })
-            .collect()
+        let mut out = std::mem::take(&mut self.vert_scratch);
+        out.clear();
+        out.extend(mesh.positions.iter().enumerate().map(|(i, &pos)| {
+            let nrm = mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+            let val = scalar_at(i).unwrap_or(lo);
+            let norm = ((val - lo) / span).clamp(0.0, 1.0);
+            ThermalVertex {
+                pos,
+                normal: nrm,
+                color: colormap.sample(norm),
+                scalar_norm: norm,
+            }
+        }));
+        self.vert_scratch = out;
     }
 
     /// Fast path for colormap / field-mode / transient-frame changes: rewrites only the colors of the
@@ -1562,7 +1809,7 @@ impl ThermalRenderer3D {
         if mesh.positions.len() != self.mesh_vertex_count || self.vertex_buf.is_none() {
             return false;
         }
-        let verts = self.build_colored_vertices(
+        self.build_colored_vertices(
             sol,
             mesh,
             colormap,
@@ -1571,7 +1818,7 @@ impl ThermalRenderer3D {
             manual_range,
         );
         if let Some(vbuf) = &self.vertex_buf {
-            queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&verts));
+            queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&self.vert_scratch));
         }
         true
     }
@@ -1591,7 +1838,7 @@ impl ThermalRenderer3D {
         let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
         self.scene_bounds = (sol.grid_min, sol.grid_max);
 
-        let verts = self.build_colored_vertices(
+        self.build_colored_vertices(
             sol,
             mesh,
             colormap,
@@ -1599,6 +1846,7 @@ impl ThermalRenderer3D {
             transient_frame,
             manual_range,
         );
+        let verts = &self.vert_scratch;
 
         let flat_indices: Vec<u32> = mesh.indices.iter().flatten().copied().collect();
         self.index_count = flat_indices.len() as u32;
@@ -1606,7 +1854,7 @@ impl ThermalRenderer3D {
             self.vertex_buf = Some(
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("kthermo mesh vbuf"),
-                    contents: bytemuck::cast_slice(&verts),
+                    contents: bytemuck::cast_slice(verts),
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 }),
             );
@@ -1725,7 +1973,7 @@ impl ThermalRenderer3D {
     }
 
     /// Rebuilds 3D heat-flux & CFD streamtube GPU buffers + cached advection curves instantaneously
-    /// when flow density or thickness controls change (zero 3D solver re-run required).
+    /// when flow density, thickness or color controls change (zero 3D solver re-run required).
     pub fn rebuild_flow_geometry(
         &mut self,
         device: &wgpu::Device,
@@ -1738,79 +1986,77 @@ impl ThermalRenderer3D {
         let ext = (mx - mn).max_element().max(0.04) * 0.85;
         self.flow_ext = ext;
 
-        let density = style.density.clamp(0.35, 1.50);
         let thickness = style.thickness.clamp(0.45, 2.20);
-        // Pool holds up to ~1.5x streamlines, so `density / 1.5` maps 1.0 -> ~68% airy default, 1.5 -> 100% rich web!
-        let keep_frac = (density / 1.50).clamp(0.20, 1.0);
+        let keep_frac = style.keep_frac();
+        let by_mag = style.color_by_magnitude;
 
         // 1. Delicate 3D Shaded Heat-Flux Streamtubes + Cached Curves for Particle Advection
         let mut flux_verts: Vec<FlowVertex> = Vec::new();
         let mut flux_indices: Vec<u32> = Vec::new();
         self.cached_flux_curves.clear();
-        let base_flux_r = (ext * 0.0029 * thickness).max(0.00010);
+        self.flux_mag_max = None;
+        let base_flux_r = (ext * 0.0026 * thickness).max(0.00010);
         if !sol.flux_streamlines.is_empty() {
             let max_q = sol
                 .flux_streamlines
                 .iter()
                 .flat_map(|s| s.points.iter().map(|p| p.flux_w_m2))
+                .filter(|q| q.is_finite())
                 .fold(1.0_f32, f32::max);
+            self.flux_mag_max = Some(max_q);
             let t_lo = sol.t_min_k as f32;
             let t_span = (sol.t_max_k - sol.t_min_k).abs().max(1.0) as f32;
             // Heat-flux seeds are already Poisson-ordered, so taking the top `want` preserves uniform 3D spacing!
-            let want = ((sol.flux_streamlines.len() as f32 * keep_frac).round() as usize)
-                .clamp(4, sol.flux_streamlines.len());
+            let want = ((sol.flux_streamlines.len() as f32 * keep_frac).round() as usize).clamp(
+                4.min(sol.flux_streamlines.len()),
+                sol.flux_streamlines.len(),
+            );
+            let max_nodes = (FLOW_NODE_BUDGET / want.max(1)).clamp(40, 260);
 
             for (sl_idx, sl) in sol.flux_streamlines.iter().take(want).enumerate() {
-                let mut q_mean = 0.0_f32;
                 let raw: Vec<StreamNode> = sl
                     .points
                     .iter()
                     .map(|pt| {
                         let tf = ((pt.temp_k - t_lo) / t_span).clamp(0.0, 1.0);
                         let qf = (pt.flux_w_m2 / max_q).clamp(0.0, 1.0).sqrt();
-                        q_mean += qf;
-                        let color = heat_flux_color(tf, qf);
-                        let radius = base_flux_r * (0.64 + 0.54 * qf);
+                        let color = if by_mag {
+                            let c = flux_mag_color(qf);
+                            [c[0], c[1], c[2], 0.92]
+                        } else {
+                            heat_flux_color(tf, qf)
+                        };
                         StreamNode {
                             pos: Vec3::from_array(pt.pos),
-                            radius,
+                            radius: base_flux_r * (0.64 + 0.54 * qf),
                             color,
                             arc_norm: pt.arc_norm,
+                            mag: qf,
                         }
                     })
                     .collect();
-                q_mean /= sl.points.len().max(1) as f32;
-                let smooth = chaikin_smooth_nodes(&raw, 3);
-                let total_len = polyline_length(&smooth);
-                let stations: &[f32] = if total_len < ext * 0.24 {
-                    &[0.56]
-                } else if total_len < ext * 0.56 {
-                    &[0.34, 0.72]
-                } else {
-                    &[0.22, 0.54, 0.84]
-                };
                 let phase_off = (sl_idx as f32 * 0.618_034).fract();
-                let phase_pack = 1.0 + phase_off * 0.48;
-                append_streamtube(
-                    &smooth,
-                    phase_pack,
-                    stations,
+                if let Some(curve) = extrude_flow_curve(
+                    raw,
+                    1.0 + phase_off * 0.48,
+                    phase_off,
+                    ext,
+                    [0.24, 0.56],
+                    max_nodes,
                     &mut flux_verts,
                     &mut flux_indices,
-                );
-                self.cached_flux_curves.push(CachedFlowCurve {
-                    nodes: smooth,
-                    total_len,
-                    speed_scale: 0.65 + 0.85 * q_mean,
-                    phase_offset: phase_off,
-                });
+                ) {
+                    self.cached_flux_curves.push(curve);
+                }
             }
         } else {
             let max_q = sol
                 .flux_vectors
                 .iter()
                 .map(|(_, q)| Vec3::from_array(*q).length())
+                .filter(|q| q.is_finite())
                 .fold(1.0_f32, f32::max);
+            self.flux_mag_max = (!sol.flux_vectors.is_empty()).then_some(max_q);
             let arrow_scale = ext * 0.14;
             for (idx, &(orig, q)) in sol.flux_vectors.iter().enumerate() {
                 let qv = Vec3::from_array(q);
@@ -1819,24 +2065,35 @@ impl ThermalRenderer3D {
                 if let Some(dir) = qv.try_normalize() {
                     let p0 = Vec3::from_array(orig);
                     let p1 = p0 + dir * len;
+                    let col = |tf: f32| {
+                        if by_mag {
+                            let c = flux_mag_color(qf);
+                            [c[0], c[1], c[2], 0.92]
+                        } else {
+                            heat_flux_color(tf, qf)
+                        }
+                    };
                     let nodes = vec![
                         StreamNode {
                             pos: p0,
                             radius: base_flux_r * 0.85,
-                            color: heat_flux_color(0.95, qf),
+                            color: col(0.95),
                             arc_norm: 0.0,
+                            mag: qf,
                         },
                         StreamNode {
                             pos: p0.lerp(p1, 0.5),
                             radius: base_flux_r * 1.0,
-                            color: heat_flux_color(0.55, qf),
+                            color: col(0.55),
                             arc_norm: 0.5,
+                            mag: qf,
                         },
                         StreamNode {
                             pos: p1,
                             radius: base_flux_r * 0.75,
-                            color: heat_flux_color(0.15, qf),
+                            color: col(0.15),
                             arc_norm: 1.0,
+                            mag: qf,
                         },
                     ];
                     let phase_pack = 1.0 + ((idx as f32 * 0.618_034).fract() * 0.48);
@@ -1851,83 +2108,72 @@ impl ThermalRenderer3D {
             }
         }
         self.flux_tube_icount = flux_indices.len() as u32;
-        if !flux_indices.is_empty() {
-            self.flux_tube_vbuf = Some(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo flux streamtube verts"),
-                    contents: bytemuck::cast_slice(&flux_verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                },
-            ));
-            self.flux_tube_ibuf = Some(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo flux streamtube indices"),
-                    contents: bytemuck::cast_slice(&flux_indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                },
-            ));
-        } else {
-            self.flux_tube_vbuf = None;
-            self.flux_tube_ibuf = None;
-        }
+        (self.flux_tube_vbuf, self.flux_tube_ibuf) = upload_flow_buffers(
+            device,
+            "kthermo flux streamtube",
+            &flux_verts,
+            &flux_indices,
+        );
 
         // 2. Delicate 3D Shaded CFD Fluid Streamtubes + Cached Curves for Particle Advection
         let mut cfd_verts: Vec<FlowVertex> = Vec::new();
         let mut cfd_indices: Vec<u32> = Vec::new();
         self.cached_cfd_curves.clear();
-        let base_cfd_r = (ext * 0.0028 * thickness).max(0.00010);
+        self.cfd_speed_range = None;
+        self.cfd3d_active = false;
+        let base_cfd_r = (ext * 0.0025 * thickness).max(0.00010);
         if let Some(ref cfd) = sol.cfd_result {
             let max_u = cfd.max_velocity_m_s.max(0.1) as f32;
+            // Color by speed over the actual [min, max] range so channel acceleration stands out
+            let (c_lo, c_hi) = speed_color_range(
+                cfd.streamlines
+                    .iter()
+                    .flat_map(|s| s.points.iter().map(|p| p.speed_m_s)),
+                max_u,
+            );
+            self.cfd_speed_range = Some((c_lo, c_hi));
             let t_in = cfd.t_inlet_k as f32;
             let dt_span = (cfd.t_outlet_k - cfd.t_inlet_k).abs().max(0.5) as f32;
 
             if !cfd.streamlines.is_empty() {
                 let selected = select_evenly_spaced(cfd.streamlines.len(), keep_frac, 6);
+                let max_nodes = (FLOW_NODE_BUDGET / selected.len().max(1)).clamp(40, 260);
                 for (out_idx, sl_idx) in selected.into_iter().enumerate() {
                     let sl = &cfd.streamlines[sl_idx];
-                    let mut u_mean = 0.0_f32;
                     let raw: Vec<StreamNode> = sl
                         .points
                         .iter()
                         .map(|pt| {
                             let tf = ((pt.t_fluid_k - t_in) / dt_span).clamp(0.0, 1.0);
                             let uf = (pt.speed_m_s / max_u).clamp(0.0, 1.0);
-                            u_mean += uf;
-                            let color = cfd_fluid_color(tf, uf);
-                            let radius = base_cfd_r * (0.70 + 0.48 * uf);
+                            let color = if by_mag {
+                                let c = flow_speed_color((pt.speed_m_s - c_lo) / (c_hi - c_lo));
+                                [c[0], c[1], c[2], 0.90]
+                            } else {
+                                cfd_fluid_color(tf, uf)
+                            };
                             StreamNode {
                                 pos: Vec3::from_array(pt.pos),
-                                radius,
+                                radius: base_cfd_r * (0.70 + 0.48 * uf),
                                 color,
                                 arc_norm: pt.arc_norm,
+                                mag: uf,
                             }
                         })
                         .collect();
-                    u_mean /= sl.points.len().max(1) as f32;
-                    let smooth = chaikin_smooth_nodes(&raw, 3);
-                    let total_len = polyline_length(&smooth);
-                    let stations: &[f32] = if total_len < ext * 0.35 {
-                        &[0.52]
-                    } else if total_len < ext * 0.85 {
-                        &[0.32, 0.72]
-                    } else {
-                        &[0.16, 0.50, 0.84]
-                    };
                     let phase_off = (out_idx as f32 * 0.618_034).fract();
-                    let phase_pack = phase_off * 0.48;
-                    append_streamtube(
-                        &smooth,
-                        phase_pack,
-                        stations,
+                    if let Some(curve) = extrude_flow_curve(
+                        raw,
+                        phase_off * 0.48,
+                        phase_off,
+                        ext,
+                        [0.35, 0.85],
+                        max_nodes,
                         &mut cfd_verts,
                         &mut cfd_indices,
-                    );
-                    self.cached_cfd_curves.push(CachedFlowCurve {
-                        nodes: smooth,
-                        total_len,
-                        speed_scale: 0.70 + 0.75 * u_mean,
-                        phase_offset: phase_off,
-                    });
+                    ) {
+                        self.cached_cfd_curves.push(curve);
+                    }
                 }
             } else {
                 let cfd_scale = ext * 0.18;
@@ -1940,19 +2186,26 @@ impl ThermalRenderer3D {
                         let p0 = Vec3::from_array(arrow.origin) - dir * (0.4 * len);
                         let p1 = p0 + dir * len;
                         let tf = ((arrow.t_fluid_k - t_in) / dt_span).clamp(0.0, 1.0);
-                        let col = cfd_fluid_color(tf, uf);
+                        let col = if by_mag {
+                            let c = flow_speed_color((speed - c_lo) / (c_hi - c_lo));
+                            [c[0], c[1], c[2], 0.90]
+                        } else {
+                            cfd_fluid_color(tf, uf)
+                        };
                         let nodes = vec![
                             StreamNode {
                                 pos: p0,
                                 radius: base_cfd_r * 0.8,
                                 color: [col[0], col[1], col[2], 0.72],
                                 arc_norm: 0.0,
+                                mag: uf,
                             },
                             StreamNode {
                                 pos: p1,
                                 radius: base_cfd_r * 0.95,
                                 color: col,
                                 arc_norm: 1.0,
+                                mag: uf,
                             },
                         ];
                         let phase_pack = (idx as f32 * 0.618_034).fract() * 0.48;
@@ -1968,25 +2221,349 @@ impl ThermalRenderer3D {
             }
         }
         self.cfd_tube_icount = cfd_indices.len() as u32;
-        if !cfd_indices.is_empty() {
-            self.cfd_tube_vbuf = Some(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo cfd streamtube verts"),
-                    contents: bytemuck::cast_slice(&cfd_verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                },
-            ));
-            self.cfd_tube_ibuf = Some(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo cfd streamtube indices"),
-                    contents: bytemuck::cast_slice(&cfd_indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                },
-            ));
-        } else {
-            self.cfd_tube_vbuf = None;
-            self.cfd_tube_ibuf = None;
+        (self.cfd_tube_vbuf, self.cfd_tube_ibuf) =
+            upload_flow_buffers(device, "kthermo cfd streamtube", &cfd_verts, &cfd_indices);
+    }
+
+    /// Rebuilds (or clears with `show = false`) the temperature cross-section cap drawn on the clip
+    /// plane: a native-resolution lattice of trilinearly sampled solid temperatures colored through
+    /// the LUT, so isotherm contours continue across the cut face. Call after the mesh colors so
+    /// `scalar_range` matches the legend.
+    pub fn rebuild_slice_cap(
+        &mut self,
+        device: &wgpu::Device,
+        sol: &ThermalSolution3D,
+        axis: SliceAxis,
+        frac: f32,
+        show: bool,
+    ) {
+        self.cap_vbuf = None;
+        self.cap_ibuf = None;
+        self.cap_icount = 0;
+        let a = match axis {
+            SliceAxis::X => 0usize,
+            SliceAxis::Y => 1,
+            SliceAxis::Z => 2,
+            SliceAxis::None => return,
+        };
+        if !show || frac >= 0.999 || sol.grid_temps_k.is_empty() {
+            return;
         }
+        let (mn, mx) = (sol.grid_min, sol.grid_max);
+        let (b, c) = match a {
+            0 => (1usize, 2usize),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        let ext = (mx[a] - mn[a]).abs().max(1e-6);
+        // Same plane as the shader clip test, nudged inside so it is never discarded
+        let w = mn[a] + frac.clamp(0.02, 1.0) * (mx[a] - mn[a]) - ext * 2e-4;
+        let nb = ((mx[b] - mn[b]) / sol.cell_size[b].max(1e-9)).round() as usize;
+        let nc = ((mx[c] - mn[c]) / sol.cell_size[c].max(1e-9)).round() as usize;
+        // Super-sample 2x (capped) so contours on the cut face look smooth
+        let nb = (nb * 2).clamp(2, 320);
+        let nc = (nc * 2).clamp(2, 320);
+        let (lo, hi) = self.scalar_range;
+        let span = (hi - lo).max(1e-4);
+        let mut normal = [0.0_f32; 3];
+        normal[a] = 1.0;
+
+        let mut verts: Vec<ThermalVertex> = Vec::with_capacity((nb + 1) * (nc + 1));
+        let mut valid: Vec<bool> = Vec::with_capacity((nb + 1) * (nc + 1));
+        for jc in 0..=nc {
+            for ib in 0..=nb {
+                let mut p = [0.0_f32; 3];
+                p[a] = w;
+                p[b] = mn[b] + (ib as f32 / nb as f32) * (mx[b] - mn[b]);
+                p[c] = mn[c] + (jc as f32 / nc as f32) * (mx[c] - mn[c]);
+                // Only inside solid cells (nearest cell must be solid) so air gaps between fins
+                // stay open; temperature itself is trilinearly interpolated for smooth contours.
+                let solid = {
+                    let mut g = 0usize;
+                    let mut stride = 1usize;
+                    let mut inside = true;
+                    for k in 0..3 {
+                        let n = sol.dims[k];
+                        let f = ((p[k] - mn[k]) / sol.cell_size[k].max(1e-12)).floor();
+                        if !(f >= 0.0 && (f as usize) < n) {
+                            inside = false;
+                            break;
+                        }
+                        g += f as usize * stride;
+                        stride *= n;
+                    }
+                    inside && sol.grid_temps_k.get(g).is_some_and(|t| t.is_finite())
+                };
+                let t = solid
+                    .then(|| kthermo_core::solver3d::sample_solution_at_point(sol, p))
+                    .flatten()
+                    .map(|k| k as f32 - 273.15)
+                    .filter(|t| t.is_finite());
+                valid.push(t.is_some());
+                let norm = ((t.unwrap_or(lo) - lo) / span).clamp(0.0, 1.0);
+                verts.push(ThermalVertex {
+                    pos: p,
+                    normal,
+                    color: self.current_colormap.sample(norm),
+                    scalar_norm: norm,
+                });
+            }
+        }
+        let row = nb + 1;
+        let mut indices: Vec<u32> = Vec::with_capacity(nb * nc * 6);
+        for jc in 0..nc {
+            for ib in 0..nb {
+                let i00 = jc * row + ib;
+                let i10 = i00 + 1;
+                let i01 = i00 + row;
+                let i11 = i01 + 1;
+                if valid[i00] && valid[i10] && valid[i01] && valid[i11] {
+                    indices.extend_from_slice(&[
+                        i00 as u32, i10 as u32, i11 as u32, i00 as u32, i11 as u32, i01 as u32,
+                    ]);
+                }
+            }
+        }
+        if indices.is_empty() {
+            return;
+        }
+        self.cap_icount = indices.len() as u32;
+        self.cap_vbuf = Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kthermo slice cap vbuf"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+        );
+        self.cap_ibuf = Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kthermo slice cap ibuf"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+        );
+    }
+
+    /// Rebuilds the movable vector-glyph slice plane: a regular lattice of 3D arrows sampled from
+    /// the heat-flux field (`-k grad T`, solids only) or the 3D Navier-Stokes velocity field, sized
+    /// by `sqrt(|v| / max)` and colored by magnitude, plus a thin plane outline.
+    pub fn rebuild_glyph_slice(
+        &mut self,
+        device: &wgpu::Device,
+        sol: &ThermalSolution3D,
+        cfd3d: Option<&kthermo_core::cfd3d::Cfd3DSolution>,
+        settings: GlyphSliceSettings,
+    ) {
+        self.glyph_vbuf = None;
+        self.glyph_ibuf = None;
+        self.glyph_icount = 0;
+        self.glyph_line_buf = None;
+        self.glyph_line_count = 0;
+        self.glyph_legend = None;
+        if !settings.enabled {
+            return;
+        }
+        // Grid geometry + vector data of the selected field (velocity cells are valid where the
+        // fluid moves; heat-flux cells where the solid temperature is defined)
+        type GridGeom = ([usize; 3], [f32; 3], [f32; 3]);
+        let (geom, field, use_velocity): (GridGeom, &[[f32; 3]], bool) =
+            match (settings.field, cfd3d) {
+                (GlyphField::Velocity, Some(c)) if !c.velocity_m_s.is_empty() => (
+                    (c.dims, c.grid_min, c.cell_size),
+                    c.velocity_m_s.as_slice(),
+                    true,
+                ),
+                (GlyphField::HeatFlux, _) if !sol.grid_flux_w_m2.is_empty() => (
+                    (sol.dims, sol.grid_min, sol.cell_size),
+                    sol.grid_flux_w_m2.as_slice(),
+                    false,
+                ),
+                _ => return,
+            };
+        let (dims, gmin, cell) = geom;
+        let is_valid = |g: usize| -> bool {
+            if use_velocity {
+                field
+                    .get(g)
+                    .is_some_and(|v| v[0] != 0.0 || v[1] != 0.0 || v[2] != 0.0)
+            } else {
+                sol.grid_temps_k.get(g).is_some_and(|t| t.is_finite())
+            }
+        };
+        let [nx, ny, nz] = dims;
+        if nx < 2 || ny < 2 || nz < 2 || field.len() < nx * ny * nz {
+            return;
+        }
+        let gmax = [
+            gmin[0] + nx as f32 * cell[0],
+            gmin[1] + ny as f32 * cell[1],
+            gmin[2] + nz as f32 * cell[2],
+        ];
+        let a = match settings.axis {
+            SliceAxis::X => 0usize,
+            SliceAxis::Y => 1,
+            SliceAxis::Z | SliceAxis::None => 2,
+        };
+        let (b, c) = match a {
+            0 => (1usize, 2usize),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        // Trilinear vector sampling over valid cells only
+        let sample = |p: [f32; 3]| -> Option<[f32; 3]> {
+            let f = [
+                (p[0] - gmin[0]) / cell[0] - 0.5,
+                (p[1] - gmin[1]) / cell[1] - 0.5,
+                (p[2] - gmin[2]) / cell[2] - 0.5,
+            ];
+            let n = [nx, ny, nz];
+            let mut i0 = [0usize; 3];
+            let mut t = [0.0_f32; 3];
+            for k in 0..3 {
+                let fk = f[k].clamp(0.0, (n[k] - 1) as f32);
+                i0[k] = (fk.floor() as usize).min(n[k] - 2);
+                t[k] = fk - i0[k] as f32;
+            }
+            let mut acc = [0.0_f32; 3];
+            let mut wsum = 0.0_f32;
+            for dz in 0..2 {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let g = (i0[0] + dx) + (i0[1] + dy) * nx + (i0[2] + dz) * nx * ny;
+                        if !is_valid(g) {
+                            continue;
+                        }
+                        let w = (if dx == 1 { t[0] } else { 1.0 - t[0] })
+                            * (if dy == 1 { t[1] } else { 1.0 - t[1] })
+                            * (if dz == 1 { t[2] } else { 1.0 - t[2] });
+                        let v = field[g];
+                        acc[0] += v[0] * w;
+                        acc[1] += v[1] * w;
+                        acc[2] += v[2] * w;
+                        wsum += w;
+                    }
+                }
+            }
+            (wsum > 0.30).then(|| [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum])
+        };
+
+        let len_b = (gmax[b] - gmin[b]).max(1e-6);
+        let len_c = (gmax[c] - gmin[c]).max(1e-6);
+        let res = settings.resolution.clamp(8, 56) as usize;
+        let (nb, nc) = if len_b >= len_c {
+            (
+                res,
+                ((res as f32 * len_c / len_b).round() as usize).clamp(2, res),
+            )
+        } else {
+            (
+                ((res as f32 * len_b / len_c).round() as usize).clamp(2, res),
+                res,
+            )
+        };
+        let spacing = (len_b / nb as f32).min(len_c / nc as f32);
+        let w = gmin[a] + settings.frac.clamp(0.0, 1.0) * (gmax[a] - gmin[a]);
+
+        let mut samples: Vec<(Vec3, Vec3)> = Vec::with_capacity(nb * nc);
+        let mut max_m = 0.0_f32;
+        for jc in 0..nc {
+            for ib in 0..nb {
+                let mut p = [0.0_f32; 3];
+                p[a] = w;
+                p[b] = gmin[b] + (ib as f32 + 0.5) / nb as f32 * len_b;
+                p[c] = gmin[c] + (jc as f32 + 0.5) / nc as f32 * len_c;
+                if let Some(v) = sample(p) {
+                    let vv = Vec3::from_array(v);
+                    let m = vv.length();
+                    if m.is_finite() && m > 0.0 {
+                        max_m = max_m.max(m);
+                        samples.push((Vec3::from_array(p), vv));
+                    }
+                }
+            }
+        }
+
+        // Plane outline (always drawn so the user sees where the plane is)
+        let corner = |fb: f32, fc: f32| {
+            let mut p = [0.0_f32; 3];
+            p[a] = w;
+            p[b] = gmin[b] + fb * len_b;
+            p[c] = gmin[c] + fc * len_c;
+            LineVertex {
+                pos: p,
+                color: [0.78, 0.86, 1.0, 0.42],
+            }
+        };
+        let cs = [
+            corner(0.0, 0.0),
+            corner(1.0, 0.0),
+            corner(1.0, 1.0),
+            corner(0.0, 1.0),
+        ];
+        let outline = [cs[0], cs[1], cs[1], cs[2], cs[2], cs[3], cs[3], cs[0]];
+        self.glyph_line_count = outline.len() as u32;
+        self.glyph_line_buf = Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kthermo glyph plane outline"),
+                contents: bytemuck::cast_slice(&outline),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+        );
+
+        if samples.is_empty() || max_m <= 0.0 {
+            return;
+        }
+        self.glyph_legend = Some((settings.field, max_m));
+        let scale = settings.scale.clamp(0.4, 2.5);
+        let mut verts: Vec<FlowVertex> = Vec::with_capacity(samples.len() * 40);
+        let mut indices: Vec<u32> = Vec::with_capacity(samples.len() * 140);
+        for (p, v) in samples {
+            let m = v.length();
+            let f = (m / max_m).clamp(0.0, 1.0);
+            if f < 0.01 {
+                continue;
+            }
+            let Some(dir) = v.try_normalize() else {
+                continue;
+            };
+            let fs = f.sqrt();
+            let len = spacing * 0.92 * scale * (0.25 + 0.75 * fs);
+            let r = spacing * 0.055 * scale.sqrt() * (0.65 + 0.35 * fs);
+            let rgb = match settings.field {
+                GlyphField::HeatFlux => flux_mag_color(fs),
+                GlyphField::Velocity => flow_speed_color(f),
+            };
+            let col = [rgb[0], rgb[1], rgb[2], 0.96];
+            let p0 = p - dir * (len * 0.5);
+            let p1 = p + dir * (len * 0.5);
+            let nodes = [
+                StreamNode {
+                    pos: p0,
+                    radius: r,
+                    color: col,
+                    arc_norm: 0.0,
+                    mag: f,
+                },
+                StreamNode {
+                    pos: p0.lerp(p1, 0.5),
+                    radius: r,
+                    color: col,
+                    arc_norm: 0.5,
+                    mag: f,
+                },
+                StreamNode {
+                    pos: p1,
+                    radius: r,
+                    color: col,
+                    arc_norm: 1.0,
+                    mag: f,
+                },
+            ];
+            append_streamtube(&nodes, 2.0, &[0.80], &mut verts, &mut indices);
+        }
+        self.glyph_icount = indices.len() as u32;
+        (self.glyph_vbuf, self.glyph_ibuf) =
+            upload_flow_buffers(device, "kthermo glyph slice", &verts, &indices);
     }
 
     /// Uploads (or clears) a watertight 3D Marching-Tetrahedra isosurface shell (`T == iso_temp_c`).
@@ -2016,7 +2593,8 @@ impl ThermalRenderer3D {
                 pos,
                 normal: m.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
                 color,
-                scalar_norm: 0.5,
+                // Negative = use vertex color (no LUT); `-s - 1` keeps isotherm param `s`
+                scalar_norm: -1.5,
             })
             .collect();
         let flat: Vec<u32> = m.indices.iter().flatten().copied().collect();
@@ -2064,7 +2642,8 @@ impl ThermalRenderer3D {
                     pos,
                     normal: mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
                     color: col,
-                    scalar_norm: norm,
+                    // Diverging ΔT palette ≠ LUT colormap: encode as vertex-color scalar
+                    scalar_norm: -norm - 1.0,
                 }
             })
             .collect();
@@ -2107,8 +2686,17 @@ impl ThermalRenderer3D {
         self.cached_cfd_curves.clear();
 
         let thickness = style.thickness.clamp(0.45, 2.20);
-        let base_r = (ext * 0.0028 * thickness).max(0.00010);
+        let base_r = (ext * 0.0025 * thickness).max(0.00010);
         let max_u = cfd3d.max_speed_m_s.max(0.05) as f32;
+        let (c_lo, c_hi) = speed_color_range(
+            cfd3d
+                .streamlines
+                .iter()
+                .flat_map(|s| s.points.iter().map(|p| p.speed_m_s)),
+            max_u,
+        );
+        self.cfd_speed_range = Some((c_lo, c_hi));
+        self.cfd3d_active = true;
         let mut t_lo = f32::INFINITY;
         let mut t_hi = f32::NEG_INFINITY;
         for sl in &cfd3d.streamlines {
@@ -2118,70 +2706,50 @@ impl ThermalRenderer3D {
             }
         }
         let dt_span = (t_hi - t_lo).abs().max(1.0);
-        let keep_frac = (style.density.clamp(0.35, 1.50) / 1.50).clamp(0.25, 1.0);
-        let selected = select_evenly_spaced(cfd3d.streamlines.len(), keep_frac, 6);
+        let selected = select_evenly_spaced(cfd3d.streamlines.len(), style.keep_frac(), 6);
+        let max_nodes = (FLOW_NODE_BUDGET / selected.len().max(1)).clamp(40, 260);
 
         for (out_idx, sl_idx) in selected.into_iter().enumerate() {
             let sl = &cfd3d.streamlines[sl_idx];
-            let mut u_mean = 0.0_f32;
             let raw: Vec<StreamNode> = sl
                 .points
                 .iter()
                 .map(|pt| {
                     let tf = ((pt.t_fluid_k - t_lo) / dt_span).clamp(0.0, 1.0);
                     let uf = (pt.speed_m_s / max_u).clamp(0.0, 1.0);
-                    u_mean += uf;
+                    let color = if style.color_by_magnitude {
+                        let c = flow_speed_color((pt.speed_m_s - c_lo) / (c_hi - c_lo));
+                        [c[0], c[1], c[2], 0.90]
+                    } else {
+                        cfd_fluid_color(tf, uf)
+                    };
                     StreamNode {
                         pos: Vec3::from_array(pt.pos),
                         radius: base_r * (0.72 + 0.48 * uf),
-                        color: cfd_fluid_color(tf, uf),
+                        color,
                         arc_norm: pt.arc_norm,
+                        mag: uf,
                     }
                 })
                 .collect();
-            u_mean /= sl.points.len().max(1) as f32;
-            let smooth = chaikin_smooth_nodes(&raw, 3);
-            let total_len = polyline_length(&smooth);
-            let stations: &[f32] = if total_len < ext * 0.30 {
-                &[0.52]
-            } else if total_len < ext * 0.70 {
-                &[0.32, 0.72]
-            } else {
-                &[0.18, 0.50, 0.82]
-            };
             let phase_off = (out_idx as f32 * 0.618_034).fract();
-            append_streamtube(
-                &smooth,
+            if let Some(curve) = extrude_flow_curve(
+                raw,
                 phase_off * 0.48,
-                stations,
+                phase_off,
+                ext,
+                [0.30, 0.70],
+                max_nodes,
                 &mut cfd_verts,
                 &mut cfd_indices,
-            );
-            self.cached_cfd_curves.push(CachedFlowCurve {
-                nodes: smooth,
-                total_len,
-                speed_scale: 0.70 + 0.80 * u_mean,
-                phase_offset: phase_off,
-            });
+            ) {
+                self.cached_cfd_curves.push(curve);
+            }
         }
 
         self.cfd_tube_icount = cfd_indices.len() as u32;
-        if !cfd_indices.is_empty() {
-            self.cfd_tube_vbuf = Some(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo 3d ns cfd vbuf"),
-                    contents: bytemuck::cast_slice(&cfd_verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                },
-            ));
-            self.cfd_tube_ibuf = Some(device.create_buffer_init(
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo 3d ns cfd ibuf"),
-                    contents: bytemuck::cast_slice(&cfd_indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                },
-            ));
-        }
+        (self.cfd_tube_vbuf, self.cfd_tube_ibuf) =
+            upload_flow_buffers(device, "kthermo 3d ns cfd", &cfd_verts, &cfd_indices);
     }
 
     /// Uploads a 3D SIMP Topology Optimization organic mesh for live 3D inspection in the viewport.
@@ -2196,6 +2764,7 @@ impl ThermalRenderer3D {
             return;
         }
         self.recolor_ok = false;
+        self.current_colormap = colormap;
         let (mn, mx) = m.bounds();
         self.scene_bounds = (mn, mx);
         let z_span = (mx[2] - mn[2]).max(1e-4);
@@ -2380,7 +2949,7 @@ impl ThermalRenderer3D {
             params: [
                 clip_enabled,
                 if show_isotherms { 1.0 } else { 0.0 },
-                14.0,
+                self.isotherm_bands.clamp(4.0, 64.0),
                 if xray_mode { 0.34 } else { 1.0 },
             ],
             flow_params: [
@@ -2391,6 +2960,7 @@ impl ThermalRenderer3D {
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&globals));
+        self.ensure_lut(queue);
 
         // Build & upload real-time advected 3D luminous particles + curved comet trails
         let fwd = (camera.target - eye).normalize_or_zero();
@@ -2400,8 +2970,10 @@ impl ThermalRenderer3D {
         let mut cfd_pcount = 0u32;
 
         if flow_style.show_particles {
+            let mut scratch = self.particle_scratch.borrow_mut();
             if show_flux_arrows && !self.cached_flux_curves.is_empty() {
-                let pverts = emit_advected_particles(
+                emit_advected_particles(
+                    &mut scratch,
                     &self.cached_flux_curves,
                     eye,
                     cam_right,
@@ -2411,13 +2983,14 @@ impl ThermalRenderer3D {
                     flow_style,
                     true,
                 );
-                if !pverts.is_empty() {
-                    flux_pcount = pverts.len() as u32;
-                    queue.write_buffer(&self.flux_particle_vbuf, 0, bytemuck::cast_slice(&pverts));
+                if !scratch.is_empty() {
+                    flux_pcount = scratch.len() as u32;
+                    queue.write_buffer(&self.flux_particle_vbuf, 0, bytemuck::cast_slice(&scratch));
                 }
             }
             if show_cfd_arrows && !self.cached_cfd_curves.is_empty() {
-                let pverts = emit_advected_particles(
+                emit_advected_particles(
+                    &mut scratch,
                     &self.cached_cfd_curves,
                     eye,
                     cam_right,
@@ -2427,9 +3000,9 @@ impl ThermalRenderer3D {
                     flow_style,
                     false,
                 );
-                if !pverts.is_empty() {
-                    cfd_pcount = pverts.len() as u32;
-                    queue.write_buffer(&self.cfd_particle_vbuf, 0, bytemuck::cast_slice(&pverts));
+                if !scratch.is_empty() {
+                    cfd_pcount = scratch.len() as u32;
+                    queue.write_buffer(&self.cfd_particle_vbuf, 0, bytemuck::cast_slice(&scratch));
                 }
             }
         }
@@ -2490,6 +3063,22 @@ impl ThermalRenderer3D {
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..self.index_count, 0, 0..1);
+            }
+        }
+
+        // Temperature cross-section cap on the clip plane (LUT colors + isotherm contours)
+        if clip_enabled > 0.5 {
+            if let (Some(cvb), Some(cib)) = (&self.cap_vbuf, &self.cap_ibuf) {
+                if self.cap_icount > 0 {
+                    pass.set_pipeline(if xray_mode {
+                        &self.xray_mesh_pipeline
+                    } else {
+                        &self.mesh_pipeline
+                    });
+                    pass.set_vertex_buffer(0, cvb.slice(..));
+                    pass.set_index_buffer(cib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.cap_icount, 0, 0..1);
+                }
             }
         }
 
@@ -2557,6 +3146,23 @@ impl ThermalRenderer3D {
                 pass.draw(0..cfd_pcount, 0..1);
             }
         }
+
+        // Vector-glyph slice plane (static arrows, never clipped) + plane outline
+        if let (Some(gvb), Some(gib)) = (&self.glyph_vbuf, &self.glyph_ibuf) {
+            if self.glyph_icount > 0 {
+                pass.set_pipeline(&self.flow_pipeline);
+                pass.set_vertex_buffer(0, gvb.slice(..));
+                pass.set_index_buffer(gib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.glyph_icount, 0, 0..1);
+            }
+        }
+        if let Some(lb) = &self.glyph_line_buf {
+            if self.glyph_line_count > 0 {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_vertex_buffer(0, lb.slice(..));
+                pass.draw(0..self.glyph_line_count, 0..1);
+            }
+        }
     }
 }
 
@@ -2576,6 +3182,167 @@ fn select_evenly_spaced(total: usize, keep_frac: f32, min_keep: usize) -> Vec<us
     }
     out.dedup();
     out
+}
+
+/// `(min, max)` speed range for the speed colormap (falls back to `0..max_u`).
+fn speed_color_range(speeds: impl Iterator<Item = f32>, max_u: f32) -> (f32, f32) {
+    let (lo, hi) = speeds
+        .filter(|v| v.is_finite())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| {
+            (a.min(v), b.max(v))
+        });
+    if lo.is_finite() && hi.is_finite() && hi > lo + 1e-3 {
+        (lo, hi)
+    } else {
+        (0.0, max_u.max(1e-3))
+    }
+}
+
+/// Uploads streamtube vertex / index buffers (or clears them when empty).
+fn upload_flow_buffers(
+    device: &wgpu::Device,
+    label: &str,
+    verts: &[FlowVertex],
+    indices: &[u32],
+) -> (Option<wgpu::Buffer>, Option<wgpu::Buffer>) {
+    if indices.is_empty() || verts.is_empty() {
+        return (None, None);
+    }
+    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    (Some(vb), Some(ib))
+}
+
+/// Smooths (Chaikin), LOD-resamples and extrudes one streamline into tube geometry and returns the
+/// cached curve (with time-of-flight parameterization) used for particle advection.
+#[allow(clippy::too_many_arguments)]
+fn extrude_flow_curve(
+    raw: Vec<StreamNode>,
+    phase_pack: f32,
+    phase_off: f32,
+    ext: f32,
+    station_thresholds: [f32; 2],
+    max_nodes: usize,
+    verts: &mut Vec<FlowVertex>,
+    indices: &mut Vec<u32>,
+) -> Option<CachedFlowCurve> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let mag_mean = raw.iter().map(|n| n.mag).sum::<f32>() / raw.len() as f32;
+    let smooth = resample_nodes(chaikin_smooth_nodes(&raw, 3), max_nodes);
+    let total_len = polyline_length(&smooth);
+    let stations: &[f32] = if total_len < ext * station_thresholds[0] {
+        &[0.54]
+    } else if total_len < ext * station_thresholds[1] {
+        &[0.33, 0.72]
+    } else {
+        &[0.18, 0.50, 0.83]
+    };
+    append_streamtube(&smooth, phase_pack, stations, verts, indices);
+    let time_norm = time_of_flight(&smooth);
+    Some(CachedFlowCurve {
+        nodes: smooth,
+        time_norm,
+        total_len,
+        speed_scale: 0.70 + 0.78 * mag_mean,
+        phase_offset: phase_off,
+    })
+}
+
+fn lerp_stream_node(a: &StreamNode, b: &StreamNode, w: f32) -> StreamNode {
+    StreamNode {
+        pos: a.pos.lerp(b.pos, w),
+        radius: a.radius + (b.radius - a.radius) * w,
+        color: [
+            a.color[0] + (b.color[0] - a.color[0]) * w,
+            a.color[1] + (b.color[1] - a.color[1]) * w,
+            a.color[2] + (b.color[2] - a.color[2]) * w,
+            a.color[3] + (b.color[3] - a.color[3]) * w,
+        ],
+        arc_norm: a.arc_norm + (b.arc_norm - a.arc_norm) * w,
+        mag: a.mag + (b.mag - a.mag) * w,
+    }
+}
+
+/// Level-of-detail: resamples a polyline to at most `max_nodes` nodes at uniform arc-length spacing.
+fn resample_nodes(nodes: Vec<StreamNode>, max_nodes: usize) -> Vec<StreamNode> {
+    let n = nodes.len();
+    if n <= max_nodes || max_nodes < 2 {
+        return nodes;
+    }
+    let mut cum = Vec::with_capacity(n);
+    cum.push(0.0_f32);
+    for w in nodes.windows(2) {
+        let last = *cum.last().unwrap_or(&0.0);
+        cum.push(last + (w[1].pos - w[0].pos).length());
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if !total.is_finite() || total <= 1e-9 {
+        return nodes;
+    }
+    let mut out = Vec::with_capacity(max_nodes);
+    let mut seg = 0usize;
+    for k in 0..max_nodes {
+        let target = total * k as f32 / (max_nodes - 1) as f32;
+        while seg + 2 < n && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let span = (cum[seg + 1] - cum[seg]).max(1e-12);
+        let w = ((target - cum[seg]) / span).clamp(0.0, 1.0);
+        out.push(lerp_stream_node(&nodes[seg], &nodes[seg + 1], w));
+    }
+    out
+}
+
+/// Normalized cumulative time-of-flight `int ds / |u|` per node (`|u|` = relative magnitude,
+/// floored so particles never stall completely in stagnant pockets).
+fn time_of_flight(nodes: &[StreamNode]) -> Vec<f32> {
+    let mut t = Vec::with_capacity(nodes.len());
+    t.push(0.0_f32);
+    for w in nodes.windows(2) {
+        let len = (w[1].pos - w[0].pos).length();
+        let v = (0.5 * (w[0].mag + w[1].mag)).max(0.12);
+        let last = *t.last().unwrap_or(&0.0);
+        t.push(last + len / v);
+    }
+    let total = *t.last().unwrap_or(&0.0);
+    if total.is_finite() && total > 1e-12 {
+        for v in &mut t {
+            *v /= total;
+        }
+    } else {
+        // Degenerate curve: fall back to arc-length parameterization
+        for (v, n) in t.iter_mut().zip(nodes) {
+            *v = n.arc_norm;
+        }
+    }
+    t
+}
+
+/// Maps a normalized time-of-flight `tau` to the normalized arc length along `curve`.
+fn curve_arc_at_time(curve: &CachedFlowCurve, tau: f32) -> f32 {
+    let t = &curve.time_norm;
+    let n = t.len().min(curve.nodes.len());
+    if n < 2 {
+        return tau.clamp(0.0, 1.0);
+    }
+    let tau = tau.clamp(0.0, 1.0);
+    let hi_idx = t[..n].partition_point(|&v| v <= tau).clamp(1, n - 1);
+    let lo_idx = hi_idx - 1;
+    let span = (t[hi_idx] - t[lo_idx]).max(1e-9);
+    let w = ((tau - t[lo_idx]) / span).clamp(0.0, 1.0);
+    let a = curve.nodes[lo_idx].arc_norm;
+    let b = curve.nodes[hi_idx].arc_norm;
+    a + (b - a) * w
 }
 
 /// Samples position, unit tangent, and color at normalized arc-length `u in [0..1]` along a curve.
@@ -2614,10 +3381,13 @@ fn sample_curve_at(nodes: &[StreamNode], u: f32) -> (Vec3, Vec3, [f32; 4]) {
     (pos, tan, col)
 }
 
-/// Generates camera-facing optical pearl orbs + curved 5-segment luminous comet wake ribbons
-/// advecting along cached 3D streamlines with velocity/flux-modulated motion.
+/// Generates camera-facing optical pearl orbs + curved 8-segment fading comet wake ribbons
+/// advecting along cached 3D streamlines. Particles follow the time-of-flight parameterization, so
+/// they speed up through narrow fin channels and slow down in stagnant regions; their wakes
+/// stretch with local speed. Writes into `out` (cleared first, capacity reused across frames).
 #[allow(clippy::too_many_arguments)]
 fn emit_advected_particles(
+    out: &mut Vec<ParticleVertex>,
     curves: &[CachedFlowCurve],
     eye: Vec3,
     cam_right: Vec3,
@@ -2626,153 +3396,108 @@ fn emit_advected_particles(
     anim_time: f32,
     style: FlowVizSettings,
     is_flux: bool,
-) -> Vec<ParticleVertex> {
-    let mut out = Vec::with_capacity((curves.len() * 120).min(MAX_PARTICLE_VERTS));
+) {
+    out.clear();
     let thickness = style.thickness.clamp(0.45, 2.20);
-    let orb_r = (ext * 0.0088 * (0.55 + 0.45 * thickness)).max(0.00035);
-    let tail_half_w = orb_r * 0.48;
+    let orb_r = (ext * 0.0074 * (0.55 + 0.45 * thickness)).max(0.00030);
+    let tail_half_w = orb_r * 0.46;
     let base_advect_rate = if is_flux { 0.24 } else { 0.34 };
-    const TAIL_SEGS: usize = 5;
+    let density_boost = (0.70 + 0.30 * style.density.clamp(0.35, FLOW_DENSITY_MAX)).clamp(0.8, 1.6);
+    const TAIL_SEGS: usize = 8;
+
+    let push_quad = |out: &mut Vec<ParticleVertex>, v: [ParticleVertex; 4]| {
+        out.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+    };
 
     for curve in curves {
         if curve.nodes.len() < 2 {
             continue;
         }
-        let n_particles: usize = if curve.total_len < ext * 0.28 {
-            2
+        let base_n: f32 = if curve.total_len < ext * 0.28 {
+            2.0
         } else if curve.total_len < ext * 0.72 {
-            3
+            3.0
         } else {
-            4
+            4.0
         };
-        let tail_arc = (if is_flux { 0.13 } else { 0.11 } * (0.75 + 0.35 * curve.speed_scale))
-            .clamp(0.06, 0.18);
+        let n_particles = ((base_n * density_boost).round() as usize).clamp(2, 7);
+        // Wake length in time-of-flight units: long, fading comet tails
+        let tail_tau = (if is_flux { 0.12 } else { 0.10 } * (0.80 + 0.30 * curve.speed_scale))
+            .clamp(0.06, 0.20);
 
         for p_idx in 0..n_particles {
             if out.len() + 6 + TAIL_SEGS * 6 > MAX_PARTICLE_VERTS {
-                return out;
+                return;
             }
             let spacing = p_idx as f32 / n_particles as f32;
-            let u_head =
+            let tau_head =
                 (curve.phase_offset + spacing + anim_time * base_advect_rate * curve.speed_scale)
                     .rem_euclid(1.0);
             // Smooth materialize/dissolve fade at streamline entry & exit
             let edge_fade =
-                (u_head / 0.08).clamp(0.0, 1.0) * ((1.0 - u_head) / 0.10).clamp(0.0, 1.0);
+                (tau_head / 0.07).clamp(0.0, 1.0) * ((1.0 - tau_head) / 0.09).clamp(0.0, 1.0);
             if edge_fade < 0.04 {
                 continue;
             }
+            let u_head = curve_arc_at_time(curve, tau_head);
 
-            // 1. Emit silky curved 5-segment comet wake ribbon hugging the 3D curve behind u_head
-            let u_tail = (u_head - tail_arc).max(0.0);
-            if u_head > u_tail + 0.008 {
-                let mut prev_l = Vec3::ZERO;
-                let mut prev_r = Vec3::ZERO;
-                let mut prev_col = [1.0_f32; 4];
-                let mut prev_t = 0.0_f32;
+            // 1. Silky curved comet wake ribbon hugging the 3D curve behind the head
+            let tau_tail = (tau_head - tail_tau).max(0.0);
+            if tau_head > tau_tail + 0.004 {
+                let mut prev: Option<(Vec3, Vec3, [f32; 4], f32)> = None;
                 for s_i in 0..=TAIL_SEGS {
                     let frac = s_i as f32 / TAIL_SEGS as f32;
-                    let u_s = u_tail + (u_head - u_tail) * frac;
+                    let u_s = curve_arc_at_time(curve, tau_tail + (tau_head - tau_tail) * frac);
                     let (pos, tan, mut col) = sample_curve_at(&curve.nodes, u_s);
                     col[3] *= edge_fade;
                     let view_dir = (eye - pos).normalize_or_zero();
                     let side = view_dir.cross(tan).try_normalize().unwrap_or(cam_right);
-                    let hw = tail_half_w * (0.20 + 0.80 * frac);
+                    let hw = tail_half_w * (0.15 + 0.85 * frac);
                     let pl = pos - side * hw;
                     let pr = pos + side * hw;
-                    if s_i > 0 {
-                        out.push(ParticleVertex {
-                            pos: prev_l.to_array(),
-                            color: prev_col,
-                            uv: [prev_t, -1.0],
+                    if let Some((prev_l, prev_r, prev_col, prev_t)) = prev {
+                        let v = |p: Vec3, c: [f32; 4], u: [f32; 2]| ParticleVertex {
+                            pos: p.to_array(),
+                            color: c,
+                            uv: u,
                             kind: 1.0,
-                        });
-                        out.push(ParticleVertex {
-                            pos: prev_r.to_array(),
-                            color: prev_col,
-                            uv: [prev_t, 1.0],
-                            kind: 1.0,
-                        });
-                        out.push(ParticleVertex {
-                            pos: pr.to_array(),
-                            color: col,
-                            uv: [frac, 1.0],
-                            kind: 1.0,
-                        });
-                        out.push(ParticleVertex {
-                            pos: prev_l.to_array(),
-                            color: prev_col,
-                            uv: [prev_t, -1.0],
-                            kind: 1.0,
-                        });
-                        out.push(ParticleVertex {
-                            pos: pr.to_array(),
-                            color: col,
-                            uv: [frac, 1.0],
-                            kind: 1.0,
-                        });
-                        out.push(ParticleVertex {
-                            pos: pl.to_array(),
-                            color: col,
-                            uv: [frac, -1.0],
-                            kind: 1.0,
-                        });
+                        };
+                        push_quad(
+                            out,
+                            [
+                                v(prev_l, prev_col, [prev_t, -1.0]),
+                                v(prev_r, prev_col, [prev_t, 1.0]),
+                                v(pr, col, [frac, 1.0]),
+                                v(pl, col, [frac, -1.0]),
+                            ],
+                        );
                     }
-                    prev_l = pl;
-                    prev_r = pr;
-                    prev_col = col;
-                    prev_t = frac;
+                    prev = Some((pl, pr, col, frac));
                 }
             }
 
-            // 2. Emit radiant camera-facing optical bokeh pearl orb at u_head
+            // 2. Radiant camera-facing optical bokeh pearl orb at the head
             let (head_pos, _, mut head_col) = sample_curve_at(&curve.nodes, u_head);
             head_col[3] = (head_col[3] * edge_fade).clamp(0.0, 1.0);
             let rx = cam_right * orb_r;
             let uy = cam_up * orb_r;
-            let p00 = (head_pos - rx - uy).to_array();
-            let p10 = (head_pos + rx - uy).to_array();
-            let p11 = (head_pos + rx + uy).to_array();
-            let p01 = (head_pos - rx + uy).to_array();
-            out.push(ParticleVertex {
-                pos: p00,
+            let v = |p: Vec3, u: [f32; 2]| ParticleVertex {
+                pos: p.to_array(),
                 color: head_col,
-                uv: [-1.0, -1.0],
+                uv: u,
                 kind: 0.0,
-            });
-            out.push(ParticleVertex {
-                pos: p10,
-                color: head_col,
-                uv: [1.0, -1.0],
-                kind: 0.0,
-            });
-            out.push(ParticleVertex {
-                pos: p11,
-                color: head_col,
-                uv: [1.0, 1.0],
-                kind: 0.0,
-            });
-            out.push(ParticleVertex {
-                pos: p00,
-                color: head_col,
-                uv: [-1.0, -1.0],
-                kind: 0.0,
-            });
-            out.push(ParticleVertex {
-                pos: p11,
-                color: head_col,
-                uv: [1.0, 1.0],
-                kind: 0.0,
-            });
-            out.push(ParticleVertex {
-                pos: p01,
-                color: head_col,
-                uv: [-1.0, 1.0],
-                kind: 0.0,
-            });
+            };
+            push_quad(
+                out,
+                [
+                    v(head_pos - rx - uy, [-1.0, -1.0]),
+                    v(head_pos + rx - uy, [1.0, -1.0]),
+                    v(head_pos + rx + uy, [1.0, 1.0]),
+                    v(head_pos - rx + uy, [-1.0, 1.0]),
+                ],
+            );
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -2785,6 +3510,8 @@ struct StreamNode {
     radius: f32,
     color: [f32; 4],
     arc_norm: f32,
+    /// Relative local magnitude `0..=1` (speed / heat flux) driving particle time-of-flight.
+    mag: f32,
 }
 
 /// Computes total physical Euclidean arc length of a 3D streamline polyline.
@@ -2835,17 +3562,7 @@ fn chaikin_smooth_nodes(nodes: &[StreamNode], passes: usize) -> Vec<StreamNode> 
     if nodes.len() < 3 {
         return nodes.to_vec();
     }
-    let lerp_node = |a: &StreamNode, b: &StreamNode, w: f32| StreamNode {
-        pos: a.pos.lerp(b.pos, w),
-        radius: a.radius + (b.radius - a.radius) * w,
-        color: [
-            a.color[0] + (b.color[0] - a.color[0]) * w,
-            a.color[1] + (b.color[1] - a.color[1]) * w,
-            a.color[2] + (b.color[2] - a.color[2]) * w,
-            a.color[3] + (b.color[3] - a.color[3]) * w,
-        ],
-        arc_norm: a.arc_norm + (b.arc_norm - a.arc_norm) * w,
-    };
+    let lerp_node = lerp_stream_node;
 
     let mut cur = nodes.to_vec();
     for _ in 0..passes {
@@ -3038,5 +3755,73 @@ fn append_streamtube(
             indices.extend_from_slice(&[tip_idx, a, b]);
             indices.extend_from_slice(&[cap_center_idx, b, a]);
         }
+    }
+}
+
+/// Legend color for a linear heat-flux scale (streamlines / glyphs map `sqrt(|q| / max)`).
+pub fn flux_mag_legend_color(frac: f32) -> [f32; 3] {
+    flux_mag_color(frac.clamp(0.0, 1.0).sqrt())
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+
+    fn node(x: f32, mag: f32) -> StreamNode {
+        StreamNode {
+            pos: Vec3::new(x, 0.0, 0.0),
+            radius: 1.0,
+            color: [1.0; 4],
+            arc_norm: x,
+            mag,
+        }
+    }
+
+    #[test]
+    fn lod_resample_caps_nodes_and_keeps_endpoints() {
+        let nodes: Vec<StreamNode> = (0..=500).map(|i| node(i as f32 / 500.0, 0.5)).collect();
+        let out = resample_nodes(nodes, 64);
+        assert_eq!(out.len(), 64);
+        assert!(out[0].pos.x.abs() < 1e-6);
+        assert!((out[63].pos.x - 1.0).abs() < 1e-5);
+        assert!(out.windows(2).all(|w| w[1].pos.x > w[0].pos.x));
+        // Short curves are untouched
+        assert_eq!(
+            resample_nodes(vec![node(0.0, 1.0), node(1.0, 1.0)], 64).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn time_of_flight_slows_particles_in_slow_segments() {
+        // First half slow (mag 0.2), second half fast (mag 1.0)
+        let nodes: Vec<StreamNode> = (0..=10)
+            .map(|i| node(i as f32 / 10.0, if i <= 5 { 0.2 } else { 1.0 }))
+            .collect();
+        let t = time_of_flight(&nodes);
+        assert!((t[0]).abs() < 1e-6 && (t[10] - 1.0).abs() < 1e-6);
+        assert!(t.windows(2).all(|w| w[1] >= w[0]));
+        // The slow half consumes most of the travel time
+        assert!(t[5] > 0.75, "slow half should take most time, got {}", t[5]);
+        let curve = CachedFlowCurve {
+            nodes: nodes.clone(),
+            time_norm: t,
+            total_len: 1.0,
+            speed_scale: 1.0,
+            phase_offset: 0.0,
+        };
+        // Half the time-of-flight is still inside the slow first half of the arc
+        assert!(curve_arc_at_time(&curve, 0.5) < 0.5);
+        assert!((curve_arc_at_time(&curve, 1.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn speed_color_range_falls_back_for_flat_fields() {
+        assert_eq!(
+            speed_color_range([1.0, 3.0, 2.0].into_iter(), 5.0),
+            (1.0, 3.0)
+        );
+        assert_eq!(speed_color_range([2.0, 2.0].into_iter(), 5.0), (0.0, 5.0));
+        assert_eq!(speed_color_range(std::iter::empty(), 4.0), (0.0, 4.0));
     }
 }
