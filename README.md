@@ -5,6 +5,8 @@
 
 ---
 
+> **v1.1.0** — 통합 디자인 시스템 · 4× MSAA 3D 뷰포트 · 이벤트 구동 리페인트 · 비동기 재해석 · 새 상단/상태 바 · 단축키 도움말(`F1`) · UI 환경설정 저장. 자세한 내용은 [CHANGELOG.md](CHANGELOG.md)를 참고하세요.
+
 ## 주요 기능 / Key Features
 
 ### 1. 3D 열전달·유동 FVM/FEA 솔버 (`kthermo-core::solver3d`, `cfd_channel`, `report`)
