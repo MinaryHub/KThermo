@@ -23,6 +23,7 @@ pub mod reliability;
 pub mod report;
 pub mod solver3d;
 pub mod solver_accel;
+pub mod streamtrace;
 pub mod topology_opt;
 pub mod updater;
 
@@ -125,7 +126,11 @@ impl ColormapKind {
             ],
         };
         // NaN (e.g. void/fluid cells) maps to the low end instead of propagating NaN colors
-        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let x = t * (stops.len() - 1) as f32;
         let idx = (x.floor() as usize).min(stops.len() - 2);
         let frac = x - idx as f32;
@@ -146,7 +151,17 @@ mod colormap_tests {
     #[test]
     fn colormaps_are_finite_and_in_range_including_nan_input() {
         for cm in ColormapKind::ALL {
-            for t in [f32::NAN, -1.0, 0.0, 0.33, 0.5, 0.999, 1.0, 2.0, f32::INFINITY] {
+            for t in [
+                f32::NAN,
+                -1.0,
+                0.0,
+                0.33,
+                0.5,
+                0.999,
+                1.0,
+                2.0,
+                f32::INFINITY,
+            ] {
                 let c = cm.sample(t);
                 assert!(
                     c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
@@ -159,7 +174,11 @@ mod colormap_tests {
     #[test]
     fn sequential_maps_increase_in_luminance() {
         let lum = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-        for cm in [ColormapKind::Inferno, ColormapKind::Viridis, ColormapKind::Ironbow] {
+        for cm in [
+            ColormapKind::Inferno,
+            ColormapKind::Viridis,
+            ColormapKind::Ironbow,
+        ] {
             assert!(lum(cm.sample(1.0)) > lum(cm.sample(0.0)) + 0.5, "{cm:?}");
         }
     }

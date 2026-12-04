@@ -783,8 +783,8 @@ fn build_cfd_streamlines(
         } else {
             s_probe
         };
-        let sx = (nx / 10).max(1);
-        let sz = (nz / 4).max(1);
+        let sx = (nx / 16).max(1);
+        let sz = (nz / 6).max(1);
         for iz in (1..nz).step_by(sz) {
             for ix in (1..nx).step_by(sx) {
                 let d = dist[idx3(ix, iy, iz)];
@@ -801,8 +801,8 @@ fn build_cfd_streamlines(
         } else {
             s_probe
         };
-        let sy = (ny / 10).max(1);
-        let sz = (nz / 4).max(1);
+        let sy = (ny / 16).max(1);
+        let sz = (nz / 6).max(1);
         for iz in (1..nz).step_by(sz) {
             for iy in (1..ny).step_by(sy) {
                 let d = dist[idx3(ix, iy, iz)];
@@ -815,8 +815,8 @@ fn build_cfd_streamlines(
         }
     }
 
-    // Build a rich pool (~36 channel + 9 bypass) so the UI density slider (35%..150%) can scale cleanly on GPU
-    let max_channel_seeds = 36usize;
+    // Build a rich pool (~72 channel + 14 bypass) so the UI density slider (35%..300%) can scale cleanly on GPU
+    let max_channel_seeds = 72usize;
     let step = (channel_candidates.len() / max_channel_seeds).max(1);
     let make_seed = |trans: f32, z: f32| -> [f32; 3] {
         if cfg.axis.is_y_axis() {
@@ -843,23 +843,28 @@ fn build_cfd_streamlines(
         seeds.push(make_seed(trans, z));
     }
 
-    // Add 9 graceful over-fin top-bypass streamlines skimming above the assembly into the buoyant wake
+    // Add 14 graceful over-fin top-bypass streamlines skimming above the assembly into the buoyant wake
     let (trans_min, trans_len) = if cfg.axis.is_y_axis() {
         (grid_min[0], domain_len[0])
     } else {
         (grid_min[1], domain_len[1])
     };
     let z_bypass = grid_max[2] + (domain_len[2] * 0.08).max(cell_size[2] * 0.65);
-    for k in 0..9 {
-        let f = (k as f32 + 0.5) / 9.0;
+    for k in 0..14 {
+        let f = (k as f32 + 0.5) / 14.0;
         let trans = trans_min + (0.06 + 0.88 * f) * trans_len;
         seeds.push(make_seed(trans, z_bypass));
     }
 
-    // 3. RK2 Midpoint Integration along each streamline
+    // 3. RK4 integration (arc-length parameterized) along each streamline
     let total_travel = stream_len + entry_pad + exit_pad;
-    let ds_step = (stream_len / 38.0).max(cell_size[0].min(cell_size[1]) * 0.42);
-    let max_steps = ((total_travel / ds_step).ceil() as usize + 6).min(80);
+    let ds_step = (stream_len / 64.0).max(cell_size[0].min(cell_size[1]) * 0.30);
+    let max_steps = ((total_travel / ds_step).ceil() as usize + 6).min(140);
+    let vel_field = |p: [f32; 3]| -> Option<[f32; 3]> {
+        let (v, _) = sample_vel_temp(p);
+        let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (sp >= 1e-4).then_some(v)
+    };
 
     let mut streamlines = Vec::with_capacity(seeds.len());
     for seed in seeds {
@@ -881,23 +886,10 @@ fn build_cfd_streamlines(
                 arc_norm: 0.0,
             });
 
-            // RK2 midpoint step
-            let half_dt = 0.5 * ds_step / sp1;
-            let mid = [
-                p[0] + v1[0] * half_dt,
-                p[1] + v1[1] * half_dt,
-                p[2] + v1[2] * half_dt,
-            ];
-            let (v2, _) = sample_vel_temp(mid);
-            let sp2 = (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2])
-                .sqrt()
-                .max(1e-4);
-            let full_dt = ds_step / sp2;
-            p = [
-                p[0] + v2[0] * full_dt,
-                p[1] + v2[1] * full_dt,
-                p[2] + v2[2] * full_dt,
-            ];
+            let Some(next) = crate::streamtrace::rk4_unit_step(&vel_field, p, ds_step, 1.0) else {
+                break;
+            };
+            p = next;
             traveled += ds_step;
 
             // Keep inside reasonable vertical bounds

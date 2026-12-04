@@ -632,24 +632,26 @@ fn trace_3d_cfd_streamlines(
     let mut seeds = Vec::new();
     let natural_conv = cfg.inlet_velocity_m_s < 0.05;
     if natural_conv {
-        let sy = (ny / 6).max(1);
-        let sx = (nx / 6).max(1);
-        let iz = (nz / 3).max(1);
-        for iy in (1..ny - 1).step_by(sy) {
-            for ix in (1..nx - 1).step_by(sx) {
-                let g = idx(ix, iy, iz);
-                if !is_solid[g] {
-                    seeds.push([
-                        grid_min[0] + (ix as f32 + 0.5) * dx,
-                        grid_min[1] + (iy as f32 + 0.5) * dy,
-                        grid_min[2] + (iz as f32 + 0.5) * dz,
-                    ]);
+        // Two seed layers (low + mid height) on a finer lattice for a richer buoyant plume
+        let sy = (ny / 9).max(1);
+        let sx = (nx / 9).max(1);
+        for iz in [(nz / 4).max(1), (nz / 2).max(1)] {
+            for iy in (1..ny - 1).step_by(sy) {
+                for ix in (1..nx - 1).step_by(sx) {
+                    let g = idx(ix, iy, iz);
+                    if !is_solid[g] {
+                        seeds.push([
+                            grid_min[0] + (ix as f32 + 0.5) * dx,
+                            grid_min[1] + (iy as f32 + 0.5) * dy,
+                            grid_min[2] + (iz as f32 + 0.5) * dz,
+                        ]);
+                    }
                 }
             }
         }
     } else {
-        let sz = (nz / 5).max(1);
-        let st = (ny / 7).max(1);
+        let sz = (nz / 8).max(1);
+        let st = (ny / 11).max(1);
         let ix_seed = if cfg.axis == CfdFlowAxis::NegX {
             nx - 2
         } else {
@@ -668,12 +670,18 @@ fn trace_3d_cfd_streamlines(
         }
     }
 
-    let ds = dx.min(dy).min(dz) * 0.6;
+    // Finer arc-length step + RK4 integration for smooth, detailed curved streamlines
+    let ds = dx.min(dy).min(dz) * 0.42;
+    let vel_field = |p: [f32; 3]| -> Option<[f32; 3]> {
+        let (v, _) = sample(p)?;
+        let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (sp >= 1e-3).then_some(v)
+    };
     let mut lines = Vec::new();
-    for seed in seeds.into_iter().take(42) {
+    for seed in seeds.into_iter().take(120) {
         let mut pts = Vec::new();
         let mut p = seed;
-        for _ in 0..75 {
+        for _ in 0..180 {
             let Some((v1, t1)) = sample(p) else { break };
             let sp1 = (v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]).sqrt();
             if sp1 < 1e-3 {
@@ -685,21 +693,10 @@ fn trace_3d_cfd_streamlines(
                 t_fluid_k: t1,
                 arc_norm: 0.0,
             });
-            let mid = [
-                p[0] + (v1[0] / sp1) * 0.5 * ds,
-                p[1] + (v1[1] / sp1) * 0.5 * ds,
-                p[2] + (v1[2] / sp1) * 0.5 * ds,
-            ];
-            let Some((v2, _)) = sample(mid) else { break };
-            let sp2 = (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]).sqrt();
-            if sp2 < 1e-3 {
+            let Some(next) = crate::streamtrace::rk4_unit_step(&vel_field, p, ds, 1.0) else {
                 break;
-            }
-            p = [
-                p[0] + (v2[0] / sp2) * ds,
-                p[1] + (v2[1] / sp2) * ds,
-                p[2] + (v2[2] / sp2) * ds,
-            ];
+            };
+            p = next;
         }
         if pts.len() >= 5 {
             let mut acc = 0.0_f32;

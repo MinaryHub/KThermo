@@ -160,7 +160,11 @@ pub struct ThermalSolution3D {
     pub vertex_stress_mpa: Vec<f32>,
     /// Sampled 3D interior heat-flux arrows `(origin, q_vec_w_m2)` for vector overlay.
     pub flux_vectors: Vec<([f32; 3], [f32; 3])>,
-    /// Continuous RK2-integrated 3D heat-flux streamlines (`q'' = -k grad T`) from heat sources to sinks.
+    /// Dense per-cell heat-flux vector `q'' = -k grad T` [W/m^2] on the `dims` grid (`[0,0,0]` for
+    /// fluid/air cells). Drives the interactive vector-glyph slice plane.
+    #[serde(default)]
+    pub grid_flux_w_m2: Vec<[f32; 3]>,
+    /// Continuous RK4-integrated 3D heat-flux streamlines (`q'' = -k grad T`) from heat sources to sinks.
     #[serde(default)]
     pub flux_streamlines: Vec<HeatFluxStreamline>,
     pub t_min_k: f64,
@@ -253,7 +257,11 @@ fn apply_ssor_precond(mat: &CsrMatrix, r: &[f64], z: &mut [f64], omega: f64) {
         z[i] = omega * sum * mat.inv_diag[i];
     }
     for (zi, &inv_d) in z.iter_mut().zip(&mat.inv_diag).take(n) {
-        let diag = if inv_d.abs() > 1e-30 { 1.0 / inv_d } else { 1.0 };
+        let diag = if inv_d.abs() > 1e-30 {
+            1.0 / inv_d
+        } else {
+            1.0
+        };
         *zi *= diag;
     }
     for i in (0..n).rev() {
@@ -1937,12 +1945,20 @@ pub fn solve_thermal_3d_with_progress(
         &t_dof,
     );
 
+    let mut grid_flux_w_m2 = vec![[0.0_f32; 3]; nx * ny * nz];
+    for (dof, &g) in dof_to_grid.iter().enumerate() {
+        if let (Some(slot), Some(&q)) = (grid_flux_w_m2.get_mut(g), dof_flux_vec.get(dof)) {
+            *slot = q;
+        }
+    }
+
     let mut sol = ThermalSolution3D {
         dims: [nx, ny, nz],
         grid_min: b_min,
         grid_max: b_max,
         cell_size: [dx, dy, dz],
         grid_temps_k,
+        grid_flux_w_m2,
         combined_mesh,
         vertex_temps_k,
         vertex_flux_w_m2,
@@ -1977,7 +1993,7 @@ pub fn solve_thermal_3d_with_progress(
     Ok(sol)
 }
 
-/// Traces continuous 3D heat-flux streamlines (`q'' = -k grad T`) via bidirectional RK2 midpoint
+/// Traces continuous 3D heat-flux streamlines (`q'' = -k grad T`) via bidirectional RK4
 /// integration from high-flux / hot regions through the solid assembly toward cooled surfaces.
 #[allow(clippy::too_many_arguments)]
 fn build_heat_flux_streamlines(
@@ -2051,7 +2067,8 @@ fn build_heat_flux_streamlines(
             .sqrt()
             .max(1e-4);
     let min_cell = dx.min(dy).min(dz).max(1e-5);
-    let ds = (min_cell * 0.36).max(domain_diag / 96.0);
+    // Finer arc-length step (RK4 keeps it accurate) for smooth, detailed conduction paths
+    let ds = (min_cell * 0.30).max(domain_diag / 150.0);
 
     // Trilinear interpolation of (smoothed flux_vec, temp_k) over valid solid cells
     let sample_flux_temp = |p: [f32; 3]| -> Option<([f32; 3], f32)> {
@@ -2122,10 +2139,10 @@ fn build_heat_flux_streamlines(
         .collect();
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Spatially Poisson-like thin seeds (rich 48-line pool for live 35%..150% UI density scaling)
-    let min_sep = domain_diag * 0.070;
+    // Spatially Poisson-like thin seeds (rich 96-line pool for live 35%..300% UI density scaling)
+    let min_sep = domain_diag * 0.050;
     let min_sep2 = min_sep * min_sep;
-    let max_seeds = 48usize;
+    let max_seeds = 96usize;
     let mut seeds: Vec<[f32; 3]> = Vec::with_capacity(max_seeds);
     for (dof, _) in candidates {
         if seeds.len() >= max_seeds {
@@ -2151,7 +2168,12 @@ fn build_heat_flux_streamlines(
     }
 
     let q_stop = max_q * 0.014;
-    let max_half_steps = 68usize;
+    let max_half_steps = 110usize;
+    let flux_field = |p: [f32; 3]| -> Option<[f32; 3]> {
+        let (q, _) = sample_flux_temp(p)?;
+        let m = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+        (m >= q_stop).then_some(q)
+    };
 
     let trace_dir = |start: [f32; 3], sign: f32| -> Vec<FluxStreamPoint> {
         let mut out = Vec::with_capacity(max_half_steps);
@@ -2170,23 +2192,11 @@ fn build_heat_flux_streamlines(
                 temp_k: t1,
                 arc_norm: 0.0,
             });
-            let mid = [
-                p[0] + sign * (q1[0] / m1) * (0.5 * ds),
-                p[1] + sign * (q1[1] / m1) * (0.5 * ds),
-                p[2] + sign * (q1[2] / m1) * (0.5 * ds),
-            ];
-            let Some((q2, _)) = sample_flux_temp(mid) else {
+            // Classic RK4 along the unit heat-flux direction (arc-length parameterized)
+            let Some(next) = crate::streamtrace::rk4_unit_step(&flux_field, p, ds, sign) else {
                 break;
             };
-            let m2 = (q2[0] * q2[0] + q2[1] * q2[1] + q2[2] * q2[2]).sqrt();
-            if m2 < q_stop {
-                break;
-            }
-            p = [
-                p[0] + sign * (q2[0] / m2) * ds,
-                p[1] + sign * (q2[1] / m2) * ds,
-                p[2] + sign * (q2[2] / m2) * ds,
-            ];
+            p = next;
         }
         out
     };
