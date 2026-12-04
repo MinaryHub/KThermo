@@ -94,7 +94,7 @@ pub fn export_fmi2_model(
     writeln!(&mut xml, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>").ok();
     writeln!(
         &mut xml,
-        "<fmiModelDescription fmiVersion=\"2.0\" modelName=\"{safe_id}\" guid=\"{{{guid}}}\" generationTool=\"KThermo v1.1\">"
+        "<fmiModelDescription fmiVersion=\"2.0\" modelName=\"{safe_id}\" guid=\"{{{guid}}}\" generationTool=\"KThermo v1.2\">"
     )
     .ok();
     writeln!(
@@ -344,7 +344,7 @@ pub fn export_pdf_report(
     // Header banner bar
     writeln!(&mut stream, "0.08 0.12 0.20 rg 36 766 523 48 re f").ok();
     writeln!(&mut stream, "0.95 0.45 0.12 rg 36 764 523 3 re f").ok();
-    writeln!(&mut stream, "1 1 1 rg BT /F2 17 Tf 48 790 Td (KThermo v1.1 - Engineering Thermal Approval Report) Tj ET").ok();
+    writeln!(&mut stream, "1 1 1 rg BT /F2 17 Tf 48 790 Td (KThermo v1.2 - Engineering Thermal Approval Report) Tj ET").ok();
     writeln!(
         &mut stream,
         "0.78 0.84 0.92 rg BT /F1 9 Tf 48 775 Td (Doc ID: {}  |  Engineer: {}  |  Model: {}) Tj ET",

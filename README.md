@@ -5,7 +5,9 @@
 
 ---
 
-> **v1.1.0** — 통합 디자인 시스템 · 4× MSAA 3D 뷰포트 · 이벤트 구동 리페인트 · 비동기 재해석 · 새 상단/상태 바 · 단축키 도움말(`F1`) · UI 환경설정 저장. 자세한 내용은 [CHANGELOG.md](CHANGELOG.md)를 참고하세요.
+> **v1.2.0** — 슬로모션 재생(0.05×~2× 배속 · 프레임 보간 · 타임라인 스크러버 · 반복) · RK4 고밀도 유선/열유속선 + 크기 컬러바 · 이동형 벡터 단면(화살표 글리프) · 단면 캡 등온선 · 256단계 컬러 LUT · 프로브 $T(t)$ 커서 동기화 · EV 열폭주 재생. 자세한 내용은 [CHANGELOG.md](CHANGELOG.md)를 참고하세요.
+>
+> 재생 단축키: `Space` 재생/일시정지 · `[` / `]` 배속 ↓/↑ · `,` / `.` 한 프레임 뒤/앞 · `L` 반복 · `Home` / `End` 처음/끝. 기본 배속 **0.5×** (1× = 전체 과도 구간을 10초에 재생).
 
 ## 주요 기능 / Key Features
 
@@ -15,7 +17,7 @@
 - **신뢰성·역해석 툴킷 (`kthermo-core::reliability`, `flow_network`)**: 과도 응답에서 **Foster / Cauer 다단 RC 동적 열회로망** 자동 추출 및 **SPICE(`.cir`/LTspice/PSpice) `.subckt` 넷리스트** 내보내기, 실험 열전대 CSV 기반 대류계수($h$)·TIM 접촉열저항($R''_c$) **역보정(Inverse Calibration)**, **팬 P-Q 곡선 운전점 자동 매칭**, **병렬 냉각수 매니폴드 유량 분배 네트워크(Darcy-Weisbach)** 해석
 - **NAFEMS / 해석해 V&V 표준 벤치마크 검증 (`kthermo-core::benchmarks`)**: 1D 평판 Biot, 균일 체적발열 Poisson, NAFEMS T1 원통 반경 전도, 과도 집중용량 냉각 4종 해석해 대비 오차 자동 검증 및 QA HTML 인증서 출력
 - **실시간 3D GPU 뷰포트 UX & 섬세한 흐름 시각화 (v0.9.2 업그레이드)**: 5종 컬러맵 + **수동 컬러바 범위 잠금(Min/Max Lock)**, **1클릭 카메라 뷰 스냅(`Iso / Top / Front / Right / Fit`)**, **와이어프레임 & 프레넬 반투명 X-Ray 모드**, **다중 부품 분해도(Exploded View 0~100%) & 부품별 표시/숨김(Show/Hide)**, **RK2 곡선 유선 + Chaikin 스무딩 + Bishop 프레임 8각 3D 유선관(Streamtube) · 조각 에어로다이나믹 화살촉 · 실시간 3D 발광 입자 트레일(Particle Advection & 곡선 혜성 꼬리) · 황금비 위상차 발광 펄스 + UI 실시간 밀도(35~150%)·두께(45~220%)·속도(0.25~2.5×) 조절 바(데스크톱 & 모바일)**, 단면 슬라이스 반영 **3D 표면 호버 실시간 온도 툴팁 & 클릭 Ray-Picking 프로브 고정**, **3D 열변형(Thermal Warpage) 과장 시각화 및 변형 `.glb` Kreate 내보내기**
-- **4단 워크플로 사이드바 & 작업 생산성**: 좌측 인스펙터를 **1. 형상 / 2. 경계 / 3. 해석 / 4. 검증** 4단 탭 + 상시 고정 PASS/진행률 바 구조로 재구성하고, **비동기 백그라운드 솔버(60 FPS 무중단 UI + 실시간 진행률 + 중단 버튼)**, **OS 파일 드래그앤드롭(`STEP/IGES/STL/OBJ/.kthermo`)**, **씬 Undo/Redo(`Ctrl+Z`/`Ctrl+Y`)**, **단축키(`F5`, `1~4`, `R`, `Space`)** 지원
+- **4단 워크플로 사이드바 & 작업 생산성**: 좌측 인스펙터를 **1. 형상 / 2. 경계 / 3. 해석 / 4. 검증** 4단 탭 + 상시 고정 PASS/진행률 바 구조로 재구성하고, **비동기 백그라운드 솔버(60 FPS 무중단 UI + 실시간 진행률 + 중단 버튼)**, **OS 파일 드래그앤드롭(`STEP/IGES/STL/OBJ/.kthermo`)**, **씬 Undo/Redo(`Ctrl+Z`/`Ctrl+Y`)**, **단축키(`F5`, `1~4`, `R`, `Space`, 재생 `[` `]` `,` `.` `L` `Home`/`End`, 도움말 `F1`)** 지원
 - **자동 설계 기준 판정(`PASS`/`MARGINAL`/`FAIL`)**: 부품별 허용온도·안전 마진, 열응력 안전율(FoS), 히트파이프 드라이아웃/PCM 용융률, CFD 압력강하 한계, FVM 에너지 보존 오차를 자동 검수하여 UI 배너·HTML/CSV 보고서·MCP JSON에 출력
 - **가상 열전대(Virtual Thermocouple) 프로브 & 1D 중심선 온도 분포 $T(x/y/z)$**: 3차원 삼선형 보간 기반 프로브 온도 계측 및 X/Y/Z 축 1D 온도 프로파일 차트
 - **ASME V&V 20 격자 수렴성 검증(GCI)**: Coarse → Medium → Fine 다중 해상도 자동 검증, Richardson 외삽 점근 온도 $T_{\max,\infty}$ 및 `GCI_fine %` 산출
