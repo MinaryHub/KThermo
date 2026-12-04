@@ -6,17 +6,19 @@ pub mod gpu_solver;
 pub mod i18n;
 pub mod plots;
 pub mod renderer3d;
+pub mod theme;
 pub mod ui;
 pub mod ui_commercial;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use kthermo_core::cycles::CycleConfig;
@@ -98,6 +100,37 @@ fn sync_gpu_scene_and_commercial(
         } else {
             state.mesh_dirty_gpu = true;
         }
+    }
+
+    // Fast path: colormap / field-mode / transient-frame / legend-range changes only rewrite the
+    // vertex colors of the already-uploaded mesh (no index, wireframe or streamtube rebuild).
+    if state.color_dirty_gpu && !state.mesh_dirty_gpu {
+        let recolored = !state.cae.topo_preview_active
+            && state.field_mode != FieldMode3D::DeltaT
+            && state.solution_3d.as_ref().is_some_and(|sol| {
+                let manual_range = state
+                    .lock_color_range
+                    .then_some((state.manual_color_min, state.manual_color_max));
+                thermal_renderer.recolor_solution(
+                    queue,
+                    sol,
+                    state.cached_display_mesh.as_ref(),
+                    state.colormap,
+                    state.field_mode,
+                    state.transient_frame_idx,
+                    manual_range,
+                )
+            });
+        if !recolored {
+            state.mesh_dirty_gpu = true;
+        }
+    }
+    state.color_dirty_gpu = false;
+
+    // ΔT mode requires a saved baseline; fall back to temperature instead of showing a stale mesh.
+    if state.field_mode == FieldMode3D::DeltaT && state.cae.baseline_solution.is_none() {
+        state.field_mode = FieldMode3D::Temperature;
+        state.mesh_dirty_gpu = true;
     }
 
     if state.mesh_dirty_gpu {
@@ -185,7 +218,13 @@ pub struct KThermoApp {
     gpu: Option<GpuSurfaceState>,
     bridge: Option<KThermoBridgeServer>,
     fonts_installed: bool,
+    /// Earliest time a deferred (throttled) redraw is due — lets the event loop sleep while idle
+    /// instead of spinning at the display refresh rate.
+    next_redraw_at: Option<Instant>,
 }
+
+/// Redraw cadence while only a background job / update download is running (progress text only).
+const BACKGROUND_JOB_REDRAW: Duration = Duration::from_millis(80);
 
 impl Default for KThermoApp {
     fn default() -> Self {
@@ -201,6 +240,7 @@ impl KThermoApp {
             gpu: None,
             bridge: None,
             fonts_installed: false,
+            next_redraw_at: None,
         }
     }
 
@@ -250,41 +290,13 @@ impl KThermoApp {
         let Some(ref mut g) = self.gpu else {
             return Err("GPU surface is not active".into());
         };
-        if self.state.mesh_dirty_gpu {
-            if let Some(ref sol) = self.state.solution_3d {
-                let needs_custom = self.state.warpage_scale > 0.5
-                    || self.state.explode_factor > 1e-3
-                    || self.state.hidden_bodies.iter().any(|&h| h);
-                let display_mesh = if needs_custom {
-                    let (m, um) = kthermo_core::solver3d::build_display_mesh(
-                        &self.state.scene_3d,
-                        sol,
-                        self.state.warpage_scale,
-                        self.state.explode_factor,
-                        &self.state.hidden_bodies,
-                    );
-                    self.state.last_warpage_um = um;
-                    Some(m)
-                } else {
-                    None
-                };
-                let manual_range = self
-                    .state
-                    .lock_color_range
-                    .then_some((self.state.manual_color_min, self.state.manual_color_max));
-                g.thermal_renderer.upload_solution_with_mesh_ex(
-                    &g.device,
-                    sol,
-                    display_mesh.as_ref(),
-                    self.state.colormap,
-                    self.state.field_mode,
-                    self.state.transient_frame_idx,
-                    manual_range,
-                );
-                self.state.cached_display_mesh = display_mesh;
-                self.state.mesh_dirty_gpu = false;
-            }
-        }
+        sync_gpu_scene_and_commercial(
+            &g.device,
+            &g.queue,
+            &g.adapter_info,
+            &mut g.thermal_renderer,
+            &mut self.state,
+        );
         let mut enc = g
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -332,6 +344,7 @@ impl KThermoApp {
     }
 
     fn redraw(&mut self) {
+        self.next_redraw_at = None;
         self.serve_mcp_bridge();
         if let Some(picked) = crate::android_bridge::take_picked_file() {
             self.state.load_mesh_file(&picked);
@@ -340,7 +353,7 @@ impl KThermoApp {
         let update_active = self.state.poll_update_events();
         let animating = self.state.tick_transient_animation();
         let flow_anim = self.state.tick_flow_animation();
-        let watch_active = self.state.tick_kreate_live_watch();
+        self.state.tick_kreate_live_watch();
 
         if self.state.restart_requested {
             self.state.restart_requested = false;
@@ -499,17 +512,36 @@ impl KThermoApp {
             }
         }
 
-        if animating
+        // Event-driven repaint scheduling: continuous only while something is visibly animating;
+        // throttled while background work reports progress; otherwise sleep until input arrives.
+        let egui_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        let continuous = animating
             || flow_anim
             || self.state.transient_playing
-            || watch_active
-            || job_active
-            || update_active
-            || self.state.active_job.is_some()
-            || self.state.update_rx.is_some()
             || self.state.restart_requested
-        {
+            || egui_delay.is_zero();
+        if continuous {
             g.window.request_redraw();
+        } else {
+            let background = job_active
+                || update_active
+                || self.state.active_job.is_some()
+                || self.state.update_rx.is_some();
+            let mut wake: Option<Duration> = background.then_some(BACKGROUND_JOB_REDRAW);
+            if egui_delay < Duration::from_secs(3600) {
+                wake = Some(wake.map_or(egui_delay, |w| w.min(egui_delay)));
+            }
+            if let Some(d) = self.state.kreate_watch_next_poll_in() {
+                wake = Some(wake.map_or(d, |w| w.min(d)));
+            }
+            if let Some(d) = wake {
+                let at = Instant::now() + d;
+                self.next_redraw_at = Some(self.next_redraw_at.map_or(at, |prev| prev.min(at)));
+            }
         }
     }
 }
@@ -622,6 +654,20 @@ impl ApplicationHandler for KThermoApp {
             thermal_renderer,
             offscreen_vp,
         });
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        match self.next_redraw_at {
+            Some(at) if Instant::now() >= at => {
+                self.next_redraw_at = None;
+                if let Some(ref g) = self.gpu {
+                    g.window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {

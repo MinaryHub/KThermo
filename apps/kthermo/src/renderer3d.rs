@@ -152,6 +152,10 @@ impl OrbitCamera {
     pub fn fit_bounds(&mut self, min_b: [f32; 3], max_b: [f32; 3]) {
         let mn = Vec3::from_array(min_b);
         let mx = Vec3::from_array(max_b);
+        // Empty scenes report ±inf bounds; never poison the camera with NaN/inf.
+        if !mn.is_finite() || !mx.is_finite() || mx.cmplt(mn).any() {
+            return;
+        }
         self.target = 0.5 * (mn + mx);
         let radius = (0.5 * (mx - mn)).length().max(0.01);
         self.distance = radius * 2.55;
@@ -427,6 +431,36 @@ struct Globals {
 @group(0) @binding(0)
 var<uniform> u_globals: Globals;
 
+struct BgOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_bg(@builtin(vertex_index) vi: u32) -> BgOut {
+    var out: BgOut;
+    let x = f32((vi << 1u) & 2u);
+    let y = f32(vi & 2u);
+    out.clip_pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 1.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+@fragment
+fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
+    // Studio backdrop: cool slate gradient (lighter horizon at top) + soft radial vignette.
+    let top = vec3<f32>(0.150, 0.180, 0.245);
+    let bottom = vec3<f32>(0.030, 0.036, 0.052);
+    let t = smoothstep(0.0, 1.0, clamp(in.uv.y, 0.0, 1.0));
+    var c = mix(bottom, top, t);
+    let d = distance(in.uv, vec2<f32>(0.5, 0.56));
+    c = c * (1.0 - 0.30 * smoothstep(0.35, 1.00, d));
+    // Ordered-noise dither hides 8-bit gradient banding
+    let n = fract(sin(dot(in.clip_pos.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    c = c + vec3<f32>((n - 0.5) / 255.0);
+    return vec4<f32>(pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2)), 1.0);
+}
+
 struct MeshIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -471,15 +505,19 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let l2 = normalize(vec3<f32>(-0.62, 0.45, 0.35));
 
     let ndl1 = max(dot(n, l1), 0.0);
-    let ndl2 = max(dot(n, l2), 0.0);
+    // Soft wrap lighting on the fill light keeps shadowed fins readable
+    let ndl2 = clamp((dot(n, l2) + 0.35) / 1.35, 0.0, 1.0);
     let h1 = normalize(l1 + v);
-    let spec = pow(max(dot(n, h1), 0.0), 36.0) * 0.18;
-    let hemi = 0.38 + 0.12 * (0.5 * n.z + 0.5);
-    let shade = hemi + 0.50 * ndl1 + 0.18 * ndl2;
+    let spec = pow(max(dot(n, h1), 0.0), 48.0) * 0.16;
+    // Sky/ground hemispherical ambient (Z-up)
+    let hemi = mix(0.38, 0.56, 0.5 * n.z + 0.5);
+    let shade = hemi + 0.46 * ndl1 + 0.16 * ndl2;
+    // Cool rim light separates silhouettes from the dark backdrop
+    let rim = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 3.0);
 
     // Linearize vertex sRGB color so hardware Rgba8UnormSrgb encodes once accurately
     let base_lin = pow(clamp(in.color, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
-    var lit = base_lin * shade + vec3<f32>(spec);
+    var lit = base_lin * shade + vec3<f32>(spec) + vec3<f32>(0.30, 0.42, 0.62) * (rim * 0.10);
 
     // Crisp anti-aliased isotherm contour lines
     if u_globals.params.y > 0.5 {
@@ -694,6 +732,7 @@ struct CachedFlowCurve {
 }
 
 pub struct ThermalRenderer3D {
+    bg_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     xray_mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
@@ -707,6 +746,10 @@ pub struct ThermalRenderer3D {
     vertex_buf: Option<wgpu::Buffer>,
     index_buf: Option<wgpu::Buffer>,
     index_count: u32,
+    /// Vertex count of the last full thermal mesh upload (enables the recolor-only fast path).
+    mesh_vertex_count: usize,
+    /// `true` while `vertex_buf` holds the standard thermal mesh (not A/B diff or topology preview).
+    recolor_ok: bool,
     wireframe_line_buf: Option<wgpu::Buffer>,
     wireframe_line_count: u32,
     grid_line_buf: Option<wgpu::Buffer>,
@@ -733,6 +776,8 @@ pub struct ThermalRenderer3D {
 pub struct OffscreenViewport {
     pub color_tex: wgpu::Texture,
     pub render_view: wgpu::TextureView,
+    /// Multisampled color target (resolved into `render_view`) when MSAA is enabled.
+    pub msaa_view: Option<wgpu::TextureView>,
     pub depth_view: wgpu::TextureView,
     pub egui_tex_id: Option<egui::TextureId>,
     pub width: u32,
@@ -743,6 +788,17 @@ impl OffscreenViewport {
     pub const RENDER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
     pub const SAMPLED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
     pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+    /// 4× MSAA: guaranteed by WebGPU for `Rgba8UnormSrgb` + `Depth32Float` on every backend
+    /// (Vulkan, Metal, DX12, GLES) and removes the jagged fin/edge aliasing of the 3D viewport.
+    pub const MSAA_SAMPLES: u32 = 4;
+
+    pub fn multisample_state() -> wgpu::MultisampleState {
+        wgpu::MultisampleState {
+            count: Self::MSAA_SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        }
+    }
 
     pub fn new(
         device: &wgpu::Device,
@@ -776,6 +832,25 @@ impl OffscreenViewport {
         let egui_tex_id = egui_renderer
             .map(|r| r.register_native_texture(device, &sampled_view, wgpu::FilterMode::Linear));
 
+        let msaa_view = (Self::MSAA_SAMPLES > 1).then(|| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("kthermo msaa color"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: Self::MSAA_SAMPLES,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: Self::RENDER_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        });
+
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("kthermo depth"),
             size: wgpu::Extent3d {
@@ -784,7 +859,7 @@ impl OffscreenViewport {
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: Self::MSAA_SAMPLES,
             dimension: wgpu::TextureDimension::D2,
             format: Self::DEPTH_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -795,6 +870,7 @@ impl OffscreenViewport {
         Self {
             color_tex,
             render_view,
+            msaa_view,
             depth_view,
             egui_tex_id,
             width: w,
@@ -985,7 +1061,7 @@ impl ThermalRenderer3D {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: OffscreenViewport::multisample_state(),
             multiview_mask: None,
             cache: None,
         });
@@ -1030,7 +1106,7 @@ impl ThermalRenderer3D {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: OffscreenViewport::multisample_state(),
             multiview_mask: None,
             cache: None,
         });
@@ -1072,7 +1148,7 @@ impl ThermalRenderer3D {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: OffscreenViewport::multisample_state(),
             multiview_mask: None,
             cache: None,
         });
@@ -1119,7 +1195,7 @@ impl ThermalRenderer3D {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: OffscreenViewport::multisample_state(),
             multiview_mask: None,
             cache: None,
         });
@@ -1155,7 +1231,7 @@ impl ThermalRenderer3D {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: OffscreenViewport::multisample_state(),
             multiview_mask: None,
             cache: None,
         });
@@ -1214,7 +1290,7 @@ impl ThermalRenderer3D {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: OffscreenViewport::multisample_state(),
             multiview_mask: None,
             cache: None,
         });
@@ -1251,10 +1327,47 @@ impl ThermalRenderer3D {
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: Default::default(),
+                multisample: OffscreenViewport::multisample_state(),
                 multiview_mask: None,
                 cache: None,
             });
+
+        // Full-screen studio backdrop (vertical gradient + vignette + dither), drawn first each frame.
+        let bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kthermo backdrop pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_bg"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_bg"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OffscreenViewport::RENDER_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: OffscreenViewport::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: OffscreenViewport::multisample_state(),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let particle_buf_bytes =
             (MAX_PARTICLE_VERTS * std::mem::size_of::<ParticleVertex>()) as u64;
@@ -1273,6 +1386,7 @@ impl ThermalRenderer3D {
 
         let _ = &bind_layout;
         Self {
+            bg_pipeline,
             mesh_pipeline,
             xray_mesh_pipeline,
             line_pipeline,
@@ -1301,6 +1415,8 @@ impl ThermalRenderer3D {
             iso_vbuf: None,
             iso_ibuf: None,
             iso_icount: 0,
+            mesh_vertex_count: 0,
+            recolor_ok: false,
             cached_flux_curves: Vec::new(),
             cached_cfd_curves: Vec::new(),
             flow_ext: 0.08,
@@ -1341,33 +1457,32 @@ impl ThermalRenderer3D {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn upload_solution_with_mesh_ex(
+    /// Maps the selected scalar field (temperature / heat flux / stress, optionally at a transient
+    /// frame) to colormapped vertices and updates `scalar_range` for the legend.
+    fn build_colored_vertices(
         &mut self,
-        device: &wgpu::Device,
         sol: &ThermalSolution3D,
-        override_mesh: Option<&kthermo_core::mesh3d::TriMesh>,
+        mesh: &kthermo_core::mesh3d::TriMesh,
         colormap: ColormapKind,
         field_mode: FieldMode3D,
         transient_frame: Option<usize>,
         manual_range: Option<(f32, f32)>,
-    ) {
-        let _ = &self.bind_layout;
-        let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
-        self.scene_bounds = (sol.grid_min, sol.grid_max);
-
-        let scalars: Vec<f32> = match field_mode {
+    ) -> Vec<ThermalVertex> {
+        let scalars: &[f32];
+        let celsius: Vec<f32>;
+        match field_mode {
             FieldMode3D::Temperature => {
-                if let Some(fi) = transient_frame.and_then(|idx| sol.transient_frames.get(idx)) {
-                    fi.vertex_temps_k.iter().map(|&k| k - 273.15).collect()
-                } else {
-                    sol.vertex_temps_k.iter().map(|&k| k - 273.15).collect()
-                }
+                let src = transient_frame
+                    .and_then(|idx| sol.transient_frames.get(idx))
+                    .map(|fi| fi.vertex_temps_k.as_slice())
+                    .unwrap_or(sol.vertex_temps_k.as_slice());
+                celsius = src.iter().map(|&k| k - 273.15).collect();
+                scalars = &celsius;
             }
-            FieldMode3D::HeatFlux => sol.vertex_flux_w_m2.clone(),
-            FieldMode3D::ThermalStress => sol.vertex_stress_mpa.clone(),
-            FieldMode3D::DeltaT => vec![0.0; mesh.positions.len()],
-        };
+            FieldMode3D::HeatFlux => scalars = &sol.vertex_flux_w_m2,
+            FieldMode3D::ThermalStress => scalars = &sol.vertex_stress_mpa,
+            FieldMode3D::DeltaT => scalars = &[],
+        }
 
         // Keep color legend fixed across the full transient range during animation playback
         let (s_min, s_max) = if let Some((mlo, mhi)) = manual_range {
@@ -1388,10 +1503,14 @@ impl ThermalRenderer3D {
             }
             (g_min, g_max)
         } else {
-            (
-                scalars.iter().copied().fold(f32::INFINITY, f32::min),
-                scalars.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-            )
+            // NaN-safe min/max (fluid/void samples are skipped)
+            scalars
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                    (lo.min(v), hi.max(v))
+                })
         };
         let (lo, hi) = if s_min.is_finite() && s_max.is_finite() {
             if (s_max - s_min).abs() < 1e-3 {
@@ -1405,19 +1524,81 @@ impl ThermalRenderer3D {
         self.scalar_range = (lo, hi);
         let span = (hi - lo).max(1e-4);
 
-        let mut verts = Vec::with_capacity(mesh.positions.len());
-        for (i, &pos) in mesh.positions.iter().enumerate() {
-            let nrm = mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
-            let val = scalars.get(i).copied().unwrap_or(lo);
-            let norm = ((val - lo) / span).clamp(0.0, 1.0);
-            let col = colormap.sample(norm);
-            verts.push(ThermalVertex {
-                pos,
-                normal: nrm,
-                color: col,
-                scalar_norm: norm,
-            });
+        mesh.positions
+            .iter()
+            .enumerate()
+            .map(|(i, &pos)| {
+                let nrm = mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+                let val = scalars.get(i).copied().filter(|v| v.is_finite()).unwrap_or(lo);
+                let norm = ((val - lo) / span).clamp(0.0, 1.0);
+                ThermalVertex {
+                    pos,
+                    normal: nrm,
+                    color: colormap.sample(norm),
+                    scalar_norm: norm,
+                }
+            })
+            .collect()
+    }
+
+    /// Fast path for colormap / field-mode / transient-frame changes: rewrites only the colors of the
+    /// already-uploaded mesh (no index, wireframe, grid or streamtube rebuild). Returns `false` when
+    /// the GPU geometry does not match and a full [`Self::upload_solution_with_mesh_ex`] is required.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recolor_solution(
+        &mut self,
+        queue: &wgpu::Queue,
+        sol: &ThermalSolution3D,
+        override_mesh: Option<&kthermo_core::mesh3d::TriMesh>,
+        colormap: ColormapKind,
+        field_mode: FieldMode3D,
+        transient_frame: Option<usize>,
+        manual_range: Option<(f32, f32)>,
+    ) -> bool {
+        if !self.recolor_ok || field_mode == FieldMode3D::DeltaT {
+            return false;
         }
+        let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
+        if mesh.positions.len() != self.mesh_vertex_count || self.vertex_buf.is_none() {
+            return false;
+        }
+        let verts = self.build_colored_vertices(
+            sol,
+            mesh,
+            colormap,
+            field_mode,
+            transient_frame,
+            manual_range,
+        );
+        if let Some(vbuf) = &self.vertex_buf {
+            queue.write_buffer(vbuf, 0, bytemuck::cast_slice(&verts));
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_solution_with_mesh_ex(
+        &mut self,
+        device: &wgpu::Device,
+        sol: &ThermalSolution3D,
+        override_mesh: Option<&kthermo_core::mesh3d::TriMesh>,
+        colormap: ColormapKind,
+        field_mode: FieldMode3D,
+        transient_frame: Option<usize>,
+        manual_range: Option<(f32, f32)>,
+    ) {
+        let _ = &self.bind_layout;
+        let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
+        self.scene_bounds = (sol.grid_min, sol.grid_max);
+
+        let verts = self.build_colored_vertices(
+            sol,
+            mesh,
+            colormap,
+            field_mode,
+            transient_frame,
+            manual_range,
+        );
 
         let flat_indices: Vec<u32> = mesh.indices.iter().flatten().copied().collect();
         self.index_count = flat_indices.len() as u32;
@@ -1426,7 +1607,7 @@ impl ThermalRenderer3D {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("kthermo mesh vbuf"),
                     contents: bytemuck::cast_slice(&verts),
-                    usage: wgpu::BufferUsages::VERTEX,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 }),
             );
             self.index_buf = Some(
@@ -1440,6 +1621,8 @@ impl ThermalRenderer3D {
             self.vertex_buf = None;
             self.index_buf = None;
         }
+        self.mesh_vertex_count = verts.len();
+        self.recolor_ok = !verts.is_empty() && !flat_indices.is_empty();
 
         // Deduplicated wireframe edge overlay buffer (capped for huge meshes to stay crisp & 60 FPS)
         let mut wf_lines = Vec::new();
@@ -1861,6 +2044,7 @@ impl ThermalRenderer3D {
         sol: &ThermalSolution3D,
         diff: &kthermo_core::post3d::AbDiffSummary,
     ) {
+        self.recolor_ok = false;
         let mesh = &sol.combined_mesh;
         let max_abs = diff
             .min_vertex_dt_c
@@ -2011,6 +2195,7 @@ impl ThermalRenderer3D {
         if m.positions.is_empty() || m.indices.is_empty() {
             return;
         }
+        self.recolor_ok = false;
         let (mn, mx) = m.bounds();
         self.scene_bounds = (mn, mx);
         let z_span = (mx[2] - mn[2]).max(1e-4);
@@ -2249,12 +2434,16 @@ impl ThermalRenderer3D {
             }
         }
 
+        let (color_view, resolve_target) = match target.msaa_view.as_ref() {
+            Some(msaa) => (msaa, Some(&target.render_view)),
+            None => (&target.render_view, None),
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("kthermo 3d pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.render_view,
+                view: color_view,
                 depth_slice: None,
-                resolve_target: None,
+                resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
                         r: 0.014,
@@ -2269,7 +2458,7 @@ impl ThermalRenderer3D {
                 view: &target.depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+                    store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
             }),
@@ -2279,6 +2468,9 @@ impl ThermalRenderer3D {
         });
 
         pass.set_bind_group(0, &self.bind_group, &[]);
+
+        pass.set_pipeline(&self.bg_pipeline);
+        pass.draw(0..3, 0..1);
 
         if let Some(gbuf) = &self.grid_line_buf {
             if self.grid_line_count > 0 {

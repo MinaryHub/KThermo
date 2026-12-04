@@ -89,7 +89,7 @@ pub fn draw_cycle_diagram(ui: &mut Ui, cycle: &CycleResult, kind: DiagramKind, l
 
     let pad_l = 62.0;
     let pad_r = 22.0;
-    let pad_t = 22.0;
+    let pad_t = 30.0;
     let pad_b = 40.0;
     let plot = Rect::from_min_max(
         Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
@@ -158,49 +158,78 @@ pub fn draw_cycle_diagram(ui: &mut Ui, cycle: &CycleResult, kind: DiagramKind, l
         )
     };
 
-    // Grid lines & numeric ticks
+    // Grid lines & "nice" rounded numeric ticks (decades on log-pressure axes)
     let grid_stroke = Stroke::new(1.0, Color32::from_rgb(30, 38, 52));
     let label_col = Color32::from_rgb(155, 168, 190);
-    for i in 0..=5 {
-        let f = i as f64 / 5.0;
-        let xv = x0 + f * (x1 - x0);
-        let sx = plot.left() + (f as f32) * plot.width();
+    let x_ticks = crate::theme::nice_ticks(x0, x1, 6);
+    let x_dec = crate::theme::tick_decimals(&x_ticks);
+    for &xv in &x_ticks {
+        let sx = to_screen(xv, y0).x;
         painter.line_segment(
             [Pos2::new(sx, plot.top()), Pos2::new(sx, plot.bottom())],
             grid_stroke,
         );
+        let txt = format!("{xv:.x_dec$}");
         painter.text(
             Pos2::new(sx, plot.bottom() + 6.0),
             Align2::CENTER_TOP,
-            format!("{xv:.2}"),
-            FontId::monospace(11.0),
+            txt,
+            FontId::monospace(10.5),
             label_col,
         );
-
-        let yv = y0 + f * (y1 - y0);
-        let sy = plot.bottom() - (f as f32) * plot.height();
+    }
+    let log_y = matches!(kind, DiagramKind::Ph | DiagramKind::Pv);
+    let y_ticks = if log_y {
+        // log10(kPa) axis: label 1-2-5 per decade when the range is narrow, decades otherwise
+        let mut t = Vec::new();
+        let d0 = y0.floor() as i32;
+        let d1 = y1.ceil() as i32;
+        let subs: &[f64] = if d1 - d0 <= 3 { &[1.0, 2.0, 5.0] } else { &[1.0] };
+        for d in d0..=d1 {
+            for m in subs {
+                let v = (m * 10_f64.powi(d)).log10();
+                if v >= y0 && v <= y1 {
+                    t.push(v);
+                }
+            }
+        }
+        t
+    } else {
+        crate::theme::nice_ticks(y0, y1, 6)
+    };
+    let y_dec = crate::theme::tick_decimals(&y_ticks);
+    for &yv in &y_ticks {
+        let sy = to_screen(x0, yv).y;
         painter.line_segment(
             [Pos2::new(plot.left(), sy), Pos2::new(plot.right(), sy)],
             grid_stroke,
         );
-        let y_txt = if matches!(kind, DiagramKind::Ph | DiagramKind::Pv) {
+        let y_txt = if log_y {
             let p_kpa = 10_f64.powf(yv);
             if p_kpa >= 1000.0 {
-                format!("{:.1}M", p_kpa * 1e-3)
-            } else {
+                format!("{}M", crate::theme::format_compact((p_kpa * 1e-3) as f32))
+            } else if p_kpa >= 1.0 {
                 format!("{p_kpa:.0}")
+            } else {
+                format!("{p_kpa:.2}")
             }
         } else {
-            format!("{yv:.0}")
+            format!("{yv:.y_dec$}")
         };
         painter.text(
             Pos2::new(plot.left() - 6.0, sy),
             Align2::RIGHT_CENTER,
             y_txt,
-            FontId::monospace(11.0),
+            FontId::monospace(10.5),
             label_col,
         );
     }
+    painter.rect_stroke(
+        plot,
+        0.0,
+        Stroke::new(1.0, Color32::from_rgb(52, 64, 86)),
+        egui::StrokeKind::Outside,
+    );
 
     let clip = painter.with_clip_rect(plot);
 
@@ -376,27 +405,49 @@ pub fn draw_exergy_bars(ui: &mut Ui, cycle: &CycleResult, lang: Lang) {
     }
 }
 
-/// Draws transient `T_max(t)` and `T_mean(t)` curves when transient frames exist.
+/// Draws transient `T_max(t)` and `T_mean(t)` curves (with time/temperature ticks and a legend)
+/// when transient frames exist.
 pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: Lang) {
     if frames.len() < 2 {
         return;
     }
-    let desired = Vec2::new(ui.available_width().max(180.0), 135.0);
+    let desired = Vec2::new(ui.available_width().max(180.0), 150.0);
     let (resp, painter) = ui.allocate_painter(desired, Sense::hover());
     let r = resp.rect;
-    painter.rect_filled(r, 6.0, Color32::from_rgb(16, 20, 30));
-    let plot = r.shrink2(Vec2::new(38.0, 20.0));
-    let t_end = frames.last().map(|f| f.time_s).unwrap_or(1.0).max(0.1);
-    let c_min = frames
+    painter.rect_filled(r, 6.0, Color32::from_rgb(14, 18, 28));
+    painter.rect_stroke(
+        r,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgb(40, 50, 68)),
+        egui::StrokeKind::Inside,
+    );
+    let plot = Rect::from_min_max(
+        Pos2::new(r.left() + 40.0, r.top() + 22.0),
+        Pos2::new(r.right() - 10.0, r.bottom() - 20.0),
+    );
+    if plot.width() < 30.0 || plot.height() < 30.0 {
+        return;
+    }
+    let t_end = frames
+        .last()
+        .map(|f| f.time_s)
+        .filter(|t| t.is_finite())
+        .unwrap_or(1.0)
+        .max(0.1);
+    let finite_c = |k: f64| (k - 273.15).is_finite().then_some(k - 273.15);
+    let c_min_raw = frames
         .iter()
-        .map(|f| f.t_min_k - 273.15)
-        .fold(f64::INFINITY, f64::min)
-        - 1.0;
-    let c_max = frames
+        .filter_map(|f| finite_c(f.t_min_k))
+        .fold(f64::INFINITY, f64::min);
+    let c_max_raw = frames
         .iter()
-        .map(|f| f.t_max_k - 273.15)
-        .fold(f64::NEG_INFINITY, f64::max)
-        + 1.0;
+        .filter_map(|f| finite_c(f.t_max_k))
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !c_min_raw.is_finite() || !c_max_raw.is_finite() {
+        return;
+    }
+    let pad = ((c_max_raw - c_min_raw) * 0.08).max(0.5);
+    let (c_min, c_max) = (c_min_raw - pad, c_max_raw + pad);
 
     let map = |time_s: f64, c: f64| -> Pos2 {
         let fx = (time_s / t_end) as f32;
@@ -406,6 +457,38 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
             plot.bottom() - fy * plot.height(),
         )
     };
+
+    let grid = Stroke::new(1.0, Color32::from_rgb(30, 38, 52));
+    let tick_col = Color32::from_rgb(140, 154, 178);
+    let yt = crate::theme::nice_ticks(c_min, c_max, 4);
+    let yd = crate::theme::tick_decimals(&yt);
+    for &c in &yt {
+        let y = map(0.0, c).y;
+        painter.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], grid);
+        painter.text(
+            Pos2::new(plot.left() - 5.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{c:.yd$}"),
+            FontId::monospace(9.5),
+            tick_col,
+        );
+    }
+    let xt = crate::theme::nice_ticks(0.0, t_end, 5);
+    let xd = crate::theme::tick_decimals(&xt);
+    for &t in &xt {
+        let x = map(t, c_min).x;
+        painter.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())], grid);
+        painter.text(
+            Pos2::new(x, plot.bottom() + 3.0),
+            Align2::CENTER_TOP,
+            format!("{t:.xd$}s"),
+            FontId::monospace(9.5),
+            tick_col,
+        );
+    }
+
+    let max_col = Color32::from_rgb(252, 110, 75);
+    let mean_col = Color32::from_rgb(88, 196, 252);
     let max_pts: Vec<Pos2> = frames
         .iter()
         .map(|f| map(f.time_s, f.t_max_k - 273.15))
@@ -414,29 +497,66 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
         .iter()
         .map(|f| map(f.time_s, f.t_mean_k - 273.15))
         .collect();
-    painter.add(egui::Shape::line(
-        max_pts,
-        Stroke::new(2.2, Color32::from_rgb(252, 110, 75)),
-    ));
-    painter.add(egui::Shape::line(
-        mean_pts,
-        Stroke::new(1.8, Color32::from_rgb(88, 196, 252)),
-    ));
+    painter.add(egui::Shape::line(mean_pts, Stroke::new(1.8, mean_col)));
+    painter.add(egui::Shape::line(max_pts, Stroke::new(2.2, max_col)));
+
     painter.text(
-        Pos2::new(plot.left(), r.top() + 3.0),
+        Pos2::new(r.left() + 8.0, r.top() + 4.0),
         Align2::LEFT_TOP,
         format!(
             "{} ({:.1}°C → {:.1}°C)",
-            lang.pick("시간별 최고/평균 온도 변화", "Transient T_max / T_mean"),
-            c_min + 1.0,
-            c_max - 1.0
+            lang.pick("시간별 온도 변화", "Transient temperature"),
+            c_min_raw,
+            c_max_raw
         ),
         FontId::proportional(11.0),
         Color32::from_rgb(185, 198, 218),
     );
+    // Legend
+    let mut lx = r.right() - 10.0;
+    for (lbl, col) in [("T_mean", mean_col), ("T_max", max_col)] {
+        let g = painter.layout_no_wrap(lbl.to_string(), FontId::proportional(10.5), col);
+        lx -= g.size().x;
+        painter.galley(Pos2::new(lx, r.top() + 5.0), g.clone(), col);
+        lx -= 16.0;
+        painter.line_segment(
+            [
+                Pos2::new(lx, r.top() + 11.0),
+                Pos2::new(lx + 12.0, r.top() + 11.0),
+            ],
+            Stroke::new(2.0, col),
+        );
+        lx -= 10.0;
+    }
+
+    // Hover crosshair readout
+    if let Some(p) = resp.hover_pos() {
+        if plot.contains(p) {
+            let t = ((p.x - plot.left()) / plot.width()) as f64 * t_end;
+            if let Some(f) = frames.iter().min_by(|a, b| {
+                (a.time_s - t)
+                    .abs()
+                    .partial_cmp(&(b.time_s - t).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                let x = map(f.time_s, c_min).x;
+                painter.line_segment(
+                    [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 230, 245, 110)),
+                );
+                resp.on_hover_text(format!(
+                    "t = {:.1} s\nT_max = {:.2} °C\nT_mean = {:.2} °C",
+                    f.time_s,
+                    f.t_max_k - 273.15,
+                    f.t_mean_k - 273.15
+                ));
+            }
+        }
+    }
 }
 
-/// Draws a vertical scientific colorbar legend on top of the 3D viewport.
+/// Draws a vertical scientific colorbar legend on top of the 3D viewport: smooth GPU-gradient bar,
+/// "nice" rounded tick values with compact k/M formatting, and the unit as a header.
 pub fn draw_colorbar_overlay(
     painter: &egui::Painter,
     viewport_rect: Rect,
@@ -445,51 +565,126 @@ pub fn draw_colorbar_overlay(
     max_val: f32,
     unit: &str,
 ) {
-    let bar_w = 15.0;
-    let bar_h = (viewport_rect.height() * 0.48).clamp(110.0, 240.0);
-    let right = viewport_rect.right() - 18.0;
-    let top = viewport_rect.top() + 48.0;
-    let panel = Rect::from_min_max(
-        Pos2::new(right - 78.0, top - 14.0),
-        Pos2::new(right + 6.0, top + bar_h + 14.0),
-    );
-    painter.rect_filled(panel, 7.0, Color32::from_rgba_unmultiplied(12, 16, 24, 210));
-
-    let bar = Rect::from_min_size(Pos2::new(right - bar_w, top), Vec2::new(bar_w, bar_h));
-    let steps = 36;
-    let step_h = bar_h / steps as f32;
-    for i in 0..steps {
-        let t = 1.0 - (i as f32 + 0.5) / steps as f32;
-        let [r, g, b] = colormap.sample(t);
-        let seg = Rect::from_min_size(
-            Pos2::new(bar.left(), bar.top() + i as f32 * step_h),
-            Vec2::new(bar_w, step_h + 0.8),
-        );
-        painter.rect_filled(
-            seg,
-            0.0,
-            Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8),
-        );
+    let (lo, hi) = if min_val.is_finite() && max_val.is_finite() && max_val > min_val {
+        (min_val, max_val)
+    } else {
+        (min_val, min_val + 1.0)
+    };
+    if !lo.is_finite() {
+        return;
     }
+    let bar_w = 14.0;
+    let bar_h = (viewport_rect.height() * 0.46).clamp(110.0, 260.0);
+    let right = viewport_rect.right() - 16.0;
+    let top = viewport_rect.top() + 56.0;
+    let bar = Rect::from_min_size(Pos2::new(right - bar_w, top), Vec2::new(bar_w, bar_h));
+
+    let mut ticks = crate::theme::nice_ticks(lo as f64, hi as f64, 5);
+    ticks.retain(|v| *v >= lo as f64 - 1e-9 && *v <= hi as f64 + 1e-9);
+    let decimals = crate::theme::tick_decimals(&ticks);
+    let fmt = |v: f64| -> String {
+        if v.abs() >= 1.0e4 {
+            crate::theme::format_compact(v as f32)
+        } else {
+            format!("{v:.decimals$}")
+        }
+    };
+    let label_font = FontId::monospace(10.5);
+    let max_label_w = ticks
+        .iter()
+        .map(|v| fmt(*v))
+        .chain([crate::theme::format_compact(lo), crate::theme::format_compact(hi)])
+        .map(|txt| {
+            painter
+                .layout_no_wrap(txt, label_font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(24.0_f32, f32::max);
+    let unit_w = painter
+        .layout_no_wrap(unit.to_string(), FontId::proportional(11.0), Color32::WHITE)
+        .size()
+        .x;
+
+    let panel = Rect::from_min_max(
+        Pos2::new(
+            right - bar_w - 12.0 - max_label_w.max(unit_w - bar_w - 4.0) - 8.0,
+            top - 26.0,
+        ),
+        Pos2::new(right + 8.0, top + bar_h + 12.0),
+    );
+    painter.rect_filled(panel, 8.0, Color32::from_rgba_unmultiplied(10, 14, 22, 205));
+    painter.rect_stroke(
+        panel,
+        8.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(90, 110, 140, 90)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(right + 1.0, top - 9.0),
+        Align2::RIGHT_BOTTOM,
+        unit,
+        FontId::proportional(11.0),
+        Color32::from_rgb(203, 213, 225),
+    );
+
+    // Smooth gradient mesh (vertex colors interpolate between 48 rows)
+    let rows = 48;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=rows {
+        let f = i as f32 / rows as f32;
+        let [r, g, b] = colormap.sample(1.0 - f);
+        let col = Color32::from_rgb(
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+        );
+        let y = bar.top() + f * bar_h;
+        mesh.colored_vertex(Pos2::new(bar.left(), y), col);
+        mesh.colored_vertex(Pos2::new(bar.right(), y), col);
+        if i > 0 {
+            let base = (2 * i) as u32;
+            mesh.add_triangle(base - 2, base - 1, base);
+            mesh.add_triangle(base - 1, base + 1, base);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
     painter.rect_stroke(
         bar,
         2.0,
-        Stroke::new(1.0, Color32::from_rgb(170, 180, 200)),
-        egui::StrokeKind::Inside,
+        Stroke::new(1.0, Color32::from_rgb(150, 162, 184)),
+        egui::StrokeKind::Outside,
     );
 
-    for k in 0..=4 {
-        let frac = k as f32 / 4.0;
-        let val = max_val - frac * (max_val - min_val);
-        let y = bar.top() + frac * bar_h;
-        painter.text(
-            Pos2::new(bar.left() - 6.0, y),
-            Align2::RIGHT_CENTER,
-            format!("{val:.1}{unit}"),
-            FontId::monospace(10.8),
-            Color32::from_rgb(232, 238, 248),
+    let span = (hi - lo).max(1e-9) as f64;
+    let draw_tick = |v: f64, label: String, strong: bool| {
+        let frac = ((hi as f64 - v) / span) as f32;
+        let y = bar.top() + frac.clamp(0.0, 1.0) * bar_h;
+        painter.line_segment(
+            [Pos2::new(bar.left() - 4.0, y), Pos2::new(bar.left(), y)],
+            Stroke::new(1.0, Color32::from_rgb(170, 182, 202)),
         );
+        painter.text(
+            Pos2::new(bar.left() - 7.0, y),
+            Align2::RIGHT_CENTER,
+            label,
+            label_font.clone(),
+            if strong {
+                Color32::from_rgb(241, 245, 249)
+            } else {
+                Color32::from_rgb(203, 213, 225)
+            },
+        );
+    };
+    // Ticks that would collide with the min/max end labels are skipped
+    let min_gap = 0.075 * span;
+    for &v in &ticks {
+        if (v - lo as f64).abs() > min_gap && (hi as f64 - v).abs() > min_gap {
+            draw_tick(v, fmt(v), false);
+        }
     }
+    draw_tick(hi as f64, crate::theme::format_compact(hi), true);
+    draw_tick(lo as f64, crate::theme::format_compact(lo), true);
 }
 
 /// Interactive Parametric Sensitivity Sweep Chart (Efficiency/COP & Net Power vs Design Parameter).

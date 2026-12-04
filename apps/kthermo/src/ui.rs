@@ -75,6 +75,7 @@ use kthermo_kreate::bridge_client::{
     push_warped_glb_to_kreate, KreateContactPair, KreateEndpoint, KreateObjectSummary,
 };
 
+use crate::theme;
 use crate::i18n::{CoolingEnvironmentPreset, Lang, UxLevel, WorkspaceTab};
 use crate::plots::{
     draw_colorbar_overlay, draw_cycle_diagram, draw_doe_comparison_chart, draw_exergy_bars,
@@ -175,8 +176,12 @@ pub struct AppState {
     pub battery_spec: BatteryColdplateSpec,
     pub cooling_preset: CoolingEnvironmentPreset,
     pub scene_3d: ThermalScene3D,
-    pub solution_3d: Option<ThermalSolution3D>,
+    /// Shared, immutable 3D solution (`Arc` so per-frame UI access never deep-clones the field).
+    pub solution_3d: Option<Arc<ThermalSolution3D>>,
     pub mesh_dirty_gpu: bool,
+    /// Colors-only GPU refresh (colormap / field / transient frame / legend range changed) —
+    /// served by the renderer's recolor fast path without rebuilding geometry.
+    pub color_dirty_gpu: bool,
     pub camera: OrbitCamera,
     pub colormap: ColormapKind,
     pub field_mode: FieldMode3D,
@@ -211,6 +216,16 @@ pub struct AppState {
     pub active_job: Option<ActiveAsyncJob>,
     pub undo_stack: Vec<ThermalScene3D>,
     pub redo_stack: Vec<ThermalScene3D>,
+    /// Scene that produced the current solution (pre-edit snapshot for automatic Undo of inspector edits).
+    pub last_solved_scene: Option<ThermalScene3D>,
+    /// Debounced re-solve deadline while the user is still dragging a slider / typing a value.
+    pub pending_solve_at: Option<Instant>,
+    /// Last hover-pick inputs (pointer, camera, frame) so the CPU ray-cast only reruns when they change.
+    pub hover_pick_key: Option<[f32; 11]>,
+    /// Desktop inspector side panel visibility (toggle: `Ctrl+B`).
+    pub show_inspector: bool,
+    /// Keyboard shortcut / help overlay (`F1`).
+    pub show_shortcuts_help: bool,
 
     // Face BC builder UI state
     pub new_bc_side: FaceSide,
@@ -299,7 +314,7 @@ impl Default for AppState {
         let battery_spec = BatteryColdplateSpec::default();
         let scene_3d = ThermalScene3D::from_heatsink(&heatsink_params);
         let hidden_bodies = vec![false; scene_3d.bodies.len()];
-        let solution_3d = solve_thermal_3d(&scene_3d).ok();
+        let solution_3d = solve_thermal_3d(&scene_3d).ok().map(Arc::new);
         let mut camera = OrbitCamera::default();
         let (init_min_c, init_max_c) = if let Some(ref sol) = solution_3d {
             camera.fit_bounds(sol.grid_min, sol.grid_max);
@@ -342,6 +357,7 @@ impl Default for AppState {
             scene_3d,
             solution_3d,
             mesh_dirty_gpu: true,
+            color_dirty_gpu: false,
             camera,
             colormap: ColormapKind::Ironbow,
             field_mode: FieldMode3D::Temperature,
@@ -374,6 +390,11 @@ impl Default for AppState {
             active_job: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            last_solved_scene: None,
+            pending_solve_at: None,
+            hover_pick_key: None,
+            show_inspector: true,
+            show_shortcuts_help: false,
             new_bc_side: FaceSide::PosZ,
             new_bc_kind_idx: 0,
             new_bc_value: 5_000.0,
@@ -628,7 +649,7 @@ impl AppState {
             let cur = self.transient_frame_idx.unwrap_or(0);
             let next = (cur + steps) % n_frames;
             self.transient_frame_idx = Some(next);
-            self.mesh_dirty_gpu = true;
+            self.color_dirty_gpu = true;
         }
         true
     }
@@ -671,6 +692,53 @@ impl AppState {
         }
     }
 
+    /// Requests a re-solve after inspector edits. Rapid successive edits (slider drags, typing) are
+    /// coalesced into a single background solve once input settles, and the pre-edit scene is pushed
+    /// onto the Undo stack exactly once per edit burst.
+    pub fn request_solve_debounced(&mut self) {
+        if self.pending_solve_at.is_none() {
+            if let Some(prev) = self.last_solved_scene.take() {
+                if self.undo_stack.len() >= 25 {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(prev);
+                self.redo_stack.clear();
+            }
+        }
+        self.pending_solve_at = Some(Instant::now() + std::time::Duration::from_millis(280));
+    }
+
+    /// Fires a pending debounced solve once its deadline passed and no pointer button is held.
+    /// Returns the remaining wait (for repaint scheduling) while still pending.
+    pub fn tick_pending_solve(&mut self, pointer_down: bool) -> Option<std::time::Duration> {
+        let due = self.pending_solve_at?;
+        let now = Instant::now();
+        if now >= due && !pointer_down {
+            self.pending_solve_at = None;
+            self.start_3d_solver_async();
+            None
+        } else {
+            Some(
+                due.saturating_duration_since(now)
+                    .max(std::time::Duration::from_millis(30)),
+            )
+        }
+    }
+
+    /// Time until the next Kreate live-watch poll is due (`None` when live watch is off).
+    pub fn kreate_watch_next_poll_in(&self) -> Option<std::time::Duration> {
+        if !self.kreate_auto_watch {
+            return None;
+        }
+        let period = std::time::Duration::from_millis(1500);
+        Some(
+            self.kreate_last_poll
+                .map(|last| period.saturating_sub(last.elapsed()))
+                .unwrap_or_default()
+                .max(std::time::Duration::from_millis(50)),
+        )
+    }
+
     pub fn cancel_active_job(&mut self) {
         if let Some(ref job) = self.active_job {
             job.cancel_flag.store(true, Ordering::Relaxed);
@@ -700,13 +768,15 @@ impl AppState {
         } else {
             sol.diagnosis_en.clone()
         };
-        self.solution_3d = Some(sol);
+        self.solution_3d = Some(Arc::new(sol));
         self.sync_hidden_bodies_len();
         self.mesh_dirty_gpu = true;
     }
 
     /// Synchronous 3D solve (used for MCP live bridge & headless showcase).
     pub fn run_3d_solver(&mut self) {
+        self.pending_solve_at = None;
+        self.last_solved_scene = Some(self.scene_3d.clone());
         match solve_thermal_3d(&self.scene_3d) {
             Ok(sol) => self.apply_3d_solution(sol),
             Err(e) => {
@@ -720,7 +790,9 @@ impl AppState {
         if let Some(ref prev) = self.active_job {
             prev.cancel_flag.store(true, Ordering::Relaxed);
         }
+        self.pending_solve_at = None;
         let scene = self.scene_3d.clone();
+        self.last_solved_scene = Some(scene.clone());
         let progress_pct = Arc::new(AtomicU8::new(2));
         let stage_text = Arc::new(Mutex::new("3D FVM 솔버 시작 중...".to_string()));
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1106,6 +1178,59 @@ impl AppState {
         }
     }
 
+    /// Native "Save project" dialog → `.kthermo` (atomic write via `save_project`).
+    #[cfg(not(target_os = "android"))]
+    pub fn save_project_dialog(&mut self) {
+        let default_name = {
+            let t: String = self
+                .scene_3d
+                .title
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            if t.trim_matches('_').is_empty() {
+                "project.kthermo".to_string()
+            } else {
+                format!("{t}.kthermo")
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("KThermo Project", &["kthermo", "json"])
+            .save_file()
+        {
+            match save_project(&path, &self.to_project()) {
+                Ok(()) => {
+                    self.status_toast = format!("프로젝트 저장 완료: {}", path.display());
+                }
+                Err(e) => {
+                    self.status_toast = format!("프로젝트 저장 오류: {e}");
+                }
+            }
+        }
+    }
+
+    /// Native "Open project" dialog for `.kthermo` / `.json` workspaces.
+    #[cfg(not(target_os = "android"))]
+    pub fn open_project_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("KThermo Project", &["kthermo", "json"])
+            .pick_file()
+        {
+            match load_project(&path) {
+                Ok(proj) => {
+                    let nm = proj.name.clone();
+                    self.push_undo_snapshot();
+                    self.load_from_project(proj);
+                    self.status_toast = format!("프로젝트 불러오기 완료: {nm}");
+                }
+                Err(e) => {
+                    self.status_toast = format!("프로젝트 열기 오류: {e}");
+                }
+            }
+        }
+    }
+
     pub fn handle_dropped_file(&mut self, path: &std::path::Path) {
         let ext = path
             .extension()
@@ -1345,8 +1470,16 @@ impl AppState {
             FlashPairUi::PX => state_px(self.eos_fluid, p, self.eos_quality),
             FlashPairUi::TX => state_tx(self.eos_fluid, t, self.eos_quality),
         };
-        if let Ok(st) = res {
-            self.eos_state = Some(st);
+        match res {
+            Ok(st) => self.eos_state = Some(st),
+            Err(e) => {
+                // Do not silently keep showing the previous (now mismatching) state
+                self.eos_state = None;
+                self.status_toast = format!(
+                    "{} {e}",
+                    self.lang.pick("상태량 계산 오류:", "Property flash error:")
+                );
+            }
         }
     }
 }
@@ -1377,20 +1510,7 @@ pub fn install_korean_fonts_and_theme(ctx: &egui::Context) {
     mono.insert(1, "Pretendard".into());
     ctx.set_fonts(fonts);
 
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = Color32::from_rgb(18, 22, 31);
-    style.visuals.window_fill = Color32::from_rgb(22, 27, 38);
-    style.visuals.extreme_bg_color = Color32::from_rgb(11, 14, 21);
-    style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 32, 45);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(32, 40, 56);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(46, 58, 82);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(245, 132, 54);
-    style.visuals.selection.bg_fill = Color32::from_rgb(42, 118, 186);
-    style.spacing.item_spacing = Vec2::new(7.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 6.0);
-    ctx.set_style_of(egui::Theme::Dark, style);
-    ctx.set_theme(egui::ThemePreference::Dark);
+    crate::theme::apply_theme(ctx);
 }
 
 pub fn draw_app_ui(
@@ -1417,12 +1537,12 @@ pub fn draw_app_ui(
                 style.spacing.interact_size = Vec2::new(40.0, 32.0);
                 style.spacing.button_padding = Vec2::new(10.0, 7.0);
                 style.spacing.item_spacing = Vec2::new(7.0, 7.0);
-                style.spacing.slider_rail_height = 10.0;
+                style.spacing.slider_rail_height = 8.0;
             } else {
                 style.spacing.interact_size = Vec2::new(40.0, 18.0);
-                style.spacing.button_padding = Vec2::new(10.0, 6.0);
-                style.spacing.item_spacing = Vec2::new(7.0, 6.0);
-                style.spacing.slider_rail_height = 8.0;
+                style.spacing.button_padding = Vec2::new(10.0, 5.0);
+                style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+                style.spacing.slider_rail_height = 6.0;
             }
             ctx.set_style_of(egui::Theme::Dark, style);
         }
@@ -1440,51 +1560,9 @@ pub fn draw_app_ui(
         state.handle_dropped_file(&path);
     }
 
-    // v0.8.0: Global Keyboard Shortcuts (when not typing in a text field)
+    // Global Keyboard Shortcuts (ignored while typing in a text field)
     if !ctx.egui_wants_keyboard_input() {
-        let (f5, key_r, k1, k2, k3, k4, space, undo, redo) = ctx.input(|i| {
-            let cmd = i.modifiers.command || i.modifiers.ctrl;
-            (
-                i.key_pressed(egui::Key::F5),
-                !cmd && i.key_pressed(egui::Key::R),
-                !cmd && i.key_pressed(egui::Key::Num1),
-                !cmd && i.key_pressed(egui::Key::Num2),
-                !cmd && i.key_pressed(egui::Key::Num3),
-                !cmd && i.key_pressed(egui::Key::Num4),
-                !cmd && i.key_pressed(egui::Key::Space),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
-                (cmd && i.key_pressed(egui::Key::Y))
-                    || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
-            )
-        });
-        if undo {
-            state.undo_3d();
-        } else if redo {
-            state.redo_3d();
-        } else if state.tab == WorkspaceTab::Thermal3D {
-            if f5 {
-                state.start_3d_solver_async();
-            } else if key_r {
-                let (mn, mx) = state.scene_3d.bounds();
-                state.camera.fit_bounds(mn, mx);
-                state.camera.set_preset(CameraViewPreset::Iso);
-            } else if k1 {
-                state.camera.set_preset(CameraViewPreset::Iso);
-            } else if k2 {
-                state.camera.set_preset(CameraViewPreset::Top);
-            } else if k3 {
-                state.camera.set_preset(CameraViewPreset::Front);
-            } else if k4 {
-                state.camera.set_preset(CameraViewPreset::Right);
-            } else if space
-                && state
-                    .solution_3d
-                    .as_ref()
-                    .is_some_and(|s| s.transient_frames.len() >= 2)
-            {
-                state.transient_playing = !state.transient_playing;
-            }
-        }
+        handle_global_shortcuts(&ctx, state);
     }
 
     // Helper closure for the Auto-Update pill label & colors (shared by Mobile & Desktop top bars)
@@ -1493,7 +1571,7 @@ pub fn draw_app_ui(
             UpdateUiStatus::Checking => (
                 state.lang.pick("확인중...", "Checking...").to_string(),
                 Color32::from_rgb(30, 58, 95),
-                Color32::from_rgb(125, 211, 252),
+                theme::INFO,
             ),
             UpdateUiStatus::Available => {
                 let tag = state
@@ -1516,7 +1594,7 @@ pub fn draw_app_ui(
                 (
                     format!("{} {pct}%", state.lang.pick("업데이트", "Updating")),
                     Color32::from_rgb(24, 78, 128),
-                    Color32::from_rgb(186, 230, 253),
+                    theme::ACCENT_SOFT,
                 )
             }
             UpdateUiStatus::Installed => (
@@ -1527,7 +1605,7 @@ pub fn draw_app_ui(
             UpdateUiStatus::UpToDate | UpdateUiStatus::Idle | UpdateUiStatus::Error(_) => (
                 format!("v{CURRENT_VERSION}"),
                 Color32::from_rgb(30, 39, 56),
-                Color32::from_rgb(148, 163, 184),
+                theme::TEXT_MUTED,
             ),
         }
     };
@@ -1545,7 +1623,7 @@ pub fn draw_app_ui(
                         RichText::new("🔥 KThermo")
                             .size(16.5)
                             .strong()
-                            .color(Color32::from_rgb(255, 168, 76)),
+                            .color(theme::BRAND),
                     );
                     let mode_lbl = if state.ux_level == UxLevel::Beginner {
                         state.lang.pick("초보", "Easy")
@@ -1558,7 +1636,7 @@ pub fn draw_app_ui(
                                 RichText::new(mode_lbl)
                                     .size(11.0)
                                     .strong()
-                                    .color(Color32::from_rgb(186, 230, 253)),
+                                    .color(theme::ACCENT_SOFT),
                             )
                             .fill(Color32::from_rgb(28, 44, 68)),
                         )
@@ -1586,7 +1664,7 @@ pub fn draw_app_ui(
                                     .color(Color32::WHITE),
                                 )
                                 .fill(if menu_active {
-                                    Color32::from_rgb(38, 102, 168)
+                                    theme::ACCENT
                                 } else {
                                     Color32::from_rgb(34, 43, 62)
                                 }),
@@ -1626,56 +1704,65 @@ pub fn draw_app_ui(
                 });
             });
     } else {
+        let wide = screen_rect.width() >= 1280.0;
         egui::Panel::top("kthermo_top_bar")
-            .exact_size(46.0)
+            .exact_size(44.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::BG_BAR)
+                    .stroke(Stroke::new(1.0, crate::theme::BORDER))
+                    .inner_margin(egui::Margin::symmetric(10, 0)),
+            )
             .show(root_ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new("🔥 KThermo")
-                            .size(17.5)
+                            .size(17.0)
                             .strong()
-                            .color(Color32::from_rgb(255, 168, 76)),
+                            .color(crate::theme::BRAND),
                     );
-                    ui.separator();
+                    ui.add_space(6.0);
 
-                    // Main Workspace Tabs
-                    for t in [
+                    // Main Workspace Tabs (full labels on wide windows, compact labels otherwise)
+                    for (i, t) in [
                         WorkspaceTab::Thermal3D,
                         WorkspaceTab::Cycles,
                         WorkspaceTab::PropsAndHx,
-                        WorkspaceTab::KreateMcp,
                         WorkspaceTab::CommercialCae,
-                    ] {
-                        let selected = state.tab == t;
-                        let btn = egui::Button::new(
-                            RichText::new(t.label(state.lang)).color(if selected {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(190, 200, 218)
-                            }),
-                        )
-                        .fill(if selected {
-                            Color32::from_rgb(38, 102, 168)
+                        WorkspaceTab::KreateMcp,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let lbl = if wide {
+                            t.label(state.lang)
                         } else {
-                            Color32::from_rgb(28, 34, 48)
-                        });
-                        if ui.add(btn).clicked() {
+                            t.short_label(state.lang)
+                        };
+                        if crate::theme::tab_button(ui, state.tab == t, lbl)
+                            .on_hover_text(format!("{}  (Ctrl+{})", t.label(state.lang), i + 1))
+                            .clicked()
+                        {
                             state.tab = t;
                         }
                     }
 
                     ui.separator();
 
-                    // Beginner <-> Expert Mode Toggle
+                    // Beginner <-> Expert segmented toggle
                     let is_beg = state.ux_level == UxLevel::Beginner;
                     if ui
                         .selectable_label(
                             is_beg,
-                            state.lang.pick("🌱 초보자 가이드", "🌱 Beginner"),
+                            if wide {
+                                state.lang.pick("🌱 초보자", "🌱 Beginner")
+                            } else {
+                                "🌱"
+                            },
                         )
                         .on_hover_text(state.lang.pick(
-                            "직관적인 슬라이더와 자동 추천 중심으로 쉽게 조작합니다",
-                            "Guided presets, intuitive cooling selectors, and plain-language diagnostics",
+                            "초보자 가이드 모드 — 직관적인 슬라이더와 자동 추천 중심으로 쉽게 조작합니다",
+                            "Beginner mode — guided presets, intuitive cooling selectors, plain-language diagnostics",
                         ))
                         .clicked()
                     {
@@ -1684,11 +1771,15 @@ pub fn draw_app_ui(
                     if ui
                         .selectable_label(
                             !is_beg,
-                            state.lang.pick("🔬 전문가 상세", "🔬 Expert"),
+                            if wide {
+                                state.lang.pick("🔬 전문가", "🔬 Expert")
+                            } else {
+                                "🔬"
+                            },
                         )
                         .on_hover_text(state.lang.pick(
-                            "격자 해상도, 비선형 T⁴ 복사, 과도해석(Crank-Nicolson), 부품별 경계조건 및 엑서지 파괴량을 직접 제어합니다",
-                            "Full control over mesh resolution, T^4 radiation, Crank-Nicolson transient steps, and exergy audit",
+                            "전문가 상세 모드 — 격자 해상도, 비선형 T⁴ 복사, 과도해석(Crank-Nicolson), 부품별 경계조건 및 엑서지 파괴량을 직접 제어합니다",
+                            "Expert mode — mesh resolution, T^4 radiation, Crank-Nicolson transient steps, and exergy audit",
                         ))
                         .clicked()
                     {
@@ -1696,7 +1787,7 @@ pub fn draw_app_ui(
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // v0.8.2 Auto-Update version / status pill
+                        // Auto-Update version / status pill
                         let (upd_label, upd_bg, upd_fg) = update_pill_spec(state);
                         if ui
                             .add(
@@ -1704,6 +1795,7 @@ pub fn draw_app_ui(
                                     RichText::new(upd_label).size(11.0).strong().color(upd_fg),
                                 )
                                 .fill(upd_bg)
+                                .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_LG))
                                 .small(),
                             )
                             .on_hover_text(state.lang.pick(
@@ -1718,39 +1810,127 @@ pub fn draw_app_ui(
                             }
                         }
 
-                        if ui
-                            .button(match state.lang {
-                                Lang::Ko => "EN",
-                                Lang::En => "한국어",
-                            })
-                            .clicked()
-                        {
-                            state.lang = match state.lang {
-                                Lang::Ko => Lang::En,
-                                Lang::En => Lang::Ko,
-                            };
-                        }
-                        if ui
-                            .small_button(state.lang.pick("모바일", "Mobile"))
-                            .on_hover_text(state.lang.pick(
-                                "모바일 터치 UI 레이아웃(하단 탭바·바텀시트·터치 HUD)으로 전환",
-                                "Switch to Mobile Touch UI layout (Bottom Nav, Bottom Sheet, Touch HUD)",
-                            ))
-                            .clicked()
-                        {
-                            state.mobile_ui_preview = true;
-                            state.mobile_sheet_snap = MobileSheetSnap::Collapsed;
-                        }
-                        if ui.small_button("A+").clicked() {
-                            state.ui_scale = (state.ui_scale + 0.1).min(1.6);
-                            ctx.set_zoom_factor(state.ui_scale);
-                        }
-                        if ui.small_button("A-").clicked() {
-                            state.ui_scale = (state.ui_scale - 0.1).max(0.8);
-                            ctx.set_zoom_factor(state.ui_scale);
-                        }
+                        // View / settings menu (language, UI scale, layout, help)
+                        ui.menu_button(state.lang.pick("⚙ 보기", "⚙ View"), |ui| {
+                            if ui
+                                .button(match state.lang {
+                                    Lang::Ko => "🌐 English",
+                                    Lang::En => "🌐 한국어",
+                                })
+                                .clicked()
+                            {
+                                state.lang = match state.lang {
+                                    Lang::Ko => Lang::En,
+                                    Lang::En => Lang::Ko,
+                                };
+                                ui.close();
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(state.lang.pick("UI 배율", "UI scale"));
+                                if ui.small_button("−").clicked() {
+                                    state.ui_scale = (state.ui_scale - 0.1).max(0.8);
+                                    ctx.set_zoom_factor(state.ui_scale);
+                                }
+                                ui.monospace(format!("{:.0}%", state.ui_scale * 100.0));
+                                if ui.small_button("+").clicked() {
+                                    state.ui_scale = (state.ui_scale + 0.1).min(1.6);
+                                    ctx.set_zoom_factor(state.ui_scale);
+                                }
+                                if ui.small_button("100%").clicked() {
+                                    state.ui_scale = 1.0;
+                                    ctx.set_zoom_factor(1.0);
+                                }
+                            });
+                            ui.separator();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        state.lang.pick("◧ 좌측 설정 패널", "◧ Inspector panel"),
+                                    )
+                                    .selected(state.show_inspector)
+                                    .shortcut_text("Ctrl+B"),
+                                )
+                                .clicked()
+                            {
+                                state.show_inspector = !state.show_inspector;
+                                ui.close();
+                            }
+                            if ui
+                                .button(state.lang.pick(
+                                    "📱 모바일 터치 레이아웃 미리보기",
+                                    "📱 Mobile touch layout preview",
+                                ))
+                                .on_hover_text(state.lang.pick(
+                                    "하단 탭바·바텀시트·터치 HUD 레이아웃으로 전환 (메뉴에서 데스크톱 복귀)",
+                                    "Switch to Bottom Nav / Bottom Sheet / Touch HUD layout",
+                                ))
+                                .clicked()
+                            {
+                                state.mobile_ui_preview = true;
+                                state.mobile_sheet_snap = MobileSheetSnap::Collapsed;
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        state.lang.pick("⌨ 단축키 도움말", "⌨ Keyboard shortcuts"),
+                                    )
+                                    .shortcut_text("F1"),
+                                )
+                                .clicked()
+                            {
+                                state.show_shortcuts_help = true;
+                                ui.close();
+                            }
+                        });
 
-                        // v0.8.0 Undo / Redo buttons
+                        #[cfg(not(target_os = "android"))]
+                        ui.menu_button(state.lang.pick("📁 파일", "📁 File"), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(state.lang.pick("📂 프로젝트 열기…", "📂 Open project…"))
+                                        .shortcut_text("Ctrl+O"),
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                                state.open_project_dialog();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(state.lang.pick("💾 프로젝트 저장…", "💾 Save project…"))
+                                        .shortcut_text("Ctrl+S"),
+                                )
+                                .on_hover_text(state.lang.pick(
+                                    "현재 3D 열해석·사이클·습공기·Kreate 부품 설정 전체를 .kthermo 프로젝트 파일로 저장",
+                                    "Save the whole workspace to a .kthermo project file",
+                                ))
+                                .clicked()
+                            {
+                                ui.close();
+                                state.save_project_dialog();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(state.lang.pick(
+                                    "📐 CAD 가져오기 (STEP/IGES/STL/OBJ)…",
+                                    "📐 Import CAD (STEP/IGES/STL/OBJ)…",
+                                ))
+                                .clicked()
+                            {
+                                ui.close();
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("CAD", &["step", "stp", "iges", "igs", "stl", "obj"])
+                                    .pick_file()
+                                {
+                                    state.handle_dropped_file(&path);
+                                }
+                            }
+                        });
+
+                        // Undo / Redo
                         if ui
                             .add_enabled(
                                 !state.redo_stack.is_empty(),
@@ -1772,64 +1952,10 @@ pub fn draw_app_ui(
                             state.undo_3d();
                         }
 
-                        #[cfg(not(target_os = "android"))]
-                        {
-                            if ui
-                                .small_button(state.lang.pick("💾 저장", "💾 Save"))
-                                .on_hover_text(state.lang.pick(
-                                    "현재 3D 열해석·사이클·습공기·Kreate 부품 설정 전체를 .kthermo 프로젝트 파일로 저장",
-                                    "Save workspace to .kthermo project file",
-                                ))
-                                .clicked()
-                            {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name("project.kthermo")
-                                    .add_filter("KThermo Project", &["kthermo", "json"])
-                                    .save_file()
-                                {
-                                    match save_project(&path, &state.to_project()) {
-                                        Ok(()) => {
-                                            state.status_toast =
-                                                format!("프로젝트 저장 완료: {}", path.display());
-                                        }
-                                        Err(e) => {
-                                            state.status_toast = format!("프로젝트 저장 오류: {e}");
-                                        }
-                                    }
-                                }
-                            }
-                            if ui
-                                .small_button(state.lang.pick("📂 열기", "📂 Open"))
-                                .on_hover_text(state.lang.pick(
-                                    ".kthermo 프로젝트 파일 불러오기",
-                                    "Open .kthermo project file",
-                                ))
-                                .clicked()
-                            {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("KThermo Project", &["kthermo", "json"])
-                                    .pick_file()
-                                {
-                                    match load_project(&path) {
-                                        Ok(proj) => {
-                                            let nm = proj.name.clone();
-                                            state.push_undo_snapshot();
-                                            state.load_from_project(proj);
-                                            state.status_toast =
-                                                format!("프로젝트 불러오기 완료: {nm}");
-                                        }
-                                        Err(e) => {
-                                            state.status_toast = format!("프로젝트 열기 오류: {e}");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
                         let kreate_col = if state.kreate_endpoint.is_some() {
-                            Color32::from_rgb(74, 222, 128)
+                            crate::theme::SUCCESS
                         } else {
-                            Color32::from_rgb(148, 163, 184)
+                            crate::theme::TEXT_MUTED
                         };
                         let kreate_txt = if let Some(ref ep) = state.kreate_endpoint {
                             format!("● Kreate :{}", ep.port)
@@ -1840,21 +1966,20 @@ pub fn draw_app_ui(
                                 .to_string()
                         };
                         if ui
-                            .add(egui::Button::new(
-                                RichText::new(kreate_txt).size(11.5).color(kreate_col),
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(kreate_txt).size(11.5).color(kreate_col),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text(state.lang.pick(
+                                "실행 중인 Kreate 3D CAD 재검색 후 연동 탭으로 이동",
+                                "Rescan running Kreate CAD and open the link tab",
                             ))
                             .clicked()
                         {
                             state.refresh_kreate();
                             state.tab = WorkspaceTab::KreateMcp;
-                        }
-
-                        if let Some(port) = state.local_bridge_port {
-                            ui.label(
-                                RichText::new(format!("MCP :{port}"))
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(96, 185, 255)),
-                            );
                         }
                     });
                 });
@@ -1896,12 +2021,12 @@ pub fn draw_app_ui(
                             let fg = if selected {
                                 Color32::WHITE
                             } else {
-                                Color32::from_rgb(148, 163, 184)
+                                theme::TEXT_MUTED
                             };
                             let accent = if selected {
-                                Color32::from_rgb(56, 189, 248)
+                                theme::ACCENT_BRIGHT
                             } else {
-                                Color32::from_rgb(100, 116, 139)
+                                theme::TEXT_FAINT
                             };
                             let btn = egui::Button::new(
                                 RichText::new(format!("{}\n{}", badge, t.short_label(state.lang)))
@@ -1927,27 +2052,91 @@ pub fn draw_app_ui(
             });
     } else {
         egui::Panel::bottom("kthermo_status_bar")
-            .exact_size(28.0)
+            .exact_size(26.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(crate::theme::BG_BAR)
+                    .stroke(Stroke::new(1.0, crate::theme::BORDER))
+                    .inner_margin(egui::Margin::symmetric(10, 0)),
+            )
             .show(root_ui, |ui| {
-                ui.horizontal(|ui| {
-                    let warn = state.status_toast.contains("경고")
-                        || state.status_toast.contains("주의")
-                        || state.status_toast.contains("오류");
-                    let col = if warn {
-                        Color32::from_rgb(251, 146, 60)
-                    } else {
-                        Color32::from_rgb(110, 231, 183)
-                    };
-                    ui.label(RichText::new(&state.status_toast).size(12.2).color(col));
+                ui.horizontal_centered(|ui| {
+                    let col = crate::theme::status_color(&state.status_toast);
+                    ui.label(RichText::new("●").size(10.0).color(col));
+                    // Right-aligned live telemetry first so the status text gets the remaining width
+                    let right_w = 430.0_f32.min(ui.available_width() * 0.55);
+                    let text_w = (ui.available_width() - right_w).max(80.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&state.status_toast).size(12.0).color(col),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(state.lang.pick(
-                                "F5:해석 | 1~4:뷰스냅 | R:리셋 | Ctrl+Z:실행취소 | CAD 드래그앤드롭 지원",
-                                "F5:Solve | 1-4:View | R:Reset | Ctrl+Z:Undo | Drop STEP/STL/IGES",
-                            ))
-                            .size(10.5)
-                            .color(Color32::from_rgb(120, 136, 160)),
-                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(state.lang.pick("⌨ 단축키 F1", "⌨ Shortcuts F1"))
+                                        .size(11.0)
+                                        .color(crate::theme::TEXT_MUTED),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            state.show_shortcuts_help = !state.show_shortcuts_help;
+                        }
+                        if let Some(port) = state.local_bridge_port {
+                            ui.label(
+                                RichText::new(format!("MCP :{port}"))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(96, 185, 255)),
+                            )
+                            .on_hover_text(state.lang.pick(
+                                "AI 에이전트용 로컬 MCP Live GUI 브리지 포트",
+                                "Local MCP Live-GUI bridge port for AI agents",
+                            ));
+                            ui.separator();
+                        }
+                        if let Some(ref job) = state.active_job {
+                            let pct = job.progress_pct.load(Ordering::Relaxed);
+                            ui.add(
+                                egui::ProgressBar::new(pct as f32 / 100.0)
+                                    .desired_width(110.0)
+                                    .desired_height(12.0)
+                                    .fill(crate::theme::ACCENT)
+                                    .text(RichText::new(format!("{pct}%")).size(10.0)),
+                            );
+                            ui.label(
+                                RichText::new(state.lang.pick(&job.label_ko, &job.label_en))
+                                    .size(11.0)
+                                    .color(crate::theme::INFO),
+                            );
+                        } else if let Some(ref sol) = state.solution_3d {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}×{}×{} · Tmax {:.1}°C · PCG {}",
+                                    sol.dims[0],
+                                    sol.dims[1],
+                                    sol.dims[2],
+                                    sol.t_max_k - 273.15,
+                                    sol.linear_iterations
+                                ))
+                                .size(11.0)
+                                .monospace()
+                                .color(crate::theme::TEXT_MUTED),
+                            )
+                            .on_hover_text(state.lang.pick(
+                                "3D 격자 해상도 · 최고 온도 · 선형 솔버 반복 횟수",
+                                "3D grid resolution · peak temperature · linear solver iterations",
+                            ));
+                        }
                     });
                 });
             });
@@ -2000,7 +2189,7 @@ pub fn draw_app_ui(
             .show(&ctx, |ui| {
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 235))
-                    .stroke(Stroke::new(2.0, Color32::from_rgb(56, 189, 248)))
+                    .stroke(Stroke::new(2.0, theme::ACCENT_BRIGHT))
                     .corner_radius(10.0)
                     .inner_margin(egui::Margin::symmetric(24, 16))
                     .show(ui, |ui| {
@@ -2011,7 +2200,7 @@ pub fn draw_app_ui(
                             ))
                             .size(15.0)
                             .strong()
-                            .color(Color32::from_rgb(186, 230, 253)),
+                            .color(theme::ACCENT_SOFT),
                         );
                     });
             });
@@ -2021,7 +2210,224 @@ pub fn draw_app_ui(
         draw_update_modal(&ctx, state);
     }
 
+    if state.show_shortcuts_help {
+        draw_shortcuts_help(&ctx, state);
+    }
+
+    // Debounced inspector re-solve (fires once the slider is released / typing pauses)
+    let pointer_down = ctx.input(|i| i.pointer.any_down());
+    if let Some(wait) = state.tick_pending_solve(pointer_down) {
+        ctx.request_repaint_after(wait);
+    }
+
     desired_viewport_px
+}
+
+/// Keyboard shortcuts shared by every workspace (see the `F1` help overlay for the full list).
+fn handle_global_shortcuts(ctx: &egui::Context, state: &mut AppState) {
+    use egui::Key;
+    struct Keys {
+        f1: bool,
+        f5: bool,
+        esc: bool,
+        undo: bool,
+        redo: bool,
+        save: bool,
+        open: bool,
+        toggle_inspector: bool,
+        tab: Option<WorkspaceTab>,
+        view: Option<CameraViewPreset>,
+        reset_view: bool,
+        space: bool,
+        wire: bool,
+        xray: bool,
+        iso: bool,
+        heat: bool,
+    }
+    let k = ctx.input(|i| {
+        let cmd = i.modifiers.command || i.modifiers.ctrl;
+        let plain = !cmd && !i.modifiers.alt;
+        let tab = if cmd {
+            [
+                (Key::Num1, WorkspaceTab::Thermal3D),
+                (Key::Num2, WorkspaceTab::Cycles),
+                (Key::Num3, WorkspaceTab::PropsAndHx),
+                (Key::Num4, WorkspaceTab::CommercialCae),
+                (Key::Num5, WorkspaceTab::KreateMcp),
+            ]
+            .into_iter()
+            .find(|(key, _)| i.key_pressed(*key))
+            .map(|(_, t)| t)
+        } else {
+            None
+        };
+        let view = if plain {
+            [
+                (Key::Num1, CameraViewPreset::Iso),
+                (Key::Num2, CameraViewPreset::Top),
+                (Key::Num3, CameraViewPreset::Front),
+                (Key::Num4, CameraViewPreset::Right),
+            ]
+            .into_iter()
+            .find(|(key, _)| i.key_pressed(*key))
+            .map(|(_, v)| v)
+        } else {
+            None
+        };
+        Keys {
+            f1: i.key_pressed(Key::F1),
+            f5: i.key_pressed(Key::F5),
+            esc: i.key_pressed(Key::Escape),
+            undo: cmd && !i.modifiers.shift && i.key_pressed(Key::Z),
+            redo: (cmd && i.key_pressed(Key::Y)) || (cmd && i.modifiers.shift && i.key_pressed(Key::Z)),
+            save: cmd && i.key_pressed(Key::S),
+            open: cmd && i.key_pressed(Key::O),
+            toggle_inspector: cmd && i.key_pressed(Key::B),
+            tab,
+            view,
+            reset_view: plain && i.key_pressed(Key::R),
+            space: plain && i.key_pressed(Key::Space),
+            wire: plain && i.key_pressed(Key::W),
+            xray: plain && i.key_pressed(Key::X),
+            iso: plain && i.key_pressed(Key::I),
+            heat: plain && i.key_pressed(Key::H),
+        }
+    });
+
+    if k.f1 {
+        state.show_shortcuts_help = !state.show_shortcuts_help;
+    }
+    if k.esc {
+        if state.show_shortcuts_help {
+            state.show_shortcuts_help = false;
+        } else if state.update_modal_open {
+            state.update_modal_open = false;
+        } else if state.mobile_menu_open {
+            state.mobile_menu_open = false;
+        } else if state.cae.face_pick_mode {
+            state.cae.face_pick_mode = false;
+            state.cae.picked_face = None;
+        } else {
+            state.picked_point = None;
+        }
+    }
+    if let Some(t) = k.tab {
+        state.tab = t;
+    }
+    if k.toggle_inspector {
+        state.show_inspector = !state.show_inspector;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if k.save {
+            state.save_project_dialog();
+        }
+        if k.open {
+            state.open_project_dialog();
+        }
+    }
+    #[cfg(target_os = "android")]
+    let _ = (k.save, k.open);
+
+    if k.undo {
+        state.undo_3d();
+        return;
+    }
+    if k.redo {
+        state.redo_3d();
+        return;
+    }
+    if state.tab != WorkspaceTab::Thermal3D {
+        return;
+    }
+    if k.f5 {
+        state.start_3d_solver_async();
+    }
+    if k.reset_view {
+        let (mn, mx) = state.scene_3d.bounds();
+        state.camera.fit_bounds(mn, mx);
+        state.camera.set_preset(CameraViewPreset::Iso);
+    }
+    if let Some(v) = k.view {
+        state.camera.set_preset(v);
+    }
+    if k.space
+        && state
+            .solution_3d
+            .as_ref()
+            .is_some_and(|s| s.transient_frames.len() >= 2)
+    {
+        state.transient_playing = !state.transient_playing;
+    }
+    if k.wire {
+        state.show_wireframe = !state.show_wireframe;
+    }
+    if k.xray {
+        state.xray_mode = !state.xray_mode;
+    }
+    if k.iso {
+        state.show_isotherms = !state.show_isotherms;
+    }
+    if k.heat {
+        state.show_flux_arrows = !state.show_flux_arrows;
+    }
+}
+
+/// `F1` overlay listing every keyboard / mouse shortcut.
+fn draw_shortcuts_help(ctx: &egui::Context, state: &mut AppState) {
+    let lang = state.lang;
+    let mut open = true;
+    let rows: &[(&str, &str, &str)] = &[
+        ("F1", "단축키 도움말 열기/닫기", "Toggle this shortcut help"),
+        ("F5", "3D 열해석 실행 (백그라운드)", "Run 3D thermal solve (background)"),
+        ("Ctrl+Z / Ctrl+Y", "실행 취소 / 다시 실행", "Undo / Redo scene change"),
+        ("Ctrl+S / Ctrl+O", "프로젝트 저장 / 열기", "Save / Open project"),
+        ("Ctrl+1 … Ctrl+5", "작업 탭 전환", "Switch workspace tab"),
+        ("Ctrl+B", "좌측 설정 패널 숨기기/보이기", "Hide / show inspector panel"),
+        ("1 / 2 / 3 / 4", "카메라 Iso / Top / Front / Right", "Camera Iso / Top / Front / Right"),
+        ("R · 더블클릭", "카메라 맞춤(리셋)", "Fit / reset camera (or double-click)"),
+        ("Space", "과도 애니메이션 재생/정지", "Play / pause transient animation"),
+        ("W / X / I / H", "와이어 / X-Ray / 등온선 / 열흐름", "Wireframe / X-Ray / Isotherms / Heat flow"),
+        ("Esc", "창 닫기 · 선택 해제", "Close dialog · clear selection"),
+        ("좌클릭 드래그", "회전 (클릭: 표면 프로브)", "Orbit (click: surface probe)"),
+        ("우/휠 드래그", "이동(Pan)", "Pan"),
+        ("휠 · 핀치", "확대/축소", "Zoom"),
+    ];
+    egui::Window::new(lang.pick("⌨ 단축키 & 조작법", "⌨ Shortcuts & Controls"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Grid::new("shortcut_help_grid")
+                .num_columns(2)
+                .spacing([18.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for (keys, ko, en) in rows {
+                        ui.label(
+                            RichText::new(*keys)
+                                .monospace()
+                                .strong()
+                                .color(crate::theme::ACCENT_SOFT),
+                        );
+                        ui.label(lang.pick(ko, en));
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(lang.pick(
+                    "STEP/IGES/STL/OBJ/.kthermo 파일은 창에 드래그앤드롭으로 바로 열 수 있습니다.",
+                    "Drop STEP/IGES/STL/OBJ/.kthermo files onto the window to open them.",
+                ))
+                .size(11.0)
+                .color(crate::theme::TEXT_MUTED),
+            );
+        });
+    if !open {
+        state.show_shortcuts_help = false;
+    }
 }
 
 fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: f32) {
@@ -2054,7 +2460,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
         .show(ctx, |ui| {
             egui::Frame::NONE
                 .fill(Color32::from_rgb(17, 23, 36))
-                .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
+                .stroke(Stroke::new(1.2, theme::ACCENT_BRIGHT))
                 .corner_radius(10.0)
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -2063,7 +2469,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                         RichText::new(lang.pick("모바일 빠른 설정", "Mobile Quick Menu"))
                             .size(14.0)
                             .strong()
-                            .color(Color32::from_rgb(226, 232, 240)),
+                            .color(theme::TEXT),
                     );
                     ui.add_space(4.0);
 
@@ -2074,7 +2480,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                             .add(
                                 egui::Button::new(lang.pick("🌱 초보자", "🌱 Beginner"))
                                     .fill(if is_beg {
-                                        Color32::from_rgb(38, 102, 168)
+                                        theme::ACCENT
                                     } else {
                                         Color32::from_rgb(28, 36, 52)
                                     })
@@ -2088,7 +2494,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                             .add(
                                 egui::Button::new(lang.pick("🔬 전문가", "🔬 Expert"))
                                     .fill(if !is_beg {
-                                        Color32::from_rgb(38, 102, 168)
+                                        theme::ACCENT
                                     } else {
                                         Color32::from_rgb(28, 36, 52)
                                     })
@@ -2234,7 +2640,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                                 RichText::new(
                                     lang.pick("자동 업데이트 센터 열기", "Open Auto-Update Center"),
                                 )
-                                .color(Color32::from_rgb(186, 230, 253)),
+                                .color(theme::ACCENT_SOFT),
                             )
                             .fill(Color32::from_rgb(24, 52, 84))
                             .min_size(Vec2::new(menu_w, 36.0)),
@@ -2268,7 +2674,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                     ui.label(
                         RichText::new(&state.status_toast)
                             .size(10.8)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .color(theme::TEXT_MUTED),
                     );
                 });
         });
@@ -2300,7 +2706,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
 
     let modal_frame = egui::Frame::NONE
         .fill(Color32::from_rgb(16, 22, 35))
-        .stroke(Stroke::new(1.5, Color32::from_rgb(56, 189, 248)))
+        .stroke(Stroke::new(1.5, theme::ACCENT_BRIGHT))
         .corner_radius(10.0)
         .inner_margin(egui::Margin::same(14));
 
@@ -2330,27 +2736,27 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                             RichText::new(format!("KThermo v{CURRENT_VERSION}"))
                                 .size(15.0)
                                 .strong()
-                                .color(Color32::from_rgb(226, 232, 240)),
+                                .color(theme::TEXT),
                         );
                         ui.separator();
                         ui.label(
                             RichText::new(lang.pick(platform.label_ko(), platform.label_en()))
                                 .size(12.0)
-                                .color(Color32::from_rgb(148, 163, 184)),
+                                .color(theme::TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (badge_txt, badge_col) = match &state.update_status {
                                 UpdateUiStatus::Idle => (
                                     lang.pick("○ 확인 대기", "○ Ready"),
-                                    Color32::from_rgb(148, 163, 184),
+                                    theme::TEXT_MUTED,
                                 ),
                                 UpdateUiStatus::Checking => (
                                     lang.pick("● 확인 중...", "● Checking..."),
-                                    Color32::from_rgb(56, 189, 248),
+                                    theme::ACCENT_BRIGHT,
                                 ),
                                 UpdateUiStatus::UpToDate => (
                                     lang.pick("● 최신 버전", "● Up to date"),
-                                    Color32::from_rgb(74, 222, 128),
+                                    theme::SUCCESS,
                                 ),
                                 UpdateUiStatus::Available => (
                                     lang.pick("▲ 새 버전 출시", "▲ Update Available"),
@@ -2358,15 +2764,15 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                                 ),
                                 UpdateUiStatus::Downloading => (
                                     lang.pick("● 업데이트 중", "● Updating"),
-                                    Color32::from_rgb(56, 189, 248),
+                                    theme::ACCENT_BRIGHT,
                                 ),
                                 UpdateUiStatus::Installed => (
                                     lang.pick("● 설치 완료 (재시작 필요)", "● Installed (Restart)"),
-                                    Color32::from_rgb(251, 191, 36),
+                                    theme::WARNING,
                                 ),
                                 UpdateUiStatus::Error(_) => (
                                     lang.pick("▲ 오류 발생", "▲ Error"),
-                                    Color32::from_rgb(248, 113, 113),
+                                    theme::DANGER,
                                 ),
                             };
                             ui.label(
@@ -2396,7 +2802,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                     ui.label(
                         RichText::new(&stage)
                             .size(12.0)
-                            .color(Color32::from_rgb(186, 230, 253)),
+                            .color(theme::ACCENT_SOFT),
                     );
                     if tot > 0 {
                         ui.label(
@@ -2406,7 +2812,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                                 format_bytes(tot)
                             ))
                             .size(11.0)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .color(theme::TEXT_MUTED),
                         );
                     }
                 });
@@ -2460,7 +2866,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                                 &rep.sha256_hex[..rep.sha256_hex.len().min(24)]
                             ))
                             .size(10.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .color(theme::TEXT_MUTED),
                         );
                     });
                 ui.add_space(8.0);
@@ -2489,7 +2895,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                         ui.label(
                             RichText::new("[Pre-release]")
                                 .size(11.0)
-                                .color(Color32::from_rgb(251, 191, 36)),
+                                .color(theme::WARNING),
                         );
                     }
                 });
@@ -2509,7 +2915,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                             sha_badge
                         ))
                         .size(11.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(theme::TEXT_MUTED),
                     );
                 }
 
@@ -2676,7 +3082,7 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                     ui.label(
                         RichText::new(format!("Repo: {}", state.update_settings.repo))
                             .size(10.5)
-                            .color(Color32::from_rgb(100, 116, 139)),
+                            .color(theme::TEXT_FAINT),
                     );
                 });
             });
@@ -2705,7 +3111,7 @@ fn draw_thermal_3d_tab(
             let mut cancel_clicked = false;
             egui::Frame::NONE
                 .fill(Color32::from_rgb(20, 32, 52))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                .stroke(Stroke::new(1.0, theme::ACCENT_BRIGHT))
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
@@ -2717,7 +3123,7 @@ fn draw_thermal_3d_tab(
                             ))
                             .size(11.5)
                             .strong()
-                            .color(Color32::from_rgb(125, 211, 252)),
+                            .color(theme::INFO),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -2739,7 +3145,7 @@ fn draw_thermal_3d_tab(
                     ui.add(
                         egui::ProgressBar::new(pct as f32 / 100.0)
                             .text(format!("{pct}% · {stage}"))
-                            .animate(true),
+                            .fill(crate::theme::ACCENT),
                     );
                 });
             if cancel_clicked {
@@ -2755,11 +3161,11 @@ fn draw_thermal_3d_tab(
                     ui.horizontal(|ui| {
                         if let Some(ref sol) = state.solution_3d {
                             let (badge_col, badge_txt) = match sol.spec_audit.overall {
-                                AuditVerdict::Pass => (Color32::from_rgb(74, 222, 128), "● PASS"),
+                                AuditVerdict::Pass => (theme::SUCCESS, "● PASS"),
                                 AuditVerdict::Marginal => {
-                                    (Color32::from_rgb(251, 191, 36), "▲ MARGINAL")
+                                    (theme::WARNING, "▲ MARGINAL")
                                 }
-                                AuditVerdict::Fail => (Color32::from_rgb(248, 113, 113), "× FAIL"),
+                                AuditVerdict::Fail => (theme::DANGER, "× FAIL"),
                             };
                             ui.label(
                                 RichText::new(badge_txt)
@@ -2778,7 +3184,7 @@ fn draw_thermal_3d_tab(
                                 ))
                                 .size(11.5)
                                 .monospace()
-                                .color(Color32::from_rgb(226, 232, 240)),
+                                .color(theme::TEXT),
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2828,7 +3234,7 @@ fn draw_thermal_3d_tab(
                         },
                     ))
                     .fill(if active {
-                        Color32::from_rgb(38, 102, 168)
+                        theme::ACCENT
                     } else {
                         Color32::from_rgb(26, 33, 48)
                     });
@@ -3058,9 +3464,9 @@ fn draw_thermal_3d_tab(
                             ui.horizontal(|ui| {
                                 let eye_lbl = if hidden { "○" } else { "●" };
                                 let eye_col = if hidden {
-                                    Color32::from_rgb(100, 116, 139)
+                                    theme::TEXT_FAINT
                                 } else {
-                                    Color32::from_rgb(56, 189, 248)
+                                    theme::ACCENT_BRIGHT
                                 };
                                 if ui
                                     .add(
@@ -3083,7 +3489,7 @@ fn draw_thermal_3d_tab(
                                 let name_col = if hidden {
                                     Color32::from_rgb(120, 130, 145)
                                 } else {
-                                    Color32::from_rgb(226, 232, 240)
+                                    theme::TEXT
                                 };
                                 ui.label(RichText::new(&body.name).strong().color(name_col));
                                 ui.with_layout(
@@ -3100,7 +3506,7 @@ fn draw_thermal_3d_tab(
                                         ui.label(
                                             RichText::new(format!("{:?}", body.material))
                                                 .size(10.5)
-                                                .color(Color32::from_rgb(148, 163, 184)),
+                                                .color(theme::TEXT_MUTED),
                                         );
                                     },
                                 );
@@ -3109,7 +3515,7 @@ fn draw_thermal_3d_tab(
                                 && body.heat_power_w > 0.0
                                 && ui
                                     .add(
-                                        Slider::new(&mut body.heat_power_w, 0.0..=300.0)
+                                        Slider::new(&mut body.heat_power_w, 0.1..=300.0)
                                             .text("Q [W]"),
                                     )
                                     .changed()
@@ -3125,7 +3531,7 @@ fn draw_thermal_3d_tab(
                             "Tip: Drag & drop STEP/IGES/STL/OBJ/.kthermo files directly onto the window.",
                         ))
                         .size(10.8)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(theme::TEXT_MUTED),
                     );
                     } // end Sidebar3DTab::Geometry
 
@@ -3282,7 +3688,7 @@ fn draw_thermal_3d_tab(
                                                 state.scene_3d = opt.best_scene;
                                                 let t_pk = opt.best_solution.t_max_k - 273.15;
                                                 let n_it = opt.iterations.len();
-                                                state.solution_3d = Some(opt.best_solution);
+                                                state.solution_3d = Some(Arc::new(opt.best_solution));
                                                 state.mesh_dirty_gpu = true;
                                                 let (mn, mx) = state.scene_3d.bounds();
                                                 state.camera.fit_bounds(mn, mx);
@@ -3523,7 +3929,7 @@ fn draw_thermal_3d_tab(
                                                 eff.k_300_w_m_k * eff.anisotropy_z_ratio
                                             ))
                                             .size(10.5)
-                                            .color(Color32::from_rgb(148, 163, 184)),
+                                            .color(theme::TEXT_MUTED),
                                         );
                                     }
                                 }
@@ -3843,7 +4249,7 @@ fn draw_thermal_3d_tab(
                     } // end Sidebar3DTab::Boundary
 
                     if need_solve {
-                        state.start_3d_solver_async();
+                        state.request_solve_debounced();
                     }
 
                     // Step 3: Results & Diagnostics Card (Tabs 3 & 4: Analysis / Verify)
@@ -3956,7 +4362,7 @@ fn draw_thermal_3d_tab(
                                     &mut cols[0],
                                     lang.pick("압력강하 ΔP", "CFD ΔP"),
                                     &format!("{:.1} Pa", cfd.pressure_drop_pa),
-                                    Color32::from_rgb(56, 189, 248),
+                                    theme::ACCENT_BRIGHT,
                                 );
                                 metric_box(
                                     &mut cols[1],
@@ -3974,7 +4380,7 @@ fn draw_thermal_3d_tab(
                             ui.label(
                                 RichText::new(lang.pick(&cfd.regime_ko, &cfd.regime_en))
                                     .size(11.5)
-                                    .color(Color32::from_rgb(125, 211, 252)),
+                                    .color(theme::INFO),
                             );
                         }
 
@@ -3993,12 +4399,12 @@ fn draw_thermal_3d_tab(
                                     state.transient_playing = !state.transient_playing;
                                     if state.transient_playing && idx == max_fi {
                                         state.transient_frame_idx = Some(0);
-                                        state.mesh_dirty_gpu = true;
+                                        state.color_dirty_gpu = true;
                                     }
                                 }
                                 if ui.small_button("⏮").clicked() {
                                     state.transient_frame_idx = Some(0);
-                                    state.mesh_dirty_gpu = true;
+                                    state.color_dirty_gpu = true;
                                 }
                                 for spd in [0.5_f32, 1.0, 2.0, 4.0] {
                                     ui.selectable_value(
@@ -4019,7 +4425,7 @@ fn draw_thermal_3d_tab(
                             {
                                 state.transient_playing = false;
                                 state.transient_frame_idx = Some(idx);
-                                state.mesh_dirty_gpu = true;
+                                state.color_dirty_gpu = true;
                             }
                             draw_transient_curve(ui, &sol.transient_frames, lang);
                         }
@@ -4212,7 +4618,7 @@ fn draw_thermal_3d_tab(
                                             .color(if jm.power_headroom_pct >= 0.0 {
                                                 Color32::from_rgb(110, 231, 183)
                                             } else {
-                                                Color32::from_rgb(248, 113, 113)
+                                                theme::DANGER
                                             }),
                                         );
                                         ui.end_row();
@@ -4312,13 +4718,13 @@ fn draw_thermal_3d_tab(
                                             );
                                             let v_col = match r.verdict {
                                                 AuditVerdict::Pass => {
-                                                    Color32::from_rgb(74, 222, 128)
+                                                    theme::SUCCESS
                                                 }
                                                 AuditVerdict::Marginal => {
                                                     Color32::from_rgb(250, 204, 21)
                                                 }
                                                 AuditVerdict::Fail => {
-                                                    Color32::from_rgb(248, 113, 113)
+                                                    theme::DANGER
                                                 }
                                             };
                                             ui.label(
@@ -4516,7 +4922,7 @@ fn draw_thermal_3d_tab(
                                 ui.label(
                                     RichText::new(lang.pick(&net.summary_ko, &net.summary_en))
                                         .size(10.6)
-                                        .color(Color32::from_rgb(125, 211, 252)),
+                                        .color(theme::INFO),
                                 );
                                 egui::Grid::new("flow_net_grid")
                                     .striped(true)
@@ -4585,9 +4991,9 @@ fn draw_thermal_3d_tab(
                                         .size(10.8)
                                         .strong()
                                         .color(if vv.all_passed {
-                                            Color32::from_rgb(74, 222, 128)
+                                            theme::SUCCESS
                                         } else {
-                                            Color32::from_rgb(248, 113, 113)
+                                            theme::DANGER
                                         }),
                                 );
                                 egui::Grid::new("vv_bench_grid")
@@ -4607,7 +5013,7 @@ fn draw_thermal_3d_tab(
                                                     .color(if c.passed {
                                                         Color32::from_rgb(110, 231, 183)
                                                     } else {
-                                                        Color32::from_rgb(248, 113, 113)
+                                                        theme::DANGER
                                                     }),
                                             );
                                             ui.end_row();
@@ -4642,12 +5048,22 @@ fn draw_thermal_3d_tab(
     };
 
     if !is_mobile {
-        egui::Panel::left("thermal_3d_inspector")
-            .default_size(375.0)
-            .resizable(true)
-            .show(root_ui, |ui| {
-                draw_inspector_body(ui, state);
-            });
+        if state.show_inspector {
+            let max_w = (ctx.content_rect().width() * 0.45).max(300.0);
+            egui::Panel::left("thermal_3d_inspector")
+                .default_size(375.0)
+                .size_range(290.0..=max_w)
+                .resizable(true)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(crate::theme::BG_PANEL)
+                        .stroke(Stroke::new(1.0, crate::theme::BORDER))
+                        .inner_margin(egui::Margin::symmetric(10, 8)),
+                )
+                .show(root_ui, |ui| {
+                    draw_inspector_body(ui, state);
+                });
+        }
     } else if state.mobile_sheet_snap != MobileSheetSnap::Collapsed {
         let screen_h = ctx.content_rect().height();
         if is_portrait {
@@ -4661,7 +5077,7 @@ fn draw_thermal_3d_tab(
                 .frame(
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(17, 22, 33))
-                        .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
+                        .stroke(Stroke::new(1.2, theme::ACCENT_BRIGHT))
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
                 .show(root_ui, |ui| {
@@ -4671,7 +5087,7 @@ fn draw_thermal_3d_tab(
                             RichText::new(lang.pick("● 3D 해석 설정 패널", "● 3D Setup Sheet"))
                                 .size(12.5)
                                 .strong()
-                                .color(Color32::from_rgb(186, 230, 253)),
+                                .color(theme::ACCENT_SOFT),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
@@ -4719,7 +5135,7 @@ fn draw_thermal_3d_tab(
                             RichText::new(lang.pick("● 3D 해석 설정", "● 3D Setup"))
                                 .size(12.5)
                                 .strong()
-                                .color(Color32::from_rgb(186, 230, 253)),
+                                .color(theme::ACCENT_SOFT),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button(lang.pick("× 접기", "× Hide")).clicked() {
@@ -4741,10 +5157,27 @@ fn draw_thermal_3d_tab(
             // Desktop 2-row Viewport Toolbar (Mobile uses floating HUD overlays below!)
             if !is_mobile {
             egui::Frame::NONE
-                .fill(Color32::from_rgb(20, 25, 36))
+                .fill(crate::theme::BG_SURFACE)
+                .stroke(Stroke::new(1.0, crate::theme::BORDER))
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(if state.show_inspector { "◀" } else { "▶" })
+                                    .small()
+                                    .selected(!state.show_inspector),
+                            )
+                            .on_hover_text(lang.pick(
+                                "좌측 설정 패널 숨기기/보이기 (Ctrl+B) — 3D 뷰포트를 넓게 사용",
+                                "Hide / show the inspector panel (Ctrl+B) to enlarge the 3D viewport",
+                            ))
+                            .clicked()
+                        {
+                            state.show_inspector = !state.show_inspector;
+                        }
+                        ui.separator();
                         for (fm, lbl) in [
                             (
                                 FieldMode3D::Temperature,
@@ -4763,7 +5196,7 @@ fn draw_thermal_3d_tab(
                                 .selectable_value(&mut state.field_mode, fm, lbl)
                                 .changed()
                             {
-                                state.mesh_dirty_gpu = true;
+                                state.color_dirty_gpu = true;
                             }
                         }
                         ui.separator();
@@ -4776,7 +5209,7 @@ fn draw_thermal_3d_tab(
                                         .selectable_value(&mut state.colormap, cm, cm.label())
                                         .changed()
                                     {
-                                        state.mesh_dirty_gpu = true;
+                                        state.color_dirty_gpu = true;
                                     }
                                 }
                             });
@@ -4816,7 +5249,7 @@ fn draw_thermal_3d_tab(
                         ui.label(
                             RichText::new(lang.pick("뷰:", "View:"))
                                 .size(11.0)
-                                .color(Color32::from_rgb(148, 163, 184)),
+                                .color(theme::TEXT_MUTED),
                         );
                         for (preset, lbl) in [
                             (CameraViewPreset::Iso, "Iso"),
@@ -4941,7 +5374,7 @@ fn draw_thermal_3d_tab(
                                 state.manual_color_min = scalar_range.0;
                                 state.manual_color_max = scalar_range.1;
                             }
-                            state.mesh_dirty_gpu = true;
+                            state.color_dirty_gpu = true;
                         }
                         if state.lock_color_range {
                             if ui
@@ -4955,7 +5388,7 @@ fn draw_thermal_3d_tab(
                                 if state.manual_color_max <= state.manual_color_min + 0.5 {
                                     state.manual_color_max = state.manual_color_min + 1.0;
                                 }
-                                state.mesh_dirty_gpu = true;
+                                state.color_dirty_gpu = true;
                             }
                             if ui
                                 .add(
@@ -4968,7 +5401,7 @@ fn draw_thermal_3d_tab(
                                 if state.manual_color_min >= state.manual_color_max - 0.5 {
                                     state.manual_color_min = state.manual_color_max - 1.0;
                                 }
-                                state.mesh_dirty_gpu = true;
+                                state.color_dirty_gpu = true;
                             }
                         }
 
@@ -4983,7 +5416,7 @@ fn draw_thermal_3d_tab(
                             ui.label(
                                 RichText::new(lang.pick("흐름:", "Flow:"))
                                     .size(11.0)
-                                    .color(Color32::from_rgb(148, 163, 184)),
+                                    .color(theme::TEXT_MUTED),
                             );
                             ui.checkbox(
                                 &mut state.flow_style.show_particles,
@@ -5121,8 +5554,10 @@ fn draw_thermal_3d_tab(
                 if has_trans || has_cfd {
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(15, 20, 30))
+                        .stroke(Stroke::new(1.0, theme::BORDER))
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 if has_trans {
                                     let max_fi = sol.transient_frames.len() - 1;
@@ -5138,12 +5573,12 @@ fn draw_thermal_3d_tab(
                                         state.transient_playing = !state.transient_playing;
                                         if state.transient_playing && idx == max_fi {
                                             state.transient_frame_idx = Some(0);
-                                            state.mesh_dirty_gpu = true;
+                                            state.color_dirty_gpu = true;
                                         }
                                     }
                                     if ui.small_button("⏮").clicked() {
                                         state.transient_frame_idx = Some(0);
-                                        state.mesh_dirty_gpu = true;
+                                        state.color_dirty_gpu = true;
                                     }
                                     if ui
                                         .add(Slider::new(&mut idx, 0..=max_fi).text(format!(
@@ -5156,7 +5591,7 @@ fn draw_thermal_3d_tab(
                                     {
                                         state.transient_playing = false;
                                         state.transient_frame_idx = Some(idx);
-                                        state.mesh_dirty_gpu = true;
+                                        state.color_dirty_gpu = true;
                                     }
                                     for spd in [0.5_f32, 1.0, 2.0, 4.0] {
                                         ui.selectable_value(
@@ -5180,7 +5615,7 @@ fn draw_thermal_3d_tab(
                                             cfd.mean_reynolds
                                         ))
                                         .size(12.0)
-                                        .color(Color32::from_rgb(125, 211, 252)),
+                                        .color(theme::INFO),
                                     );
                                 }
                             });
@@ -5245,7 +5680,26 @@ fn draw_thermal_3d_tab(
                         .as_ref()
                         .map(|m| m.indices.len())
                         .unwrap_or(sol.combined_mesh.indices.len());
-                    if mesh_tris <= 25_000 {
+                    // Only re-run the CPU ray-cast when pointer / camera / frame / slice actually changed
+                    // (flow animation repaints at 60 FPS must not re-pick every frame).
+                    let key = [
+                        pos.x,
+                        pos.y,
+                        state.camera.yaw,
+                        state.camera.pitch,
+                        state.camera.distance,
+                        state.camera.target.x,
+                        state.camera.target.y,
+                        state.camera.target.z,
+                        state.transient_frame_idx.map_or(-1.0, |i| i as f32),
+                        state.slice_frac + state.slice_axis as u8 as f32 * 10.0,
+                        mesh_tris as f32 + if state.mesh_dirty_gpu { 0.5 } else { 0.0 },
+                    ];
+                    let unchanged = state.hover_pick_key == Some(key);
+                    if unchanged {
+                        // keep cached hover_point
+                    } else if mesh_tris <= 25_000 {
+                        state.hover_pick_key = Some(key);
                         let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
                         let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                         let aspect = rect.width().max(1.0) / rect.height().max(1.0);
@@ -5265,9 +5719,11 @@ fn draw_thermal_3d_tab(
                     }
                 } else {
                     state.hover_point = None;
+                    state.hover_pick_key = None;
                 }
             } else {
                 state.hover_point = None;
+                state.hover_pick_key = None;
             }
 
             if let Some(tex_id) = viewport_tex {
@@ -5281,9 +5737,9 @@ fn draw_thermal_3d_tab(
 
             let unit = match state.field_mode {
                 FieldMode3D::Temperature => "°C",
-                FieldMode3D::HeatFlux => "",
+                FieldMode3D::HeatFlux => "W/m²",
                 FieldMode3D::ThermalStress => "MPa",
-                FieldMode3D::DeltaT => "ΔT°C",
+                FieldMode3D::DeltaT => "ΔT °C",
             };
             draw_colorbar_overlay(
                 ui.painter(),
@@ -5342,7 +5798,7 @@ fn draw_thermal_3d_tab(
                     .show(&ctx, |ui| {
                         egui::Frame::NONE
                             .fill(Color32::from_rgba_unmultiplied(14, 19, 30, 236))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                            .stroke(Stroke::new(1.0, theme::ACCENT_BRIGHT))
                             .corner_radius(8.0)
                             .inner_margin(egui::Margin::symmetric(9, 6))
                             .show(ui, |ui| {
@@ -5372,13 +5828,14 @@ fn draw_thermal_3d_tab(
                                                 pk.flux_w_m2
                                             ))
                                             .size(10.2)
-                                            .color(Color32::from_rgb(186, 230, 253)),
+                                            .color(theme::ACCENT_SOFT),
                                         );
                                         if ui
                                             .small_button(lang.pick("+ 고정", "+ Pin"))
                                             .clicked()
                                         {
                                             let idx = state.scene_3d.probes.len() + 1;
+                                            state.push_undo_snapshot();
                                             state.scene_3d.probes.push(ThermalProbe {
                                                 name: format!("TC_Pick_{idx}"),
                                                 pos_m: pk.pos_m,
@@ -5407,11 +5864,12 @@ fn draw_thermal_3d_tab(
                                             .clicked()
                                         {
                                             let idx = state.scene_3d.probes.len() + 1;
+                                            state.push_undo_snapshot();
                                             state.scene_3d.probes.push(ThermalProbe {
                                                 name: format!("TC_Pick_{idx}"),
                                                 pos_m: pk.pos_m,
                                             });
-                                            state.run_3d_solver();
+                                            state.start_3d_solver_async();
                                         }
                                         if ui.small_button("×").clicked() {
                                             state.picked_point = None;
@@ -5440,7 +5898,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                 let mut cancel = false;
                 egui::Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(15, 28, 48, 232))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                    .stroke(Stroke::new(1.0, theme::ACCENT_BRIGHT))
                     .corner_radius(16.0)
                     .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
@@ -5452,7 +5910,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                 ))
                                 .size(11.5)
                                 .strong()
-                                .color(Color32::from_rgb(125, 211, 252)),
+                                .color(theme::INFO),
                             );
                             if ui.small_button("×").clicked() {
                                 cancel = true;
@@ -5466,17 +5924,17 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                 let (v_lbl, v_col, v_bg) = match sol.spec_audit.overall {
                     AuditVerdict::Pass => (
                         "● PASS",
-                        Color32::from_rgb(74, 222, 128),
+                        theme::SUCCESS,
                         Color32::from_rgba_unmultiplied(12, 34, 24, 224),
                     ),
                     AuditVerdict::Marginal => (
                         "▲ MARGINAL",
-                        Color32::from_rgb(251, 191, 36),
+                        theme::WARNING,
                         Color32::from_rgba_unmultiplied(44, 30, 12, 224),
                     ),
                     AuditVerdict::Fail => (
                         "▲ FAIL",
-                        Color32::from_rgb(248, 113, 113),
+                        theme::DANGER,
                         Color32::from_rgba_unmultiplied(48, 16, 18, 224),
                     ),
                 };
@@ -5526,7 +5984,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                     RichText::new(field_lbl)
                                         .size(11.0)
                                         .strong()
-                                        .color(Color32::from_rgb(186, 230, 253)),
+                                        .color(theme::ACCENT_SOFT),
                                 )
                                 .fill(Color32::from_rgb(28, 52, 82))
                                 .small(),
@@ -5568,7 +6026,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                     Color32::from_rgb(160, 174, 196)
                                 }))
                                 .fill(if xr {
-                                    Color32::from_rgb(38, 102, 168)
+                                    theme::ACCENT
                                 } else {
                                     Color32::from_rgb(28, 36, 52)
                                 })
@@ -5718,7 +6176,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                     egui::Button::new(
                                         RichText::new(spd_lbl)
                                             .size(10.5)
-                                            .color(Color32::from_rgb(186, 230, 253)),
+                                            .color(theme::ACCENT_SOFT),
                                     )
                                     .fill(Color32::from_rgb(28, 36, 52))
                                     .small(),
@@ -5825,7 +6283,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         .fill(if sheet_open {
                             Color32::from_rgb(51, 65, 85)
                         } else {
-                            Color32::from_rgb(38, 102, 168)
+                            theme::ACCENT
                         })
                         .stroke(Stroke::new(1.0, Color32::from_rgb(96, 185, 255)))
                         .corner_radius(18.0)
@@ -5871,12 +6329,16 @@ fn handle_viewport_camera_input(
     });
 
     if touch_count >= 2 {
-        let pts: Vec<egui::Pos2> = state.active_touches.values().copied().take(2).collect();
+        // Use the two lowest touch ids so the pinch pair stays stable between frames
+        let mut ids: Vec<(u64, egui::Pos2)> =
+            state.active_touches.iter().map(|(k, v)| (*k, *v)).collect();
+        ids.sort_unstable_by_key(|(k, _)| *k);
+        let pts = [ids[0].1, ids[1].1];
         let dist = pts[0].distance(pts[1]).max(5.0);
         let center = egui::pos2(0.5 * (pts[0].x + pts[1].x), 0.5 * (pts[0].y + pts[1].y));
         if let (Some(prev_d), Some(prev_c)) = (state.prev_pinch_dist, state.prev_pinch_center) {
             let ratio = prev_d / dist;
-            state.camera.distance = (state.camera.distance * ratio).clamp(0.015, 20.0);
+            state.camera.distance = (state.camera.distance * ratio).clamp(0.002, 200.0);
             let delta = center - prev_c;
             pan_camera(&mut state.camera, delta);
         }
@@ -5899,10 +6361,17 @@ fn handle_viewport_camera_input(
     }
 
     if resp.hovered() {
-        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+        // Mouse wheel + trackpad pinch (zoom_delta) both dolly the orbit camera
+        let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let mut factor = 1.0_f32;
         if scroll.abs() > 0.1 {
-            let factor = (-scroll * 0.0022).exp();
-            state.camera.distance = (state.camera.distance * factor).clamp(0.015, 20.0);
+            factor *= (-scroll * 0.0022).exp();
+        }
+        if (pinch - 1.0).abs() > 1e-4 && pinch.is_finite() && pinch > 0.0 {
+            factor /= pinch;
+        }
+        if (factor - 1.0).abs() > 1e-6 {
+            state.camera.distance = (state.camera.distance * factor).clamp(0.002, 200.0);
         }
     }
 }
@@ -6022,6 +6491,15 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                             .changed()
                         {
                             state.cycle_cfg.p_low_pa = p_lo_kpa * 1e3;
+                            *changed = true;
+                        }
+                        // Guard: the low-side pressure must stay below the high side (pressure ratio > 1),
+                        // otherwise the solver fails and stale results stay on screen.
+                        if state.cycle_cfg.p_low_pa >= state.cycle_cfg.p_high_pa * 0.95 {
+                            state.cycle_cfg.p_low_pa = (state.cycle_cfg.p_high_pa * 0.5).max(4.0e3);
+                            if state.cycle_cfg.p_low_pa >= state.cycle_cfg.p_high_pa {
+                                state.cycle_cfg.p_high_pa = state.cycle_cfg.p_low_pa * 2.0;
+                            }
                             *changed = true;
                         }
                     }
@@ -6258,7 +6736,7 @@ fn draw_cycle_summary_and_tables(ui: &mut Ui, cyc: &CycleResult, lang: Lang, is_
             (
                 lang.pick("엑서지 손실", "Exergy Loss"),
                 format!("{:.1} kW", cyc.total_exergy_destruction_w * 1e-3),
-                Color32::from_rgb(248, 113, 113),
+                theme::DANGER,
             ),
         ]
     } else {
@@ -6281,7 +6759,7 @@ fn draw_cycle_summary_and_tables(ui: &mut Ui, cyc: &CycleResult, lang: Lang, is_
             (
                 lang.pick("엑서지 손실", "Exergy Loss"),
                 format!("{:.1} kW", cyc.total_exergy_destruction_w * 1e-3),
-                Color32::from_rgb(248, 113, 113),
+                theme::DANGER,
             ),
         ]
     };
@@ -6318,7 +6796,7 @@ fn draw_cycle_summary_and_tables(ui: &mut Ui, cyc: &CycleResult, lang: Lang, is_
                     "{:.0} / {:.0} m/s",
                     p.exhaust_velocity_m_s, p.flight_velocity_m_s
                 ),
-                Color32::from_rgb(56, 189, 248),
+                theme::ACCENT_BRIGHT,
             ),
             (
                 lang.pick("연료소비율 TSFC", "TSFC"),
@@ -6453,6 +6931,16 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                 }
                 if ch {
                     state.update_eos();
+                }
+
+                if state.eos_state.is_none() {
+                    ui.colored_label(
+                        crate::theme::WARNING,
+                        lang.pick(
+                            "⚠ 입력 조건에서 상태량을 계산할 수 없습니다 (예: 포화 범위 밖의 건도 x, 임계점 초과 T). 값을 조정해 주세요.",
+                            "⚠ No valid state for these inputs (e.g. quality outside the saturation range or T above critical). Adjust the inputs.",
+                        ),
+                    );
                 }
 
                 if let Some(ref st) = state.eos_state {
@@ -6603,6 +7091,15 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                 if ch {
                     state.hx_result = solve_heat_exchanger(&state.hx_spec);
                 }
+                if state.hx_spec.t_cold_in_k >= state.hx_spec.t_hot_in_k {
+                    ui.colored_label(
+                        theme::WARNING,
+                        lang.pick(
+                            "⚠ 저온측 입구 온도가 고온측 이상입니다 — 열이 반대로 흐릅니다(Q<0). 입구 온도를 확인하세요.",
+                            "⚠ Cold inlet is not colder than the hot inlet — heat flows backwards (Q<0). Check the inlet temperatures.",
+                        ),
+                    );
+                }
 
                 ui.separator();
                 let r = &state.hx_result;
@@ -6649,14 +7146,14 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                             "● 급기: ASHRAE 55 쾌적영역 만족",
                             "● Supply: Within ASHRAE 55 Comfort Zone",
                         ))
-                        .color(Color32::from_rgb(74, 222, 128))
+                        .color(theme::SUCCESS)
                         .strong()
                     } else {
                         RichText::new(lang.pick(
                             "● 급기: ASHRAE 55 쾌적영역 외",
                             "● Supply: Outside ASHRAE 55 Comfort Zone",
                         ))
-                        .color(Color32::from_rgb(251, 191, 36))
+                        .color(theme::WARNING)
                     };
                     ui.label(comfort_badge);
                 });
@@ -6830,7 +7327,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
 
             if let Some(ep) = state.kreate_endpoint.clone() {
                 ui.colored_label(
-                    Color32::from_rgb(74, 222, 128),
+                    theme::SUCCESS,
                     format!(
                         "● Kreate 실행 중 — 127.0.0.1:{} (PID: {:?}, {})",
                         ep.port,
@@ -7042,7 +7539,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                             ui.label(&c.body_a);
                             ui.label(&c.body_b);
                             let col = if c.contact_kind == "touching" {
-                                Color32::from_rgb(74, 222, 128)
+                                theme::SUCCESS
                             } else {
                                 Color32::from_rgb(251, 146, 60)
                             };
@@ -7243,7 +7740,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     let st = app.status(&mcp_path);
                     let badge = match st {
                         ConnectStatus::Connected => RichText::new(lang.pick("연결됨", "Connected"))
-                            .color(Color32::from_rgb(74, 222, 128)),
+                            .color(theme::SUCCESS),
                         ConnectStatus::Ready => RichText::new(lang.pick("설치 감지됨", "Installed"))
                             .color(Color32::from_rgb(250, 204, 21)),
                         ConnectStatus::Absent => RichText::new(lang.pick("미설치/수동", "Not Found"))

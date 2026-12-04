@@ -32,6 +32,7 @@ use kthermo_core::topology_opt::{run_thermal_topology_opt, TopologyOptConfig, To
 use kthermo_core::ColormapKind;
 
 use crate::gpu_solver::GpuComputeBenchmark;
+use crate::theme;
 use crate::i18n::{Lang, WorkspaceTab};
 use crate::renderer3d::{FieldMode3D, PickedBodyFace};
 use crate::ui::AppState;
@@ -48,7 +49,7 @@ pub struct CommercialCaeState {
     pub sub_tab: CommercialSubTab,
 
     // Phase 1: Post-processing, Face-Click BC, A/B Diff, Stretched Grid, Interop
-    pub baseline_solution: Option<ThermalSolution3D>,
+    pub baseline_solution: Option<std::sync::Arc<ThermalSolution3D>>,
     pub baseline_label: String,
     pub ab_diff: Option<AbDiffSummary>,
     pub show_isosurface: bool,
@@ -147,11 +148,7 @@ impl Default for CommercialCaeState {
 }
 
 fn card_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(Color32::from_rgb(17, 23, 35))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 50, 72)))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(12))
+    theme::card_frame()
 }
 
 /// Renders the dedicated Enterprise Commercial CAE Studio workspace tab.
@@ -160,9 +157,11 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
 
     // Top Sub-tab Ribbon
     egui::Frame::NONE
-        .fill(Color32::from_rgb(14, 19, 30))
+        .fill(theme::BG_SURFACE)
+        .stroke(Stroke::new(1.0, theme::BORDER))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(lang.pick(
@@ -192,21 +191,7 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
                     ),
                 ] {
                     let active = state.cae.sub_tab == st;
-                    let btn = egui::Button::new(
-                        RichText::new(lang.pick(lbl_ko, lbl_en))
-                            .size(12.0)
-                            .color(if active {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(168, 184, 206)
-                            }),
-                    )
-                    .fill(if active {
-                        Color32::from_rgb(37, 99, 235)
-                    } else {
-                        Color32::from_rgb(24, 32, 48)
-                    });
-                    if ui.add(btn).clicked() {
+                    if theme::tab_button(ui, active, lang.pick(lbl_ko, lbl_en)).clicked() {
                         state.cae.sub_tab = st;
                     }
                 }
@@ -233,7 +218,10 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
 // ===========================================================================
 
 fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
-    ui.columns(2, |cols| {
+    // Two cards side by side on wide screens; a single stacked column on narrow / mobile widths
+    let n_cols = if ui.available_width() < 860.0 { 1 } else { 2 };
+    ui.columns(n_cols, |cols| {
+        let last = cols.len() - 1;
         // Left column: 3D Navier-Stokes + Boussinesq + S2S Radiosity
         card_frame().show(&mut cols[0], |ui| {
             ui.label(
@@ -345,7 +333,7 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         c3.streamlines.len()
                     ))
                     .size(11.5)
-                    .color(Color32::from_rgb(186, 230, 253)),
+                    .color(theme::ACCENT_SOFT),
                 );
             }
         });
@@ -361,7 +349,7 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 ))
                 .strong()
                 .size(13.5)
-                .color(Color32::from_rgb(251, 191, 36)),
+                .color(theme::WARNING),
             );
             if ui
                 .button(lang.pick("▶ 3D 씬 S2S 복사 열교환 해석", "▶ Solve S2S Enclosure Radiosity"))
@@ -467,7 +455,7 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     ))
                     .size(11.2)
                     .color(if jr.thermal_runaway_warning {
-                        Color32::from_rgb(248, 113, 113)
+                        theme::DANGER
                     } else {
                         Color32::from_rgb(134, 239, 172)
                     }),
@@ -476,7 +464,7 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
         });
 
         // Right column: EV/ESS Battery Thermal Runaway Arrhenius Propagation + DELPHI CTM
-        card_frame().show(&mut cols[1], |ui| {
+        card_frame().show(&mut cols[last], |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "EV/ESS 리튬이온 배터리 열폭주 전파 (Arrhenius 반응역학)",
@@ -484,7 +472,7 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 ))
                 .strong()
                 .size(13.5)
-                .color(Color32::from_rgb(248, 113, 113)),
+                .color(theme::DANGER),
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label(lang.pick("셀 수:", "Cells:"));
@@ -542,7 +530,7 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     RichText::new(lang.pick(&br.summary_ko, &br.summary_en))
                         .size(11.3)
                         .color(if br.propagation_arrested {
-                            Color32::from_rgb(74, 222, 128)
+                            theme::SUCCESS
                         } else {
                             Color32::from_rgb(252, 165, 165)
                         }),
@@ -552,10 +540,10 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             }
         });
 
-        cols[1].add_space(10.0);
+        cols[last].add_space(10.0);
 
         // JEDEC JESD15-14 2-Resistor & DELPHI CTM Card
-        card_frame().show(&mut cols[1], |ui| {
+        card_frame().show(&mut cols[last], |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "JEDEC JESD15-14 2-저항 & DELPHI 콤팩트 열모델(CTM)",
@@ -563,7 +551,7 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 ))
                 .strong()
                 .size(13.5)
-                .color(Color32::from_rgb(56, 189, 248)),
+                .color(theme::ACCENT_BRIGHT),
             );
             if ui
                 .button(lang.pick("▶ 현재 3D 모델에서 DELPHI CTM 추출", "▶ Extract DELPHI CTM"))
@@ -588,7 +576,7 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         dm.t_board_c
                     ))
                     .size(11.3)
-                    .color(Color32::from_rgb(186, 230, 253)),
+                    .color(theme::ACCENT_SOFT),
                 );
             }
         });
@@ -600,7 +588,10 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
 // ===========================================================================
 
 fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
-    ui.columns(2, |cols| {
+    // Two cards side by side on wide screens; a single stacked column on narrow / mobile widths
+    let n_cols = if ui.available_width() < 860.0 { 1 } else { 2 };
+    ui.columns(n_cols, |cols| {
+        let last = cols.len() - 1;
         // Left: NSGA-II Multi-Objective Pareto + SIMP Topology Optimization
         card_frame().show(&mut cols[0], |ui| {
             ui.label(
@@ -758,7 +749,7 @@ fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
         });
 
         // Right: Monte Carlo Uncertainty Quantification (UQ) & Tornado Sensitivity
-        card_frame().show(&mut cols[1], |ui| {
+        card_frame().show(&mut cols[last], |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "몬테카를로 공차 해석(UQ 3σ/Cpk) & 토네이도 민감도 차트",
@@ -805,25 +796,25 @@ fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     ))
                     .size(11.5)
                     .color(if uq.pass_probability_pct >= 99.0 {
-                        Color32::from_rgb(74, 222, 128)
+                        theme::SUCCESS
                     } else if uq.pass_probability_pct >= 90.0 {
                         Color32::from_rgb(250, 204, 21)
                     } else {
-                        Color32::from_rgb(248, 113, 113)
+                        theme::DANGER
                     }),
                 );
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(lang.pick("온도 분포 히스토그램", "Temperature Distribution Histogram"))
                         .size(11.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(theme::TEXT_MUTED),
                 );
                 draw_uq_histogram(ui, uq, state.cae.uq_cfg.target_max_temp_c);
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(lang.pick("토네이도 민감도 순위 (±2σ 영향도)", "Tornado Sensitivity Ranking (±2σ Swing)"))
                         .size(11.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(theme::TEXT_MUTED),
                 );
                 draw_tornado_chart(ui, uq, lang);
             }
@@ -836,7 +827,10 @@ fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
 // ===========================================================================
 
 fn draw_interop_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
-    ui.columns(2, |cols| {
+    // Two cards side by side on wide screens; a single stacked column on narrow / mobile widths
+    let n_cols = if ui.available_width() < 860.0 { 1 } else { 2 };
+    ui.columns(n_cols, |cols| {
+        let last = cols.len() - 1;
         // Left: Standard CAE Exports + Stretched Grid Audit + WGSL GPU Compute
         card_frame().show(&mut cols[0], |ui| {
             ui.label(
@@ -846,7 +840,7 @@ fn draw_interop_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 ))
                 .strong()
                 .size(13.5)
-                .color(Color32::from_rgb(56, 189, 248)),
+                .color(theme::ACCENT_BRIGHT),
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label(lang.pick("문서번호:", "Doc ID:"));
@@ -989,7 +983,7 @@ fn draw_interop_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
         });
 
         // Right: FLIR Radiometric CSV Overlay Comparison + 2D Cut-Plane Heatmap
-        card_frame().show(&mut cols[1], |ui| {
+        card_frame().show(&mut cols[last], |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "FLIR 열화상 실측 CSV 비교 오차맵(ΔT / RMSE) & 2D 단면 컨투어",
@@ -997,7 +991,7 @@ fn draw_interop_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 ))
                 .strong()
                 .size(13.5)
-                .color(Color32::from_rgb(251, 191, 36)),
+                .color(theme::WARNING),
             );
             ui.horizontal_wrapped(|ui| {
                 ui.label(lang.pick("단면 축:", "Slice Axis:"));
@@ -1109,7 +1103,7 @@ fn draw_battery_runaway_chart(ui: &mut Ui, res: &BatteryRunawayResult) {
         egui::Align2::RIGHT_BOTTOM,
         "Runaway Onset 180°C",
         egui::FontId::proportional(9.5),
-        Color32::from_rgb(248, 113, 113),
+        theme::DANGER,
     );
 
     let palette = [
@@ -1117,7 +1111,7 @@ fn draw_battery_runaway_chart(ui: &mut Ui, res: &BatteryRunawayResult) {
         Color32::from_rgb(251, 146, 60),
         Color32::from_rgb(250, 204, 21),
         Color32::from_rgb(52, 211, 153),
-        Color32::from_rgb(56, 189, 248),
+        theme::ACCENT_BRIGHT,
         Color32::from_rgb(167, 139, 250),
     ];
     for (ci, series) in res.cell_temps_c.iter().enumerate() {
@@ -1141,14 +1135,14 @@ fn draw_battery_runaway_chart(ui: &mut Ui, res: &BatteryRunawayResult) {
         egui::Align2::RIGHT_TOP,
         format!("{y_max:.0}°C"),
         egui::FontId::proportional(9.5),
-        Color32::from_rgb(148, 163, 184),
+        theme::TEXT_MUTED,
     );
     p.text(
         Pos2::new(plot.right(), plot.bottom() + 4.0),
         egui::Align2::RIGHT_TOP,
         format!("{t_max:.0} s"),
         egui::FontId::proportional(9.5),
-        Color32::from_rgb(148, 163, 184),
+        theme::TEXT_MUTED,
     );
 }
 
@@ -1235,14 +1229,14 @@ fn draw_pareto_scatter(ui: &mut Ui, res: &ParetoOptResult) {
         egui::Align2::RIGHT_TOP,
         format!("{t_hi:.0}°C"),
         egui::FontId::proportional(9.5),
-        Color32::from_rgb(148, 163, 184),
+        theme::TEXT_MUTED,
     );
     p.text(
         Pos2::new(plot.right(), plot.bottom() + 4.0),
         egui::Align2::RIGHT_TOP,
         format!("Mass {m_hi:.0} g"),
         egui::FontId::proportional(9.5),
-        Color32::from_rgb(148, 163, 184),
+        theme::TEXT_MUTED,
     );
 }
 
@@ -1315,7 +1309,7 @@ fn draw_uq_histogram(ui: &mut Ui, uq: &MonteCarloUqResult, limit_c: f64) {
             Pos2::new(plot.left() + (i + 1) as f32 * bw - 1.5, plot.bottom()),
         );
         let col = if temp <= limit_c {
-            Color32::from_rgb(56, 189, 248)
+            theme::ACCENT_BRIGHT
         } else {
             Color32::from_rgb(239, 68, 68)
         };
@@ -1327,14 +1321,14 @@ fn draw_uq_histogram(ui: &mut Ui, uq: &MonteCarloUqResult, limit_c: f64) {
             egui::Align2::LEFT_TOP,
             format!("{:.1}°C", first.0),
             egui::FontId::proportional(9.5),
-            Color32::from_rgb(148, 163, 184),
+            theme::TEXT_MUTED,
         );
         p.text(
             Pos2::new(plot.right(), plot.bottom() + 4.0),
             egui::Align2::RIGHT_TOP,
             format!("{:.1}°C", last.0),
             egui::FontId::proportional(9.5),
-            Color32::from_rgb(148, 163, 184),
+            theme::TEXT_MUTED,
         );
     }
 }
@@ -1582,7 +1576,7 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
     };
     egui::Frame::NONE
         .fill(Color32::from_rgb(24, 34, 52))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+        .stroke(Stroke::new(1.0, theme::ACCENT_BRIGHT))
         .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1595,7 +1589,7 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     ))
                     .strong()
                     .size(11.5)
-                    .color(Color32::from_rgb(125, 211, 252)),
+                    .color(theme::INFO),
                 );
                 for (ki, lbl) in [
                     (0, lang.pick("열유속 [W/m²]", "Flux [W/m²]")),
