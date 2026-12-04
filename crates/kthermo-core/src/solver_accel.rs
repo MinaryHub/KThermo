@@ -318,8 +318,8 @@ impl<'a> CsrMatrixRef<'a> {
             z[i] = omega * sum / d;
         }
         // Diagonal scaling: D * y
-        for i in 0..n {
-            z[i] *= self.diag[i];
+        for (zi, &d) in z.iter_mut().zip(self.diag.iter()).take(n) {
+            *zi *= d;
         }
         // Backward sweep: (D/w + U) z = D * y
         for i in (0..n).rev() {

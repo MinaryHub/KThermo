@@ -252,13 +252,9 @@ fn apply_ssor_precond(mat: &CsrMatrix, r: &[f64], z: &mut [f64], omega: f64) {
         }
         z[i] = omega * sum * mat.inv_diag[i];
     }
-    for i in 0..n {
-        let diag = if mat.inv_diag[i].abs() > 1e-30 {
-            1.0 / mat.inv_diag[i]
-        } else {
-            1.0
-        };
-        z[i] *= diag;
+    for (zi, &inv_d) in z.iter_mut().zip(&mat.inv_diag).take(n) {
+        let diag = if inv_d.abs() > 1e-30 { 1.0 / inv_d } else { 1.0 };
+        *zi *= diag;
     }
     for i in (0..n).rev() {
         let mut sum = z[i];

@@ -1207,12 +1207,10 @@ pub fn parse_iges(text: &str) -> anyhow::Result<ParsedCadAssembly> {
                     }
                 }
             }
-            110 => {
-                // 3D Line segment: collect endpoints for fallback bounding solid if needed
-                if nums.len() >= 7 {
-                    loose_points.push(Vec3::new(nums[1] as f32, nums[2] as f32, nums[3] as f32));
-                    loose_points.push(Vec3::new(nums[4] as f32, nums[5] as f32, nums[6] as f32));
-                }
+            // 3D Line segment: collect endpoints for fallback bounding solid if needed
+            110 if nums.len() >= 7 => {
+                loose_points.push(Vec3::new(nums[1] as f32, nums[2] as f32, nums[3] as f32));
+                loose_points.push(Vec3::new(nums[4] as f32, nums[5] as f32, nums[6] as f32));
             }
             _ => {}
         }

@@ -67,8 +67,10 @@ fn solve_small_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
         }
         for i in (k + 1)..n {
             let f = a[i][k] / diag;
-            for j in k..n {
-                a[i][j] -= f * a[k][j];
+            let (upper, lower) = a.split_at_mut(i);
+            let (row_k, row_i) = (&upper[k], &mut lower[0]);
+            for (aij, akj) in row_i[k..n].iter_mut().zip(&row_k[k..n]) {
+                *aij -= f * akj;
             }
             b[i] -= f * b[k];
         }
