@@ -3,15 +3,18 @@
 
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="true" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="KThermo"
         android:icon="@mipmap/ic_launcher"
         android:hasCode="true"
+        android:allowBackup="true"
         android:extractNativeLibs="false">
         <activity
             android:name=".KThermoActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize"
             android:windowSoftInputMode="adjustResize">
             <meta-data android:name="android.app.lib_name" android:value="kthermo_android" />

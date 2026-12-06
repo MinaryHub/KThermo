@@ -203,7 +203,11 @@ jobs:
           echo "Building Android APK versionName=${KTHERMO_VERSION_NAME} versionCode=${KTHERMO_VERSION_CODE}"
           gradle --no-daemon assembleRelease
           mkdir -p ../../../dist
-          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ -f "app/build/outputs/apk/release/app-release-unsigned.apk" ]; then
+            RAW_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          else
+            RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          fi
           OUT_APK="../../../dist/kthermo-${KTHERMO_VERSION_NAME}-android-arm64.apk"
           BUILD_TOOLS="$(ls -d ${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -z "$BUILD_TOOLS" ] || [ ! -x "$BUILD_TOOLS/zipalign" ] || [ ! -x "$BUILD_TOOLS/apksigner" ]; then
@@ -240,7 +244,7 @@ jobs:
             --key-pass "pass:${KEY_PASS}" \
             --out "$OUT_APK" \
             /tmp/kthermo-aligned.apk
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK"
 
       - uses: actions/upload-artifact@v4
         with:

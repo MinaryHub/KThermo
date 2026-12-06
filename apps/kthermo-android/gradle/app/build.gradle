@@ -10,14 +10,29 @@ android {
         applicationId "com.knoxxr.kthermo"
         minSdk 26
         targetSdk 34
-        versionCode((System.getenv("KTHERMO_VERSION_CODE") ?: "100000") as int)
-        versionName(System.getenv("KTHERMO_VERSION_NAME") ?: "1.0.0")
+        versionCode((System.getenv("KTHERMO_VERSION_CODE") ?: "100010") as int)
+        versionName(System.getenv("KTHERMO_VERSION_NAME") ?: "1.0.1")
+    }
+
+    signingConfigs {
+        release {
+            def ksPath = System.getenv("KTHERMO_KEYSTORE_PATH")
+            if (ksPath != null && !ksPath.isEmpty()) {
+                storeFile file(ksPath)
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "kthermo"
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: (System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "")
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            def ksPath = System.getenv("KTHERMO_KEYSTORE_PATH")
+            if (ksPath != null && !ksPath.isEmpty()) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

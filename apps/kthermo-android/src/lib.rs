@@ -259,6 +259,115 @@ fn invoke_android_open_url(android: &AndroidApp, url: &str) -> Result<(), String
     }
 }
 
+fn invoke_android_install_apk(
+    android: &AndroidApp,
+    apk_url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    let c_url = std::ffi::CString::new(apk_url).map_err(|_| "invalid APK URL".to_string())?;
+    let c_sha = std::ffi::CString::new(expected_sha256.unwrap_or(""))
+        .map_err(|_| "invalid SHA-256 string".to_string())?;
+    unsafe {
+        let vm = android.vm_as_ptr() as *mut JavaVM;
+        let activity = android.activity_as_ptr() as jobject;
+        if vm.is_null() || activity.is_null() {
+            return Err("Android VM unavailable".into());
+        }
+        let mut env: *mut c_void = null_mut();
+        let get_env = (**vm).GetEnv;
+        let attach = (**vm).AttachCurrentThread;
+        let detach = (**vm).DetachCurrentThread;
+        let mut attached = false;
+        let rc = get_env
+            .map(|f| f(vm, &mut env, JNI_VERSION_1_6))
+            .unwrap_or(-1);
+        if rc != JNI_OK {
+            if attach.map(|f| f(vm, &mut env, null_mut())).unwrap_or(-1) != JNI_OK {
+                return Err("JNI attach failed".into());
+            }
+            attached = true;
+        }
+        let env = env as *mut JNIEnv;
+        let mut out: Result<(), String> = Err("Android APK 설치 호출 실패".into());
+        if !env.is_null() {
+            if let (
+                Some(get_cls),
+                Some(get_mid),
+                Some(new_str),
+                Some(call_obj),
+                Some(get_utf),
+                Some(rel_utf),
+                Some(del_local),
+            ) = (
+                (**env).GetObjectClass,
+                (**env).GetMethodID,
+                (**env).NewStringUTF,
+                (**env).CallObjectMethod,
+                (**env).GetStringUTFChars,
+                (**env).ReleaseStringUTFChars,
+                (**env).DeleteLocalRef,
+            ) {
+                let cls = get_cls(env, activity);
+                if !cls.is_null() {
+                    let mid = get_mid(
+                        env,
+                        cls,
+                        c"downloadAndInstallApk".as_ptr(),
+                        c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+                    );
+                    if !mid.is_null() {
+                        let j_url = new_str(env, c_url.as_ptr());
+                        let j_sha = new_str(env, c_sha.as_ptr());
+                        if !j_url.is_null() && !j_sha.is_null() {
+                            let res_obj = call_obj(env, activity, mid, j_url, j_sha);
+                            if !res_obj.is_null() {
+                                let res_str = res_obj as jstring;
+                                let ptr = get_utf(env, res_str, null_mut());
+                                if !ptr.is_null() {
+                                    if let Ok(s) = CStr::from_ptr(ptr).to_str() {
+                                        if s.is_empty() {
+                                            out = Ok(());
+                                        } else if s == "PERMISSION_REQUIRED" {
+                                            out = Err(
+                                                "Android '알 수 없는 앱 설치' 권한 화면을 열었습니다. 스위치를 켠 뒤 돌아오면 자동으로 업데이트가 이어집니다."
+                                                    .into(),
+                                            );
+                                        } else {
+                                            out = Err(s.to_string());
+                                        }
+                                    }
+                                    rel_utf(env, res_str, ptr);
+                                }
+                                del_local(env, res_obj);
+                            }
+                        }
+                        if !j_url.is_null() {
+                            del_local(env, j_url);
+                        }
+                        if !j_sha.is_null() {
+                            del_local(env, j_sha);
+                        }
+                    }
+                    del_local(env, cls);
+                }
+            }
+            if let Some(exc_check) = (**env).ExceptionCheck {
+                if exc_check(env) != 0 {
+                    if let Some(exc_clear) = (**env).ExceptionClear {
+                        exc_clear(env);
+                    }
+                }
+            }
+        }
+        if attached {
+            if let Some(detach_fn) = detach {
+                let _ = detach_fn(vm);
+            }
+        }
+        out
+    }
+}
+
 #[no_mangle]
 fn android_main(android: AndroidApp) {
     let internal = android.internal_data_path();
@@ -282,6 +391,10 @@ fn android_main(android: AndroidApp) {
     kthermo::register_android_updater_hooks(move |url| invoke_android_http_get(&http_app, url), {
         let url_app = android.clone();
         move |url| invoke_android_open_url(&url_app, url)
+    });
+    let apk_app = android.clone();
+    kthermo::register_android_install_apk_hook(move |url, sha| {
+        invoke_android_install_apk(&apk_app, url, sha)
     });
 
     let event_loop = EventLoop::builder()

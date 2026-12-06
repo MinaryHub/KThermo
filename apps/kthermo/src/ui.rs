@@ -2547,21 +2547,31 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                     );
 
                     if state.update_status == UpdateUiStatus::Installed {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(lang.pick("지금 재시작", "Restart Now"))
-                                        .strong()
-                                        .color(Color32::WHITE),
+                        let needs_restart = state
+                            .update_apply_report
+                            .as_ref()
+                            .map(|r| r.needs_restart)
+                            .unwrap_or(true);
+                        if needs_restart
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lang.pick("지금 재시작", "Restart Now"))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(16, 130, 82)),
                                 )
-                                .fill(Color32::from_rgb(16, 130, 82)),
-                            )
-                            .clicked()
+                                .clicked()
                         {
                             state.restart_requested = true;
                         }
                     } else if chk.update_available && rel.asset.is_some() {
-                        let btn_text = if platform.supports_in_place_update() {
+                        let btn_text = if platform == TargetPlatform::AndroidArm64
+                            && platform.supports_in_place_update()
+                        {
+                            lang.pick("앱 내 바로 업데이트 설치", "Update App In-Place")
+                        } else if platform.supports_in_place_update() {
                             lang.pick("자동 다운로드 및 업데이트", "Download & Install Update")
                         } else {
                             lang.pick("Android APK 다운로드 열기", "Open Android APK Download")
@@ -2577,6 +2587,24 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
                             .clicked()
                         {
                             trigger_install = true;
+                        }
+                        if platform == TargetPlatform::AndroidArm64
+                            && platform.supports_in_place_update()
+                        {
+                            if let Some(ref a) = rel.asset {
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(lang.pick(
+                                            "브라우저에서 APK 직접 받기",
+                                            "Download APK in Browser",
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    open_release_url = Some(a.download_url.clone());
+                                }
+                            }
                         }
                         if ui
                             .add_enabled(

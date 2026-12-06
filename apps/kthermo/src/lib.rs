@@ -40,6 +40,13 @@ pub fn register_android_updater_hooks(
     kthermo_core::updater::register_open_url_hook(open_url);
 }
 
+/// Registers the native Android in-place APK downloader + PackageInstaller hook (used by Android JNI).
+pub fn register_android_install_apk_hook(
+    install_apk: impl Fn(&str, Option<&str>) -> Result<(), String> + Send + Sync + 'static,
+) {
+    kthermo_core::updater::register_install_apk_hook(install_apk);
+}
+
 struct GpuSurfaceState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,

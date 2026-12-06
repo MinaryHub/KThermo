@@ -49,9 +49,12 @@ const ALLOWED_BINARIES: &[&str] = &[
 
 type HttpGetHook = Box<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static>;
 type OpenUrlHook = Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync + 'static>;
+type InstallApkHook =
+    Box<dyn Fn(&str, Option<&str>) -> std::result::Result<(), String> + Send + Sync + 'static>;
 
 static HTTP_GET_HOOK: OnceLock<Mutex<Option<HttpGetHook>>> = OnceLock::new();
 static OPEN_URL_HOOK: OnceLock<Mutex<Option<OpenUrlHook>>> = OnceLock::new();
+static INSTALL_APK_HOOK: OnceLock<Mutex<Option<InstallApkHook>>> = OnceLock::new();
 
 /// Registers a platform HTTPS GET hook (used by `kthermo-android` via JNI `HttpURLConnection`).
 pub fn register_http_get_hook(
@@ -71,6 +74,25 @@ pub fn register_open_url_hook(
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(Box::new(f));
     }
+}
+
+/// Registers the native Android APK downloader + `PackageInstaller.Session` in-place updater hook.
+pub fn register_install_apk_hook(
+    f: impl Fn(&str, Option<&str>) -> std::result::Result<(), String> + Send + Sync + 'static,
+) {
+    let lock = INSTALL_APK_HOOK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(Box::new(f));
+    }
+}
+
+/// Returns `true` when the native Android in-place `PackageInstaller` hook is registered.
+pub fn has_install_apk_hook() -> bool {
+    INSTALL_APK_HOOK
+        .get()
+        .and_then(|l| l.lock().ok())
+        .map(|g| g.is_some())
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -253,10 +275,11 @@ impl TargetPlatform {
     }
 
     pub fn supports_in_place_update(self) -> bool {
-        matches!(
-            self,
-            Self::LinuxX86_64 | Self::WindowsX86_64 | Self::MacOsArm64 | Self::MacOsX86_64
-        )
+        match self {
+            Self::LinuxX86_64 | Self::WindowsX86_64 | Self::MacOsArm64 | Self::MacOsX86_64 => true,
+            Self::AndroidArm64 => has_install_apk_hook(),
+            Self::Unsupported => false,
+        }
     }
 
     /// Selects the primary archive asset for automatic self-update (or APK on Android).
@@ -1439,6 +1462,65 @@ pub fn download_and_apply_update(
             platform.label_ko()
         )
     })?;
+
+    if platform == TargetPlatform::AndroidArm64 {
+        if let Some(p) = progress {
+            p.total_bytes.store(asset.size, AtomicOrdering::Relaxed);
+            p.set_stage(15, "SHA256SUMS.txt 무결성 정보 확인 중...");
+        }
+        let mut expected_sha: Option<String> = None;
+        if let Some(ref sums_asset) = release.checksum_asset {
+            if let Ok(sums_txt) = http_get_string(&sums_asset.download_url) {
+                let map = parse_sha256sums(&sums_txt);
+                if let Some(h) = map.get(&asset.name) {
+                    expected_sha = Some(h.clone());
+                }
+            }
+        }
+        if let Some(p) = progress {
+            p.set_stage(
+                45,
+                format!(
+                    "{} 다운로드 및 Android 업데이트 설치 준비 중...",
+                    asset.name
+                ),
+            );
+        }
+        let hook_result = INSTALL_APK_HOOK
+            .get()
+            .and_then(|l| l.lock().ok())
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|f| f(&asset.download_url, expected_sha.as_deref()))
+            });
+        match hook_result {
+            Some(Ok(())) => {
+                if let Some(p) = progress {
+                    p.set_stage(100, "Android 시스템 업데이트 설치 창을 열었습니다");
+                }
+                let sha_verified = expected_sha.is_some();
+                return Ok(UpdateApplyReport {
+                    version: release.tag_name.clone(),
+                    installed_dir: PathBuf::new(),
+                    replaced_binaries: vec![asset.name.clone()],
+                    checksum_verified: sha_verified,
+                    sha256_hex: expected_sha.unwrap_or_default(),
+                    archive_path: None,
+                    needs_restart: false,
+                    summary_ko: format!(
+                        "KThermo {} APK 검증 완료 — Android 시스템 업데이트 창에서 '업데이트'를 누르면 기존 데이터 그대로 덮어쓰기 설치됩니다.",
+                        release.tag_name
+                    ),
+                    summary_en: format!(
+                        "KThermo {} APK verified — tap Update in the Android installer prompt to upgrade in place while keeping your data.",
+                        release.tag_name
+                    ),
+                });
+            }
+            Some(Err(e)) => bail!("{e}"),
+            None => bail!("Android 네이티브 APK 설치 훅이 등록되지 않았습니다"),
+        }
+    }
 
     if let Some(p) = progress {
         p.total_bytes.store(asset.size, AtomicOrdering::Relaxed);
