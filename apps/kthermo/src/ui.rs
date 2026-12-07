@@ -1535,18 +1535,51 @@ pub fn draw_app_ui(
     // --- Top Bar (Clean single-row Mobile App Bar vs Full Desktop Header) ---
     if is_mobile {
         egui::Panel::top("kthermo_mobile_top_bar")
-            .exact_size(48.0 + insets.top)
+            .exact_size(50.0 + insets.top)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(15, 20, 31))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(32, 42, 62)))
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: 6 + insets.top.round() as i8,
+                        bottom: 6,
+                    }),
+            )
             .show(root_ui, |ui| {
-                if insets.top > 0.5 {
-                    ui.add_space(insets.top);
-                }
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
                         RichText::new("🔥 KThermo")
-                            .size(16.5)
+                            .size(16.0)
                             .strong()
                             .color(Color32::from_rgb(255, 168, 76)),
                     );
+                    // Always-visible installed version pill (tapping opens Update & Version Info)
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("v{CURRENT_VERSION}"))
+                                    .size(10.8)
+                                    .strong()
+                                    .monospace()
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                            )
+                            .fill(Color32::from_rgb(22, 34, 54))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(48, 72, 108)))
+                            .corner_radius(10.0)
+                            .min_size(Vec2::new(0.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        state.mobile_menu_open = false;
+                        state.update_modal_open = true;
+                        if matches!(state.update_status, UpdateUiStatus::Idle) {
+                            state.start_update_check_async(true);
+                        }
+                    }
+
                     let mode_lbl = if state.ux_level == UxLevel::Beginner {
                         state.lang.pick("초보", "Easy")
                     } else {
@@ -1556,11 +1589,13 @@ pub fn draw_app_ui(
                         .add(
                             egui::Button::new(
                                 RichText::new(mode_lbl)
-                                    .size(11.0)
+                                    .size(10.8)
                                     .strong()
                                     .color(Color32::from_rgb(186, 230, 253)),
                             )
-                            .fill(Color32::from_rgb(28, 44, 68)),
+                            .fill(Color32::from_rgb(28, 44, 68))
+                            .corner_radius(8.0)
+                            .min_size(Vec2::new(0.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -1581,7 +1616,7 @@ pub fn draw_app_ui(
                                     } else {
                                         state.lang.pick("메뉴", "Menu")
                                     })
-                                    .size(12.0)
+                                    .size(11.8)
                                     .strong()
                                     .color(Color32::WHITE),
                                 )
@@ -1589,35 +1624,50 @@ pub fn draw_app_ui(
                                     Color32::from_rgb(38, 102, 168)
                                 } else {
                                     Color32::from_rgb(34, 43, 62)
-                                }),
+                                })
+                                .corner_radius(8.0)
+                                .min_size(Vec2::new(0.0, 32.0)),
                             )
                             .clicked()
                         {
                             state.mobile_menu_open = !state.mobile_menu_open;
                         }
 
-                        // Compact Update / Version Pill
-                        let (upd_label, upd_bg, upd_fg) = update_pill_spec(state);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(upd_label).size(11.0).strong().color(upd_fg),
+                        // Actionable Update Notification Pill (shown when update available/downloading/installed)
+                        if matches!(
+                            state.update_status,
+                            UpdateUiStatus::Available
+                                | UpdateUiStatus::Downloading
+                                | UpdateUiStatus::Installed
+                                | UpdateUiStatus::Checking
+                        ) {
+                            let (upd_label, upd_bg, upd_fg) = update_pill_spec(state);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(upd_label).size(10.8).strong().color(upd_fg),
+                                    )
+                                    .fill(upd_bg)
+                                    .corner_radius(8.0)
+                                    .min_size(Vec2::new(0.0, 30.0)),
                                 )
-                                .fill(upd_bg),
-                            )
-                            .clicked()
-                        {
-                            state.mobile_menu_open = false;
-                            state.update_modal_open = true;
-                            if matches!(state.update_status, UpdateUiStatus::Idle) {
-                                state.start_update_check_async(true);
+                                .clicked()
+                            {
+                                state.mobile_menu_open = false;
+                                state.update_modal_open = true;
                             }
                         }
 
                         // Quick Undo button on mobile top bar when history exists
                         if !state.undo_stack.is_empty()
                             && ui
-                                .button(RichText::new(state.lang.pick("취소", "Undo")).size(11.5))
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(state.lang.pick("취소", "Undo")).size(11.2),
+                                    )
+                                    .corner_radius(8.0)
+                                    .min_size(Vec2::new(0.0, 30.0)),
+                                )
                                 .clicked()
                         {
                             state.undo_3d();
@@ -1635,6 +1685,12 @@ pub fn draw_app_ui(
                             .size(17.5)
                             .strong()
                             .color(Color32::from_rgb(255, 168, 76)),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{CURRENT_VERSION}"))
+                            .size(10.8)
+                            .monospace()
+                            .color(Color32::from_rgb(125, 211, 252)),
                     );
                     ui.separator();
 
@@ -1861,14 +1917,14 @@ pub fn draw_app_ui(
             });
     }
 
-    // --- Bottom Bar: Native 4-Tab Mobile Navigation Bar vs Desktop Status Bar ---
+    // --- Bottom Bar: Native 5-Tab Mobile Navigation Bar vs Desktop Status Bar ---
     if is_mobile {
         egui::Panel::bottom("kthermo_mobile_nav")
-            .exact_size(58.0 + insets.bottom)
+            .exact_size(62.0 + insets.bottom)
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(15, 20, 31))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(36, 46, 66)))
+                    .fill(Color32::from_rgb(14, 19, 30))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(36, 48, 70)))
                     .inner_margin(egui::Margin {
                         left: 6,
                         right: 6,
@@ -1889,7 +1945,7 @@ pub fn draw_app_ui(
                         let selected = state.tab == t;
                         cols[i].vertical_centered(|ui| {
                             let bg = if selected {
-                                Color32::from_rgb(28, 72, 126)
+                                Color32::from_rgb(24, 58, 104)
                             } else {
                                 Color32::TRANSPARENT
                             };
@@ -1905,7 +1961,7 @@ pub fn draw_app_ui(
                             };
                             let btn = egui::Button::new(
                                 RichText::new(format!("{}\n{}", badge, t.short_label(state.lang)))
-                                    .size(10.5)
+                                    .size(10.8)
                                     .strong()
                                     .color(fg),
                             )
@@ -1915,9 +1971,18 @@ pub fn draw_app_ui(
                             } else {
                                 Stroke::NONE
                             })
-                            .corner_radius(8.0)
-                            .min_size(Vec2::new(ui.available_width() - 3.0, 44.0));
-                            if ui.add(btn).clicked() {
+                            .corner_radius(10.0)
+                            .min_size(Vec2::new(ui.available_width() - 3.0, 46.0));
+                            let resp = ui.add(btn);
+                            if selected {
+                                let ind = egui::Rect::from_min_max(
+                                    egui::pos2(resp.rect.left() + 14.0, resp.rect.top() + 1.0),
+                                    egui::pos2(resp.rect.right() - 14.0, resp.rect.top() + 3.5),
+                                );
+                                ui.painter()
+                                    .rect_filled(ind, 2.0, Color32::from_rgb(56, 189, 248));
+                            }
+                            if resp.clicked() {
                                 state.tab = t;
                                 state.mobile_menu_open = false;
                             }
@@ -2059,11 +2124,66 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_width(menu_w);
+                    // Prominent App Version & Platform Info Header Card
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(22, 32, 50))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 64, 96)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("🔥 KThermo")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(255, 168, 76)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("v{CURRENT_VERSION}"))
+                                        .size(12.0)
+                                        .strong()
+                                        .monospace()
+                                        .color(Color32::from_rgb(56, 189, 248)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let plat = TargetPlatform::current();
+                                        ui.label(
+                                            RichText::new(match state.lang {
+                                                Lang::Ko => plat.label_ko(),
+                                                Lang::En => plat.label_en(),
+                                            })
+                                            .size(10.2)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    },
+                                );
+                            });
+                            if let Some(ref chk) = state.update_check_result {
+                                let info = if chk.update_available {
+                                    format!(
+                                        "{} {}",
+                                        lang.pick("업데이트 가능:", "Update available:"),
+                                        chk.latest.tag_name
+                                    )
+                                } else {
+                                    lang.pick("최신 버전 사용 중", "Up to date").to_string()
+                                };
+                                let col = if chk.update_available {
+                                    Color32::from_rgb(74, 222, 128)
+                                } else {
+                                    Color32::from_rgb(148, 163, 184)
+                                };
+                                ui.label(RichText::new(info).size(10.8).color(col));
+                            }
+                        });
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new(lang.pick("모바일 빠른 설정", "Mobile Quick Menu"))
-                            .size(14.0)
+                            .size(12.5)
                             .strong()
-                            .color(Color32::from_rgb(226, 232, 240)),
+                            .color(Color32::from_rgb(203, 213, 225)),
                     );
                     ui.add_space(4.0);
 
@@ -2950,7 +3070,7 @@ fn draw_thermal_3d_tab(
                         }
 
                         egui::ComboBox::from_id_salt("cad_unit_combo")
-                            .width(108.0)
+                            .width(90.0)
                             .selected_text(lang.pick(
                                 state.cad_import_unit.label_ko(),
                                 state.cad_import_unit.label_en(),
@@ -3113,25 +3233,23 @@ fn draw_thermal_3d_tab(
                                 } else {
                                     Color32::from_rgb(226, 232, 240)
                                 };
-                                ui.label(RichText::new(&body.name).strong().color(name_col));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if let Some(tc) = body_t_max.get(bi).copied().flatten() {
-                                            ui.label(
-                                                RichText::new(format!("{tc:.1}°C"))
-                                                    .size(11.0)
-                                                    .monospace()
-                                                    .color(Color32::from_rgb(253, 186, 116)),
-                                            );
-                                        }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&body.name).strong().color(name_col));
+                                    ui.label(
+                                        RichText::new(format!("{:?}", body.material))
+                                            .size(10.2)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    );
+                                    if let Some(tc) = body_t_max.get(bi).copied().flatten() {
                                         ui.label(
-                                            RichText::new(format!("{:?}", body.material))
-                                                .size(10.5)
-                                                .color(Color32::from_rgb(148, 163, 184)),
+                                            RichText::new(format!("{tc:.1}°C"))
+                                                .size(11.2)
+                                                .strong()
+                                                .monospace()
+                                                .color(Color32::from_rgb(253, 186, 116)),
                                         );
-                                    },
-                                );
+                                    }
+                                });
                             });
                             if body.fixed_temperature_k.is_none()
                                 && body.heat_power_w > 0.0
@@ -4693,7 +4811,24 @@ fn draw_thermal_3d_tab(
                         .inner_margin(egui::Margin::symmetric(10, 6)),
                 )
                 .show(root_ui, |ui| {
-                    // Bottom Sheet Handle & Snap Header Bar
+                    // Centered pill drag handle (tapping cycles Half <-> Expanded)
+                    ui.vertical_centered(|ui| {
+                        let (h_rect, h_resp) =
+                            ui.allocate_exact_size(Vec2::new(46.0, 8.0), Sense::click());
+                        let bar =
+                            egui::Rect::from_center_size(h_rect.center(), Vec2::new(40.0, 4.0));
+                        ui.painter()
+                            .rect_filled(bar, 2.0, Color32::from_rgb(82, 102, 134));
+                        if h_resp.clicked() {
+                            state.mobile_sheet_snap =
+                                if state.mobile_sheet_snap == MobileSheetSnap::Expanded {
+                                    MobileSheetSnap::Half
+                                } else {
+                                    MobileSheetSnap::Expanded
+                                };
+                        }
+                    });
+                    // Bottom Sheet Header & Snap Controls
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(lang.pick("● 3D 해석 설정 패널", "● 3D Setup Sheet"))
@@ -4706,10 +4841,12 @@ fn draw_thermal_3d_tab(
                                 .add(
                                     egui::Button::new(
                                         RichText::new(lang.pick("× 접기", "× Hide"))
-                                            .size(11.0)
+                                            .size(11.2)
                                             .color(Color32::WHITE),
                                     )
-                                    .fill(Color32::from_rgb(51, 65, 85)),
+                                    .fill(Color32::from_rgb(51, 65, 85))
+                                    .corner_radius(7.0)
+                                    .min_size(Vec2::new(0.0, 28.0)),
                                 )
                                 .clicked()
                             {
@@ -4717,13 +4854,17 @@ fn draw_thermal_3d_tab(
                             }
                             let is_exp = state.mobile_sheet_snap == MobileSheetSnap::Expanded;
                             if ui
-                                .button(
-                                    RichText::new(if is_exp {
-                                        lang.pick("반열림", "Half")
-                                    } else {
-                                        lang.pick("전체", "Full")
-                                    })
-                                    .size(11.0),
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if is_exp {
+                                            lang.pick("반열림", "Half")
+                                        } else {
+                                            lang.pick("전체", "Full")
+                                        })
+                                        .size(11.2),
+                                    )
+                                    .corner_radius(7.0)
+                                    .min_size(Vec2::new(0.0, 28.0)),
                                 )
                                 .clicked()
                             {
@@ -5527,19 +5668,20 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
             }
         });
 
-    // 2. Top-Right Floating Quick View & Field Pill Strip (leaves space for colorbar on far right)
+    // 2. Top-Left Floating Quick View & Field Pill Strip (leaves space for colorbar on far right)
     egui::Area::new(egui::Id::new("mobile_vp_quickbar"))
         .fixed_pos(egui::pos2(rect.left() + 8.0, rect.top() + 44.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
-            ui.set_max_width((rect.width() - 78.0).max(180.0));
+            ui.set_max_width((rect.width() - 80.0).max(180.0));
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(16, 22, 35, 208))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(44, 56, 78)))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(6, 4))
+                .fill(Color32::from_rgba_unmultiplied(15, 21, 34, 224))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(48, 64, 92)))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(6, 5))
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                     ui.horizontal_wrapped(|ui| {
                         // Cycle Field Mode (Temp -> Flux -> Stress -> ΔT)
                         let field_lbl = match state.field_mode {
@@ -5552,12 +5694,13 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                             .add(
                                 egui::Button::new(
                                     RichText::new(field_lbl)
-                                        .size(11.0)
+                                        .size(11.2)
                                         .strong()
                                         .color(Color32::from_rgb(186, 230, 253)),
                                 )
-                                .fill(Color32::from_rgb(28, 52, 82))
-                                .small(),
+                                .fill(Color32::from_rgb(28, 56, 90))
+                                .corner_radius(7.0)
+                                .min_size(Vec2::new(0.0, 28.0)),
                             )
                             .clicked()
                         {
@@ -5577,12 +5720,30 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         }
 
                         // Camera Fit / Iso
-                        if ui.small_button(lang.pick("맞춤", "Fit")).clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lang.pick("맞춤", "Fit")).size(11.0),
+                                )
+                                .fill(Color32::from_rgb(28, 36, 52))
+                                .corner_radius(7.0)
+                                .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
                             let (mn, mx) = state.scene_3d.bounds();
                             state.camera.fit_bounds(mn, mx);
                             state.camera.set_preset(CameraViewPreset::Iso);
                         }
-                        if ui.small_button("Top").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Top").size(11.0))
+                                    .fill(Color32::from_rgb(28, 36, 52))
+                                    .corner_radius(7.0)
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
                             state.camera.set_preset(CameraViewPreset::Top);
                         }
 
@@ -5590,17 +5751,18 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         let xr = state.xray_mode;
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("X-Ray").size(10.8).color(if xr {
+                                egui::Button::new(RichText::new("X-Ray").size(11.0).color(if xr {
                                     Color32::WHITE
                                 } else {
-                                    Color32::from_rgb(160, 174, 196)
+                                    Color32::from_rgb(168, 182, 204)
                                 }))
                                 .fill(if xr {
                                     Color32::from_rgb(38, 102, 168)
                                 } else {
                                     Color32::from_rgb(28, 36, 52)
                                 })
-                                .small(),
+                                .corner_radius(7.0)
+                                .min_size(Vec2::new(0.0, 28.0)),
                             )
                             .clicked()
                         {
@@ -5612,11 +5774,11 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new(lang.pick("열흐름", "Flow")).size(10.8).color(
+                                    RichText::new(lang.pick("열흐름", "Flow")).size(11.0).color(
                                         if fl {
                                             Color32::WHITE
                                         } else {
-                                            Color32::from_rgb(160, 174, 196)
+                                            Color32::from_rgb(168, 182, 204)
                                         },
                                     ),
                                 )
@@ -5625,7 +5787,8 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                 } else {
                                     Color32::from_rgb(28, 36, 52)
                                 })
-                                .small(),
+                                .corner_radius(7.0)
+                                .min_size(Vec2::new(0.0, 28.0)),
                             )
                             .clicked()
                         {
@@ -5642,11 +5805,11 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         let sl_on = state.slice_axis != SliceAxis::None;
                         if ui
                             .add(
-                                egui::Button::new(RichText::new(sl_lbl).size(10.8).color(
+                                egui::Button::new(RichText::new(sl_lbl).size(11.0).color(
                                     if sl_on {
                                         Color32::WHITE
                                     } else {
-                                        Color32::from_rgb(160, 174, 196)
+                                        Color32::from_rgb(168, 182, 204)
                                     },
                                 ))
                                 .fill(if sl_on {
@@ -5654,7 +5817,8 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                 } else {
                                     Color32::from_rgb(28, 36, 52)
                                 })
-                                .small(),
+                                .corner_radius(7.0)
+                                .min_size(Vec2::new(0.0, 28.0)),
                             )
                             .clicked()
                         {
@@ -5676,13 +5840,13 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         || (state.scene_3d.cfd.enabled && state.show_cfd_arrows);
                     if mob_flow_on {
                         ui.add_space(2.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let pts = state.flow_style.show_particles;
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(lang.pick("입자", "Pts")).size(10.5).color(
+                                        RichText::new(lang.pick("입자", "Pts")).size(10.8).color(
                                             if pts {
                                                 Color32::WHITE
                                             } else {
@@ -5695,7 +5859,8 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                     } else {
                                         Color32::from_rgb(28, 36, 52)
                                     })
-                                    .small(),
+                                    .corner_radius(6.0)
+                                    .min_size(Vec2::new(0.0, 26.0)),
                                 )
                                 .clicked()
                             {
@@ -5704,7 +5869,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
 
                             ui.label(
                                 RichText::new(lang.pick("밀도", "Den"))
-                                    .size(10.2)
+                                    .size(10.4)
                                     .color(Color32::from_rgb(160, 174, 196)),
                             );
                             let mut d_pct = (state.flow_style.density * 100.0).round();
@@ -5723,7 +5888,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
 
                             ui.label(
                                 RichText::new(lang.pick("두께", "W"))
-                                    .size(10.2)
+                                    .size(10.4)
                                     .color(Color32::from_rgb(160, 174, 196)),
                             );
                             let mut w_pct = (state.flow_style.thickness * 100.0).round();
@@ -5745,11 +5910,12 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                 .add(
                                     egui::Button::new(
                                         RichText::new(spd_lbl)
-                                            .size(10.5)
+                                            .size(10.8)
                                             .color(Color32::from_rgb(186, 230, 253)),
                                     )
                                     .fill(Color32::from_rgb(28, 36, 52))
-                                    .small(),
+                                    .corner_radius(6.0)
+                                    .min_size(Vec2::new(0.0, 26.0)),
                                 )
                                 .clicked()
                             {
@@ -5767,15 +5933,15 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
         });
 
     // 3. Bottom-Right Thumb-Zone FAB Stack (Solve, Orbit/Probe Toggle, Inspector Sheet Toggle)
-    let fab_x = (rect.right() - 88.0).max(rect.left() + 10.0);
-    let fab_y = (rect.bottom() - 134.0).max(rect.top() + 86.0);
+    let fab_x = (rect.right() - 96.0).max(rect.left() + 10.0);
+    let fab_y = (rect.bottom() - 144.0).max(rect.top() + 86.0);
     egui::Area::new(egui::Id::new("mobile_vp_fabs"))
         .fixed_pos(egui::pos2(fab_x, fab_y))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = 7.0;
 
                 // FAB 1: Run 3D Solve
                 let solving = state.active_job.is_some();
@@ -5784,13 +5950,14 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         !solving,
                         egui::Button::new(
                             RichText::new(lang.pick("▶ 해석", "▶ Solve"))
-                                .size(12.5)
+                                .size(13.0)
                                 .strong()
                                 .color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(230, 108, 34))
-                        .corner_radius(18.0)
-                        .min_size(Vec2::new(78.0, 36.0)),
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(253, 186, 116)))
+                        .corner_radius(20.0)
+                        .min_size(Vec2::new(86.0, 40.0)),
                     )
                     .clicked()
                 {
@@ -5807,14 +5974,14 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                             } else {
                                 lang.pick("● 회전", "● Orbit")
                             })
-                            .size(11.5)
+                            .size(12.0)
                             .strong()
                             .color(Color32::WHITE),
                         )
                         .fill(if is_probe {
                             Color32::from_rgb(16, 128, 92)
                         } else {
-                            Color32::from_rgb(30, 41, 59)
+                            Color32::from_rgb(26, 36, 54)
                         })
                         .stroke(Stroke::new(
                             1.0,
@@ -5824,8 +5991,8 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                 Color32::from_rgb(71, 85, 105)
                             },
                         ))
-                        .corner_radius(18.0)
-                        .min_size(Vec2::new(78.0, 34.0)),
+                        .corner_radius(20.0)
+                        .min_size(Vec2::new(86.0, 38.0)),
                     )
                     .clicked()
                 {
@@ -5846,7 +6013,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                             } else {
                                 lang.pick("▲ 설정", "▲ Setup")
                             })
-                            .size(12.0)
+                            .size(12.5)
                             .strong()
                             .color(Color32::WHITE),
                         )
@@ -5856,8 +6023,8 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                             Color32::from_rgb(38, 102, 168)
                         })
                         .stroke(Stroke::new(1.0, Color32::from_rgb(96, 185, 255)))
-                        .corner_radius(18.0)
-                        .min_size(Vec2::new(78.0, 36.0)),
+                        .corner_radius(20.0)
+                        .min_size(Vec2::new(86.0, 40.0)),
                     )
                     .clicked()
                 {

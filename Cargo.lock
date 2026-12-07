@@ -1219,7 +1219,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kthermo"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "kthermo-android"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "jni-sys 0.3.1",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "kthermo-cli"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "kthermo-core",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "kthermo-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "kthermo-kreate"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "kthermo-mcp"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "kthermo-core",

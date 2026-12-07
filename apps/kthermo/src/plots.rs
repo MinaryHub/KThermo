@@ -89,7 +89,7 @@ pub fn draw_cycle_diagram(ui: &mut Ui, cycle: &CycleResult, kind: DiagramKind, l
 
     let pad_l = 62.0;
     let pad_r = 22.0;
-    let pad_t = 22.0;
+    let pad_t = 32.0;
     let pad_b = 40.0;
     let plot = Rect::from_min_max(
         Pos2::new(rect.left() + pad_l, rect.top() + pad_t),

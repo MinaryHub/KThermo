@@ -154,47 +154,85 @@ fn card_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(12))
 }
 
+fn draw_two_col_responsive(
+    ui: &mut Ui,
+    state: &mut AppState,
+    lang: Lang,
+    left: fn(&mut Ui, &mut AppState, Lang),
+    right: fn(&mut Ui, &mut AppState, Lang),
+) {
+    if ui.available_width() < 760.0 {
+        left(ui, state, lang);
+        ui.add_space(10.0);
+        right(ui, state, lang);
+    } else {
+        ui.columns(2, |cols| {
+            left(&mut cols[0], state, lang);
+            right(&mut cols[1], state, lang);
+        });
+    }
+}
+
 /// Renders the dedicated Enterprise Commercial CAE Studio workspace tab.
 pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
     let lang = state.lang;
+    let is_narrow = ui.available_width() < 760.0;
 
     // Top Sub-tab Ribbon
     egui::Frame::NONE
         .fill(Color32::from_rgb(14, 19, 30))
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .inner_margin(egui::Margin::symmetric(if is_narrow { 8 } else { 12 }, 8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(lang.pick(
-                        "상용 CAE 멀티피직스 · 최적화 스튜디오",
-                        "Commercial CAE Multiphysics & Optimization Studio",
-                    ))
+                    RichText::new(if is_narrow {
+                        lang.pick("상용 CAE 스튜디오", "Enterprise CAE")
+                    } else {
+                        lang.pick(
+                            "상용 CAE 멀티피직스 · 최적화 스튜디오",
+                            "Commercial CAE Multiphysics & Optimization Studio",
+                        )
+                    })
                     .strong()
-                    .size(14.5)
+                    .size(if is_narrow { 13.5 } else { 14.5 })
                     .color(Color32::from_rgb(248, 250, 252)),
                 );
-                ui.separator();
-                for (st, lbl_ko, lbl_en) in [
+                if !is_narrow {
+                    ui.separator();
+                }
+                for (st, lbl_ko, lbl_en, short_ko, short_en) in [
                     (
                         CommercialSubTab::Multiphysics,
                         "1. 3D NS CFD · 복사 · 배터리/PCB",
                         "1. 3D NS CFD · Radiosity · Battery/PCB",
+                        "1. CFD·복사",
+                        "1. CFD·Rad",
                     ),
                     (
                         CommercialSubTab::OptimizeAndTopo,
                         "2. 파레토 최적화 · UQ · SIMP 위상최적화",
                         "2. Pareto Opt · Monte Carlo UQ · SIMP Topology",
+                        "2. 파레토·UQ",
+                        "2. Opt·UQ",
                     ),
                     (
                         CommercialSubTab::InteropAndGpu,
                         "3. VTK/FMI/PDF · FLIR · GPU Compute",
                         "3. VTK/FMI/PDF · FLIR · GPU Compute",
+                        "3. VTK·GPU",
+                        "3. VTK·GPU",
                     ),
                 ] {
                     let active = state.cae.sub_tab == st;
+                    let text = if is_narrow {
+                        lang.pick(short_ko, short_en)
+                    } else {
+                        lang.pick(lbl_ko, lbl_en)
+                    };
                     let btn = egui::Button::new(
-                        RichText::new(lang.pick(lbl_ko, lbl_en))
-                            .size(12.0)
+                        RichText::new(text)
+                            .size(if is_narrow { 11.5 } else { 12.0 })
+                            .strong()
                             .color(if active {
                                 Color32::WHITE
                             } else {
@@ -205,7 +243,8 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
                         Color32::from_rgb(37, 99, 235)
                     } else {
                         Color32::from_rgb(24, 32, 48)
-                    });
+                    })
+                    .min_size(Vec2::new(0.0, if is_narrow { 32.0 } else { 26.0 }));
                     if ui.add(btn).clicked() {
                         state.cae.sub_tab = st;
                     }
@@ -216,9 +255,9 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
     ScrollArea::vertical()
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(14, 4))
+                .inner_margin(egui::Margin::symmetric(if is_narrow { 8 } else { 14 }, 4))
                 .show(ui, |ui| match state.cae.sub_tab {
                     CommercialSubTab::Multiphysics => draw_multiphysics_subtab(ui, state, lang),
                     CommercialSubTab::OptimizeAndTopo => draw_optimize_subtab(ui, state, lang),
@@ -233,9 +272,12 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
 // ===========================================================================
 
 fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
-    ui.columns(2, |cols| {
-        // Left column: 3D Navier-Stokes + Boussinesq + S2S Radiosity
-        card_frame().show(&mut cols[0], |ui| {
+    draw_two_col_responsive(ui, state, lang, draw_mp_left, draw_mp_right);
+}
+
+fn draw_mp_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    // Left column: 3D Navier-Stokes + Boussinesq + S2S Radiosity
+    card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "진성 3D Navier-Stokes CFD & 자연대류 부력(Boussinesq)",
@@ -350,56 +392,59 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             }
         });
 
-        cols[0].add_space(10.0);
+    ui.add_space(10.0);
 
-        // Surface-to-Surface View-Factor Radiation Card
-        card_frame().show(&mut cols[0], |ui| {
-            ui.label(
-                RichText::new(lang.pick(
-                    "표면 간 복사 형상계수(S2S View-Factor Radiosity)",
-                    "Surface-to-Surface View-Factor Radiosity",
-                ))
-                .strong()
-                .size(13.5)
-                .color(Color32::from_rgb(251, 191, 36)),
-            );
-            if ui
-                .button(lang.pick("▶ 3D 씬 S2S 복사 열교환 해석", "▶ Solve S2S Enclosure Radiosity"))
-                .clicked()
-            {
-                if let Some(ref sol) = state.solution_3d {
-                    state.cae.s2s_result = Some(analyze_scene_s2s_radiation(&state.scene_3d, sol));
-                }
+    // Surface-to-Surface View-Factor Radiation Card
+    card_frame().show(ui, |ui| {
+        ui.label(
+            RichText::new(lang.pick(
+                "표면 간 복사 형상계수(S2S View-Factor Radiosity)",
+                "Surface-to-Surface View-Factor Radiosity",
+            ))
+            .strong()
+            .size(13.5)
+            .color(Color32::from_rgb(251, 191, 36)),
+        );
+        if ui
+            .button(lang.pick(
+                "▶ 3D 씬 S2S 복사 열교환 해석",
+                "▶ Solve S2S Enclosure Radiosity",
+            ))
+            .clicked()
+        {
+            if let Some(ref sol) = state.solution_3d {
+                state.cae.s2s_result = Some(analyze_scene_s2s_radiation(&state.scene_3d, sol));
             }
-            if let Some(ref s2s) = state.cae.s2s_result {
-                ui.add_space(4.0);
+        }
+        if let Some(ref s2s) = state.cae.s2s_result {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "패치 {}면 | 부품 간 순 복사 교환: {:.2} W | 외기 복사 방열: {:.2} W",
+                    s2s.patches.len(),
+                    s2s.total_inter_surface_w,
+                    s2s.total_ambient_rad_w
+                ))
+                .size(11.5)
+                .color(Color32::from_rgb(253, 224, 71)),
+            );
+            for ex in s2s.top_exchanges.iter().take(5) {
                 ui.label(
                     RichText::new(format!(
-                        "패치 {}면 | 부품 간 순 복사 교환: {:.2} W | 외기 복사 방열: {:.2} W",
-                        s2s.patches.len(),
-                        s2s.total_inter_surface_w,
-                        s2s.total_ambient_rad_w
+                        "  {} -> {}  |  F_ij={:.3}  |  Q={:.2} W",
+                        ex.from_surface, ex.to_surface, ex.view_factor_ij, ex.net_heat_w
                     ))
-                    .size(11.5)
-                    .color(Color32::from_rgb(253, 224, 71)),
+                    .size(10.8)
+                    .color(Color32::from_rgb(203, 213, 225)),
                 );
-                for ex in s2s.top_exchanges.iter().take(5) {
-                    ui.label(
-                        RichText::new(format!(
-                            "  {} -> {}  |  F_ij={:.3}  |  Q={:.2} W",
-                            ex.from_surface, ex.to_surface, ex.view_factor_ij, ex.net_heat_w
-                        ))
-                        .size(10.8)
-                        .color(Color32::from_rgb(203, 213, 225)),
-                    );
-                }
             }
-        });
+        }
+    });
 
-        cols[0].add_space(10.0);
+    ui.add_space(10.0);
 
-        // PCB Thermal Via & Joule Heating + DELPHI CTM
-        card_frame().show(&mut cols[0], |ui| {
+    // PCB Thermal Via & Joule Heating + DELPHI CTM
+    card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "PCB 동박·열비아 이방성 계산기 & 버스바 줄 발열(I²R(T))",
@@ -474,88 +519,90 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 );
             }
         });
+}
 
-        // Right column: EV/ESS Battery Thermal Runaway Arrhenius Propagation + DELPHI CTM
-        card_frame().show(&mut cols[1], |ui| {
-            ui.label(
-                RichText::new(lang.pick(
-                    "EV/ESS 리튬이온 배터리 열폭주 전파 (Arrhenius 반응역학)",
-                    "EV/ESS Li-Ion Battery Thermal Runaway Propagation (Arrhenius)",
-                ))
-                .strong()
-                .size(13.5)
-                .color(Color32::from_rgb(248, 113, 113)),
+fn draw_mp_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    // Right column: EV/ESS Battery Thermal Runaway Arrhenius Propagation + DELPHI CTM
+    card_frame().show(ui, |ui| {
+        ui.label(
+            RichText::new(lang.pick(
+                "EV/ESS 리튬이온 배터리 열폭주 전파 (Arrhenius 반응역학)",
+                "EV/ESS Li-Ion Battery Thermal Runaway Propagation (Arrhenius)",
+            ))
+            .strong()
+            .size(13.5)
+            .color(Color32::from_rgb(248, 113, 113)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(lang.pick("셀 수:", "Cells:"));
+            ui.add(egui::DragValue::new(&mut state.cae.battery_cfg.n_cells).range(3..=8));
+            ui.label(lang.pick("단열패드 두께[mm]:", "Barrier [mm]:"));
+            ui.add(
+                egui::DragValue::new(&mut state.cae.battery_cfg.barrier_thickness_mm)
+                    .range(0.3..=8.0)
+                    .speed(0.1),
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.pick("셀 수:", "Cells:"));
-                ui.add(egui::DragValue::new(&mut state.cae.battery_cfg.n_cells).range(3..=8));
-                ui.label(lang.pick("단열패드 두께[mm]:", "Barrier [mm]:"));
-                ui.add(
-                    egui::DragValue::new(&mut state.cae.battery_cfg.barrier_thickness_mm)
-                        .range(0.3..=8.0)
-                        .speed(0.1),
-                );
-                ui.label(lang.pick("패드 k[W/mK]:", "Pad k:"));
-                ui.add(
-                    egui::DragValue::new(&mut state.cae.battery_cfg.barrier_k_w_m_k)
-                        .range(0.015..=1.5)
-                        .speed(0.005)
-                        .fixed_decimals(3),
-                );
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(lang.pick("▶ 열폭주 전파 해석", "▶ Run Runaway Sim"))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(185, 28, 28)),
+            ui.label(lang.pick("패드 k[W/mK]:", "Pad k:"));
+            ui.add(
+                egui::DragValue::new(&mut state.cae.battery_cfg.barrier_k_w_m_k)
+                    .range(0.015..=1.5)
+                    .speed(0.005)
+                    .fixed_decimals(3),
+            );
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(lang.pick("▶ 열폭주 전파 해석", "▶ Run Runaway Sim"))
+                            .color(Color32::WHITE),
                     )
-                    .clicked()
-                {
-                    state.cae.battery_result =
-                        Some(simulate_battery_thermal_runaway(&state.cae.battery_cfg));
-                }
-                if ui
-                    .small_button(lang.pick("에어로젤 3mm (차단)", "Aerogel 3mm"))
-                    .clicked()
-                {
-                    state.cae.battery_cfg.barrier_thickness_mm = 3.0;
-                    state.cae.battery_cfg.barrier_k_w_m_k = 0.022;
-                    state.cae.battery_result =
-                        Some(simulate_battery_thermal_runaway(&state.cae.battery_cfg));
-                }
-                if ui
-                    .small_button(lang.pick("실리콘 1mm (전파위험)", "Silicone 1mm"))
-                    .clicked()
-                {
-                    state.cae.battery_cfg.barrier_thickness_mm = 1.0;
-                    state.cae.battery_cfg.barrier_k_w_m_k = 0.45;
-                    state.cae.battery_result =
-                        Some(simulate_battery_thermal_runaway(&state.cae.battery_cfg));
-                }
-            });
-            if let Some(ref br) = state.cae.battery_result {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(lang.pick(&br.summary_ko, &br.summary_en))
-                        .size(11.3)
-                        .color(if br.propagation_arrested {
-                            Color32::from_rgb(74, 222, 128)
-                        } else {
-                            Color32::from_rgb(252, 165, 165)
-                        }),
-                );
-                ui.add_space(4.0);
-                draw_battery_runaway_chart(ui, br);
+                    .fill(Color32::from_rgb(185, 28, 28)),
+                )
+                .clicked()
+            {
+                state.cae.battery_result =
+                    Some(simulate_battery_thermal_runaway(&state.cae.battery_cfg));
+            }
+            if ui
+                .small_button(lang.pick("에어로젤 3mm (차단)", "Aerogel 3mm"))
+                .clicked()
+            {
+                state.cae.battery_cfg.barrier_thickness_mm = 3.0;
+                state.cae.battery_cfg.barrier_k_w_m_k = 0.022;
+                state.cae.battery_result =
+                    Some(simulate_battery_thermal_runaway(&state.cae.battery_cfg));
+            }
+            if ui
+                .small_button(lang.pick("실리콘 1mm (전파위험)", "Silicone 1mm"))
+                .clicked()
+            {
+                state.cae.battery_cfg.barrier_thickness_mm = 1.0;
+                state.cae.battery_cfg.barrier_k_w_m_k = 0.45;
+                state.cae.battery_result =
+                    Some(simulate_battery_thermal_runaway(&state.cae.battery_cfg));
             }
         });
+        if let Some(ref br) = state.cae.battery_result {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(lang.pick(&br.summary_ko, &br.summary_en))
+                    .size(11.3)
+                    .color(if br.propagation_arrested {
+                        Color32::from_rgb(74, 222, 128)
+                    } else {
+                        Color32::from_rgb(252, 165, 165)
+                    }),
+            );
+            ui.add_space(4.0);
+            draw_battery_runaway_chart(ui, br);
+        }
+    });
 
-        cols[1].add_space(10.0);
+    ui.add_space(10.0);
 
-        // JEDEC JESD15-14 2-Resistor & DELPHI CTM Card
-        card_frame().show(&mut cols[1], |ui| {
+    // JEDEC JESD15-14 2-Resistor & DELPHI CTM Card
+    card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "JEDEC JESD15-14 2-저항 & DELPHI 콤팩트 열모델(CTM)",
@@ -592,7 +639,6 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 );
             }
         });
-    });
 }
 
 // ===========================================================================
@@ -600,9 +646,12 @@ fn draw_multiphysics_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
 // ===========================================================================
 
 fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
-    ui.columns(2, |cols| {
-        // Left: NSGA-II Multi-Objective Pareto + SIMP Topology Optimization
-        card_frame().show(&mut cols[0], |ui| {
+    draw_two_col_responsive(ui, state, lang, draw_opt_left, draw_opt_right);
+}
+
+fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    // Left: NSGA-II Multi-Objective Pareto + SIMP Topology Optimization
+    card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "다목적 NSGA-II 파레토 최적화 (질량·압력강하·최고온도 동시 최적화)",
@@ -666,10 +715,10 @@ fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             }
         });
 
-        cols[0].add_space(10.0);
+    ui.add_space(10.0);
 
-        // 3D SIMP Thermal Topology Optimization Card
-        card_frame().show(&mut cols[0], |ui| {
+    // 3D SIMP Thermal Topology Optimization Card
+    card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "3D 열 위상 최적화 (SIMP p=3 → 유기적 전열 형상 생성 · Kreate 전송)",
@@ -756,9 +805,11 @@ fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 draw_compliance_curve(ui, &tr.compliance_history);
             }
         });
+}
 
-        // Right: Monte Carlo Uncertainty Quantification (UQ) & Tornado Sensitivity
-        card_frame().show(&mut cols[1], |ui| {
+fn draw_opt_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    // Right: Monte Carlo Uncertainty Quantification (UQ) & Tornado Sensitivity
+    card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "몬테카를로 공차 해석(UQ 3σ/Cpk) & 토네이도 민감도 차트",
@@ -828,7 +879,6 @@ fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 draw_tornado_chart(ui, uq, lang);
             }
         });
-    });
 }
 
 // ===========================================================================
@@ -836,89 +886,92 @@ fn draw_optimize_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
 // ===========================================================================
 
 fn draw_interop_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
-    ui.columns(2, |cols| {
-        // Left: Standard CAE Exports + Stretched Grid Audit + WGSL GPU Compute
-        card_frame().show(&mut cols[0], |ui| {
-            ui.label(
-                RichText::new(lang.pick(
-                    "상용 CAE 표준 내보내기 (ParaView VTK · FMI 2.0 FMU · 결재 PDF)",
-                    "Enterprise CAE Exporters (ParaView VTK · FMI 2.0 FMU · Approval PDF)",
-                ))
-                .strong()
-                .size(13.5)
-                .color(Color32::from_rgb(56, 189, 248)),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.pick("문서번호:", "Doc ID:"));
-                ui.add(egui::TextEdit::singleline(&mut state.cae.pdf_doc_id).desired_width(105.0));
-                ui.label(lang.pick("작성자:", "Engineer:"));
-                ui.add(egui::TextEdit::singleline(&mut state.cae.pdf_engineer).desired_width(110.0));
-            });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(lang.pick("ParaView .vtk 3D 볼륨 저장", "Export ParaView .vtk"))
-                    .clicked()
-                {
-                    if let Some(ref sol) = state.solution_3d {
-                        let p = std::env::temp_dir().join("kthermo_volume_field.vtk");
-                        match export_vtk_volume(sol, &p) {
-                            Ok(()) => {
-                                state.status_toast = format!("ParaView VTK 저장 완료: {}", p.display());
-                            }
-                            Err(e) => state.status_toast = e,
-                        }
-                    }
-                }
-                if ui
-                    .button(lang.pick("FMI 2.0 FMU (Simulink/Modelica)", "Export FMI 2.0 FMU"))
-                    .clicked()
-                {
-                    if let Some(ref sol) = state.solution_3d {
-                        if let Ok(rc) = extract_rc_thermal_network(&state.scene_3d, Some(sol), 3) {
-                            let dir = std::env::temp_dir().join("kthermo_fmi2_fmu");
-                            match export_fmi2_model(&state.scene_3d.title, &rc, &dir) {
-                                Ok((xml, c)) => {
-                                    state.status_toast = format!("FMI 2.0 FMU 생성 완료: {xml} & {c}");
-                                }
-                                Err(e) => state.status_toast = e,
-                            }
-                        }
-                    }
-                }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(lang.pick("결재용 PDF 보고서 생성", "Export Approval PDF"))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(37, 99, 235)),
-                    )
-                    .clicked()
-                {
-                    if let Some(ref sol) = state.solution_3d {
-                        let p = std::env::temp_dir().join("kthermo_approval_report.pdf");
-                        match export_pdf_report(
-                            &state.scene_3d,
-                            sol,
-                            &state.cae.pdf_doc_id,
-                            &state.cae.pdf_engineer,
-                            &p,
-                        ) {
-                            Ok(()) => {
-                                state.status_toast = format!("결재용 PDF 저장 완료: {}", p.display());
-                            }
-                            Err(e) => state.status_toast = e,
-                        }
-                    }
-                }
-            });
+    draw_two_col_responsive(ui, state, lang, draw_interop_left, draw_interop_right);
+}
+
+fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    // Left: Standard CAE Exports + Stretched Grid Audit + WGSL GPU Compute
+    card_frame().show(ui, |ui| {
+        ui.label(
+            RichText::new(lang.pick(
+                "상용 CAE 표준 내보내기 (ParaView VTK · FMI 2.0 FMU · 결재 PDF)",
+                "Enterprise CAE Exporters (ParaView VTK · FMI 2.0 FMU · Approval PDF)",
+            ))
+            .strong()
+            .size(13.5)
+            .color(Color32::from_rgb(56, 189, 248)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(lang.pick("문서번호:", "Doc ID:"));
+            ui.add(egui::TextEdit::singleline(&mut state.cae.pdf_doc_id).desired_width(105.0));
+            ui.label(lang.pick("작성자:", "Engineer:"));
+            ui.add(egui::TextEdit::singleline(&mut state.cae.pdf_engineer).desired_width(110.0));
         });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(lang.pick("ParaView .vtk 3D 볼륨 저장", "Export ParaView .vtk"))
+                .clicked()
+            {
+                if let Some(ref sol) = state.solution_3d {
+                    let p = std::env::temp_dir().join("kthermo_volume_field.vtk");
+                    match export_vtk_volume(sol, &p) {
+                        Ok(()) => {
+                            state.status_toast = format!("ParaView VTK 저장 완료: {}", p.display());
+                        }
+                        Err(e) => state.status_toast = e,
+                    }
+                }
+            }
+            if ui
+                .button(lang.pick("FMI 2.0 FMU (Simulink/Modelica)", "Export FMI 2.0 FMU"))
+                .clicked()
+            {
+                if let Some(ref sol) = state.solution_3d {
+                    if let Ok(rc) = extract_rc_thermal_network(&state.scene_3d, Some(sol), 3) {
+                        let dir = std::env::temp_dir().join("kthermo_fmi2_fmu");
+                        match export_fmi2_model(&state.scene_3d.title, &rc, &dir) {
+                            Ok((xml, c)) => {
+                                state.status_toast = format!("FMI 2.0 FMU 생성 완료: {xml} & {c}");
+                            }
+                            Err(e) => state.status_toast = e,
+                        }
+                    }
+                }
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(lang.pick("결재용 PDF 보고서 생성", "Export Approval PDF"))
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(37, 99, 235)),
+                )
+                .clicked()
+            {
+                if let Some(ref sol) = state.solution_3d {
+                    let p = std::env::temp_dir().join("kthermo_approval_report.pdf");
+                    match export_pdf_report(
+                        &state.scene_3d,
+                        sol,
+                        &state.cae.pdf_doc_id,
+                        &state.cae.pdf_engineer,
+                        &p,
+                    ) {
+                        Ok(()) => {
+                            state.status_toast = format!("결재용 PDF 저장 완료: {}", p.display());
+                        }
+                        Err(e) => state.status_toast = e,
+                    }
+                }
+            }
+        });
+    });
 
-        cols[0].add_space(10.0);
+    ui.add_space(10.0);
 
-        // Stretched Grid & WGSL GPU Compute Benchmark Card
-        card_frame().show(&mut cols[0], |ui| {
+    // Stretched Grid & WGSL GPU Compute Benchmark Card
+    card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "WGSL GPU Compute 솔버 가속 & 비균일 경계 스냅 격자 진단",
@@ -987,9 +1040,11 @@ fn draw_interop_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 );
             }
         });
+}
 
-        // Right: FLIR Radiometric CSV Overlay Comparison + 2D Cut-Plane Heatmap
-        card_frame().show(&mut cols[1], |ui| {
+fn draw_interop_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    // Right: FLIR Radiometric CSV Overlay Comparison + 2D Cut-Plane Heatmap
+    card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
                     "FLIR 열화상 실측 CSV 비교 오차맵(ΔT / RMSE) & 2D 단면 컨투어",
@@ -1063,7 +1118,6 @@ fn draw_interop_subtab(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 draw_cut_plane_heatmap(ui, sl, state.colormap);
             }
         });
-    });
 }
 
 // ===========================================================================

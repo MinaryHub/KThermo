@@ -875,23 +875,23 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 current_version: kthermo_core::updater::CURRENT_VERSION.to_string(),
                 platform: plat,
                 latest: kthermo_core::updater::ReleaseInfo {
-                    tag_name: "v1.0.1".to_string(),
-                    version: kthermo_core::updater::SemVer::parse("1.0.1").unwrap(),
-                    name: "KThermo v1.0.1 (Preview)".to_string(),
-                    body: "## 주요 변경사항\n- 상용 CAE 스튜디오: 3D Navier-Stokes CFD · S2S 복사 · EV 열폭주 · PCB/Joule · DELPHI\n- NSGA-II 파레토 최적화 · Monte Carlo UQ · 3D SIMP 위상 최적화 · WGSL GPU Compute\n- VTK/FMI 2.0/PDF/FLIR CSV · 5대 플랫폼 자동 업데이트 & 영구 서명 Android APK".to_string(),
-                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v1.0.1".to_string(),
-                    published_at: "2026-12-03T16:00:00Z".to_string(),
+                    tag_name: "v1.1.0".to_string(),
+                    version: kthermo_core::updater::SemVer::parse("1.1.0").unwrap(),
+                    name: "KThermo v1.1.0 (Preview)".to_string(),
+                    body: "## 주요 변경사항\n- 상용 CAE 스튜디오: 3D Navier-Stokes CFD · S2S 복사 · EV 열폭주 · PCB/Joule · DELPHI\n- NSGA-II 파레토 최적화 · Monte Carlo UQ · 3D SIMP 위상 최적화 · WGSL GPU Compute\n- 모바일 터치 UI 개선 · 버전 상시 표시 · Android 앱 내 네이티브 인플레이스 업데이트".to_string(),
+                    html_url: "https://github.com/knoxxr/KThermo/releases/tag/v1.1.0".to_string(),
+                    published_at: "2026-12-07T00:00:00Z".to_string(),
                     prerelease: false,
                     asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "kthermo-linux-x86_64.tar.gz".to_string(),
-                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.0.1/kthermo-linux-x86_64.tar.gz".to_string(),
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.1.0/kthermo-linux-x86_64.tar.gz".to_string(),
                         size: 36_200_000,
                         content_type: "application/gzip".to_string(),
                     }),
                     checksum_asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "SHA256SUMS.txt".to_string(),
-                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.0.1/SHA256SUMS.txt".to_string(),
-                        size: 512,
+                        download_url: "https://github.com/knoxxr/KThermo/releases/download/v1.1.0/SHA256SUMS.txt".to_string(),
+                        size: 653,
                         content_type: "text/plain".to_string(),
                     }),
                     manual_asset: None,
@@ -1034,12 +1034,23 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             crate::ui::MobileSheetSnap::Collapsed,
             "kthermo_ui_mobile_cycle.png",
         ),
+        (
+            WorkspaceTab::CommercialCae,
+            crate::ui::MobileSheetSnap::Collapsed,
+            "kthermo_ui_mobile_cae.png",
+        ),
+        (
+            WorkspaceTab::Thermal3D,
+            crate::ui::MobileSheetSnap::Collapsed,
+            "kthermo_ui_mobile_menu.png",
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         state.tab = tab;
         state.mobile_sheet_snap = snap;
+        state.mobile_menu_open = m_idx == 4;
         if m_idx == 0 {
             state.show_flux_arrows = true;
             state.mobile_touch_tool = crate::ui::MobileTouchTool::Probe;
@@ -1057,6 +1068,9 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         if m_idx == 2 {
             state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::Turbojet);
             state.run_cycle_solver();
+        }
+        if m_idx == 3 {
+            state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
         }
         for _ in 0..2 {
             let raw = egui::RawInput {

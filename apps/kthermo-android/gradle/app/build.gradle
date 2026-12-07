@@ -10,8 +10,8 @@ android {
         applicationId "com.knoxxr.kthermo"
         minSdk 26
         targetSdk 34
-        versionCode((System.getenv("KTHERMO_VERSION_CODE") ?: "100010") as int)
-        versionName(System.getenv("KTHERMO_VERSION_NAME") ?: "1.0.1")
+        versionCode((System.getenv("KTHERMO_VERSION_CODE") ?: "100020") as int)
+        versionName(System.getenv("KTHERMO_VERSION_NAME") ?: "1.0.2")
     }
 
     signingConfigs {
