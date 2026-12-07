@@ -27,7 +27,7 @@ use serde_json::Value;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default GitHub repository in `owner/repo` format.
-pub const DEFAULT_GITHUB_REPO: &str = "knoxxr/KThermo";
+pub const DEFAULT_GITHUB_REPO: &str = "MinaryHub/KThermo";
 
 /// Backup suffix used during atomic binary replacement.
 const BACKUP_SUFFIX: &str = ".kthermo.bak";
@@ -499,7 +499,7 @@ pub fn load_settings() -> UpdateSettings {
         return UpdateSettings::default();
     };
     let mut cfg: UpdateSettings = serde_json::from_str(&raw).unwrap_or_default();
-    if cfg.repo.trim().is_empty() {
+    if cfg.repo.trim().is_empty() || cfg.repo.trim().eq_ignore_ascii_case("knoxxr/KThermo") {
         cfg.repo = DEFAULT_GITHUB_REPO.to_string();
     }
     cfg
@@ -1694,7 +1694,7 @@ mod tests {
             "tag_name": "v0.9.0",
             "name": "KThermo v0.9.0",
             "body": "## What's New\n- Auto-update support",
-            "html_url": "https://github.com/knoxxr/KThermo/releases/tag/v0.9.0",
+            "html_url": "https://github.com/MinaryHub/KThermo/releases/tag/v0.9.0",
             "published_at": "2026-12-03T10:00:00Z",
             "prerelease": false,
             "assets": [
