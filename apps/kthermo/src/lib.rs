@@ -991,16 +991,23 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         std::fs::write(out_dir.join(filename), png)?;
     }
 
-    // --- Mobile Smartphone Portrait Showcase (430×932) ---
-    let mob_w = 430u32;
-    let mob_h = 932u32;
-    let mob_canvas = OffscreenViewport::new(&device, None, mob_w, mob_h);
+    // --- Mobile Smartphone Portrait Showcase (430×932 logical @ 2x Retina = 860×1864 px) ---
+    let mob_w_pt = 430u32;
+    let mob_h_pt = 932u32;
+    let mob_scale = 2.0f32;
+    let mob_w_px = (mob_w_pt as f32 * mob_scale) as u32;
+    let mob_h_px = (mob_h_pt as f32 * mob_scale) as u32;
+    let mob_canvas = OffscreenViewport::new(&device, None, mob_w_px, mob_h_px);
+    ctx.set_pixels_per_point(mob_scale);
     state.update_modal_open = false;
+    state.update_status = crate::ui::UpdateUiStatus::Idle;
+    state.update_check_result = None;
     state.mobile_menu_open = false;
-    state.mobile_ui_preview = false; // naturally compact at 430px width
+    state.mobile_ui_preview = false; // naturally compact at 430pt width
     state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::JetEngineTurbineBlade;
     state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
     state.sync_hidden_bodies_len();
+    state.xray_mode = false;
     state.show_cfd_arrows = false;
     state.slice_axis = crate::renderer3d::SliceAxis::None;
     let (mn, mx) = state.scene_3d.bounds();
@@ -1026,6 +1033,11 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         ),
         (
             WorkspaceTab::Thermal3D,
+            crate::ui::MobileSheetSnap::Collapsed,
+            "kthermo_ui_mobile_cfd.png",
+        ),
+        (
+            WorkspaceTab::Thermal3D,
             crate::ui::MobileSheetSnap::Half,
             "kthermo_ui_mobile_sheet.png",
         ),
@@ -1040,6 +1052,11 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             "kthermo_ui_mobile_cae.png",
         ),
         (
+            WorkspaceTab::PropsAndHx,
+            crate::ui::MobileSheetSnap::Collapsed,
+            "kthermo_ui_mobile_hx.png",
+        ),
+        (
             WorkspaceTab::Thermal3D,
             crate::ui::MobileSheetSnap::Collapsed,
             "kthermo_ui_mobile_menu.png",
@@ -1050,9 +1067,11 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     {
         state.tab = tab;
         state.mobile_sheet_snap = snap;
-        state.mobile_menu_open = m_idx == 4;
+        state.mobile_menu_open = m_idx == 6;
         if m_idx == 0 {
+            state.xray_mode = false;
             state.show_flux_arrows = true;
+            state.show_cfd_arrows = false;
             state.mobile_touch_tool = crate::ui::MobileTouchTool::Probe;
             state.picked_point = Some(crate::renderer3d::PickedSurfacePoint {
                 pos_m: [0.004, 0.008, 0.032],
@@ -1060,26 +1079,91 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 flux_w_m2: 118_400.0,
                 stress_mpa: 242.5,
             });
+        } else if m_idx == 1 {
+            // Mobile CFD + Fresnel X-Ray + Heat Flux Streamlines on CPU Pin-Fin Heatsink
+            state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
+            state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
+            state.sync_hidden_bodies_len();
+            state.scene_3d.cfd.enabled = true;
+            state.scene_3d.cfd.inlet_velocity_m_s = 3.5;
+            state.xray_mode = true;
+            state.show_flux_arrows = true;
+            state.show_cfd_arrows = true;
+            state.mobile_touch_tool = crate::ui::MobileTouchTool::Orbit;
+            state.picked_point = None;
+            let (mn, mx) = state.scene_3d.bounds();
+            state.camera.fit_bounds(mn, mx);
+            state.camera.yaw = -0.64;
+            state.camera.pitch = 0.48;
+            state.run_3d_solver();
+            if let Some(ref sol) = state.solution_3d {
+                thermal_renderer.upload_solution(
+                    &device,
+                    sol,
+                    state.colormap,
+                    state.field_mode,
+                    state.transient_frame_idx,
+                );
+            }
+        } else if m_idx == 2 {
+            // Restore Jet Engine Blade for bottom-sheet workflow showcase
+            state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::JetEngineTurbineBlade;
+            state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
+            state.sync_hidden_bodies_len();
+            state.xray_mode = false;
+            state.show_flux_arrows = false;
+            state.show_cfd_arrows = false;
+            state.mobile_touch_tool = crate::ui::MobileTouchTool::Orbit;
+            state.picked_point = None;
+            let (mn, mx) = state.scene_3d.bounds();
+            state.camera.fit_bounds(mn, mx);
+            state.camera.yaw = -0.78;
+            state.camera.pitch = 0.42;
+            state.run_3d_solver();
+            if let Some(ref sol) = state.solution_3d {
+                thermal_renderer.upload_solution(
+                    &device,
+                    sol,
+                    state.colormap,
+                    state.field_mode,
+                    state.transient_frame_idx,
+                );
+            }
         } else {
             state.show_flux_arrows = false;
+            state.show_cfd_arrows = false;
             state.mobile_touch_tool = crate::ui::MobileTouchTool::Orbit;
             state.picked_point = None;
         }
-        if m_idx == 2 {
+        if m_idx == 3 {
             state.cycle_cfg = CycleConfig::preset(kthermo_core::cycles::CycleKind::Turbojet);
             state.run_cycle_solver();
         }
-        if m_idx == 3 {
+        if m_idx == 4 {
             state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
         }
-        for _ in 0..2 {
-            let raw = egui::RawInput {
+        sync_gpu_scene_and_commercial(
+            &device,
+            &queue,
+            &adapter_info,
+            &mut thermal_renderer,
+            &mut state,
+        );
+        for _ in 0..3 {
+            let mut raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(mob_w as f32, mob_h as f32),
+                    egui::vec2(mob_w_pt as f32, mob_h_pt as f32),
                 )),
                 ..Default::default()
             };
+            raw.viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(mob_scale),
+                    ..Default::default()
+                },
+            );
             let sr = thermal_renderer.scalar_range;
             let tex_id = vp_3d.egui_tex_id;
             let mut wanted = None;
@@ -1112,10 +1196,10 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             for (id, delta) in &out.textures_delta.set {
                 egui_renderer.update_texture(&device, &queue, *id, delta);
             }
-            let jobs = ctx.tessellate(out.shapes, 1.0);
+            let jobs = ctx.tessellate(out.shapes, mob_scale);
             let screen = egui_wgpu::ScreenDescriptor {
-                size_in_pixels: [mob_w, mob_h],
-                pixels_per_point: 1.0,
+                size_in_pixels: [mob_w_px, mob_h_px],
+                pixels_per_point: mob_scale,
             };
             let extra = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
             {
