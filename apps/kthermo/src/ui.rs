@@ -70,10 +70,15 @@ use kthermo_kreate::ai_connect::{locate_sibling_mcp_binary, AiClientApp, Connect
 use kthermo_kreate::bridge_client::{
     contacts_to_thermal_interfaces, detect_kreate_contacts, discover_kreate, fetch_kreate_snapshot,
     infer_material_from_name, kreate_redo, kreate_undo, pull_bodies_with_assignments,
-    push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_heatsink_to_kreate,
-    push_hotspot_markers_to_kreate, push_thermal_colors_to_kreate, push_thermal_glb_to_kreate,
-    push_warped_glb_to_kreate, KreateContactPair, KreateEndpoint, KreateObjectSummary,
+    push_battery_coldplate_to_kreate, push_flow_overlay_to_kreate, push_heat_exchanger_to_kreate,
+    push_heatsink_to_kreate, push_hotspot_markers_to_kreate, push_thermal_colors_to_kreate,
+    push_thermal_glb_to_kreate, push_topology_to_kreate, push_warped_glb_to_kreate,
+    KreateContactPair, KreateEndpoint, KreateObjectSummary,
 };
+use kthermo_kreate::collab_link::{
+    KreateSessionEvent, KreateSessionLink, KREATE_COLLAB_DEFAULT_PORT,
+};
+use kthermo_kreate::native_io::{is_kreate_native_extension, load_kreate_or_cad_file};
 
 use crate::i18n::{CoolingEnvironmentPreset, Lang, UxLevel, WorkspaceTab};
 use crate::plots::{
@@ -279,6 +284,13 @@ pub struct AppState {
     pub kreate_last_fingerprint: Option<u64>,
     pub kreate_last_poll: Option<Instant>,
     pub kreate_contact_tim_r_mm2: f64,
+    // --- Kreate Remote / Mobile Collaborative Session (`kreate-collab` TCP 7878) ---
+    pub kreate_collab_address: String,
+    pub kreate_collab_room: String,
+    pub kreate_collab_key: String,
+    pub kreate_collab_auto_solve: bool,
+    pub kreate_collab_link: Option<KreateSessionLink>,
+    pub kreate_collab_status: String,
     pub local_bridge_port: Option<u16>,
     pub status_toast: String,
 
@@ -430,6 +442,12 @@ impl Default for AppState {
             kreate_last_fingerprint,
             kreate_last_poll: None,
             kreate_contact_tim_r_mm2: 25.0,
+            kreate_collab_address: format!("127.0.0.1:{KREATE_COLLAB_DEFAULT_PORT}"),
+            kreate_collab_room: "main".to_string(),
+            kreate_collab_key: String::new(),
+            kreate_collab_auto_solve: true,
+            kreate_collab_link: None,
+            kreate_collab_status: String::new(),
             local_bridge_port: None,
             status_toast: "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.".into(),
             update_settings: load_settings(),
@@ -488,6 +506,53 @@ impl AppState {
     }
 
     pub fn load_mesh_file(&mut self, path: &std::path::Path) {
+        if is_kreate_native_extension(path) {
+            match load_kreate_or_cad_file(
+                path,
+                SolidMaterialId::Aluminum6063,
+                &self.kreate_assignments,
+            ) {
+                Ok(bodies) => {
+                    self.push_undo_snapshot();
+                    let title = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("KreateScene")
+                        .to_string();
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("kreate")
+                        .to_ascii_uppercase();
+                    let count = bodies.len();
+                    self.scene_3d = ThermalScene3D {
+                        title,
+                        bodies,
+                        ..ThermalScene3D::default()
+                    };
+                    self.sync_hidden_bodies_len();
+                    let (mn, mx) = self.scene_3d.bounds();
+                    self.scene_3d.probes = vec![ThermalProbe {
+                        name: "TC1_Center".into(),
+                        pos_m: [
+                            0.5 * (mn[0] + mx[0]),
+                            0.5 * (mn[1] + mx[1]),
+                            0.5 * (mn[2] + mx[2]),
+                        ],
+                    }];
+                    self.convergence_study = None;
+                    self.doe_result = None;
+                    self.camera.fit_bounds(mn, mx);
+                    self.run_3d_solver();
+                    self.tab = WorkspaceTab::Thermal3D;
+                    self.status_toast = format!(
+                        "Kreate 네이티브({ext}) 불러오기 완료 ({count}개 부품 · 3D 열해석 완료)"
+                    );
+                }
+                Err(e) => self.status_toast = e,
+            }
+            return;
+        }
         match import_cad_assembly_with_unit(path, self.cad_import_unit) {
             Ok(asm) => {
                 let title = path
@@ -1113,7 +1178,8 @@ impl AppState {
             .unwrap_or("")
             .to_ascii_lowercase();
         match ext.as_str() {
-            "step" | "stp" | "iges" | "igs" | "stl" | "obj" => {
+            "kreate" | "glb" | "gltf" | "3mf" | "ply" | "fbx" | "step" | "stp" | "iges" | "igs"
+            | "stl" | "obj" => {
                 self.push_undo_snapshot();
                 self.load_mesh_file(path);
                 self.tab = WorkspaceTab::Thermal3D;
@@ -1132,7 +1198,7 @@ impl AppState {
             },
             _ => {
                 self.status_toast = format!(
-                    "지원하지 않는 파일 형식입니다 (.step/.iges/.stl/.obj/.kthermo 지원): {}",
+                    "지원하지 않는 파일 형식입니다 (.kreate/.glb/.3mf/.step/.iges/.stl/.obj/.kthermo 지원): {}",
                     path.display()
                 );
             }
@@ -1302,11 +1368,93 @@ impl AppState {
         }
     }
 
-    /// Live Auto-Sync Watcher: polls Kreate every 1.5s when enabled and automatically re-solves
-    /// whenever the user modifies, scales, or moves CAD parts inside Kreate!
+    /// Applies the currently synced `kreate-collab` remote/mobile document into `scene_3d` and solves.
+    pub fn apply_kreate_collab_scene(&mut self, refit_camera: bool) {
+        let Some(ref link) = self.kreate_collab_link else {
+            self.status_toast = "연결된 Kreate 협업 세션이 없습니다.".into();
+            return;
+        };
+        if !link.is_live() {
+            self.status_toast = "Kreate 협업 세션의 초기 씬 수신을 기다리는 중입니다.".into();
+            return;
+        }
+        let summaries = link.object_summaries();
+        for o in &summaries {
+            self.kreate_assignments
+                .entry(o.name.clone())
+                .or_insert_with(|| KreateThermalAssignment {
+                    material: infer_material_from_name(&o.name)
+                        .unwrap_or(SolidMaterialId::Aluminum6063),
+                    heat_power_w: 0.0,
+                    fixed_temperature_c: None,
+                });
+        }
+        self.kreate_objects = summaries;
+        match link.extract_bodies(SolidMaterialId::Aluminum6063, &self.kreate_assignments) {
+            Ok(bodies) => {
+                let count = bodies.len();
+                let edits = link.edits();
+                let addr = link.address().to_string();
+                self.scene_3d.title = format!("Kreate Live Session ({addr})");
+                self.scene_3d.bodies = bodies;
+                self.sync_hidden_bodies_len();
+                if refit_camera {
+                    let (mn, mx) = self.scene_3d.bounds();
+                    self.camera.fit_bounds(mn, mx);
+                }
+                self.run_3d_solver();
+                self.status_toast =
+                    format!("Kreate 실시간 협업 세션 동기화 완료 ({count}개 부품 · 편집 #{edits})");
+            }
+            Err(e) => {
+                self.status_toast = format!("Kreate 협업 씬 추출 실패: {e}");
+            }
+        }
+    }
+
+    /// Live Auto-Sync Watcher:
+    /// 1) Polls `kreate-collab` remote/mobile session (`TCP 7878`) every frame when connected.
+    /// 2) Polls local `bridge.json` every 1.5s when `kreate_auto_watch` is enabled.
     pub fn tick_kreate_live_watch(&mut self) -> bool {
+        let mut active = false;
+
+        // 1. Live kreate-collab session polling (Desktop LAN & Android mobile!)
+        if let Some(ref mut link) = self.kreate_collab_link {
+            active = true;
+            let events = link.poll();
+            let mut updated_edit: Option<u64> = None;
+            for ev in events {
+                match ev {
+                    KreateSessionEvent::Joined { site, peers } => {
+                        self.kreate_collab_status =
+                            format!("● 연결됨 (Site #{site} · 참여자 {peers}명)");
+                    }
+                    KreateSessionEvent::WaitingForScene => {
+                        self.kreate_collab_status =
+                            "⏳ 릴레이 접속됨 — Kreate 호스트의 초기 씬 전송 대기 중...".into();
+                    }
+                    KreateSessionEvent::SceneUpdated { body_count, edits } => {
+                        self.kreate_collab_status =
+                            format!("● 실시간 동기화 중 ({body_count}개 부품 · 편집 #{edits})");
+                        updated_edit = Some(edits);
+                    }
+                    KreateSessionEvent::Offline(reason) => {
+                        self.kreate_collab_status = format!("⚠ 오프라인/재연결 대기: {reason}");
+                    }
+                }
+            }
+            if let Some(edits) = updated_edit {
+                if self.kreate_collab_auto_solve {
+                    self.apply_kreate_collab_scene(edits == 0);
+                } else if let Some(ref link) = self.kreate_collab_link {
+                    self.kreate_objects = link.object_summaries();
+                }
+            }
+        }
+
+        // 2. Local bridge.json watcher (1.5s interval)
         if !self.kreate_auto_watch {
-            return false;
+            return active;
         }
         let now = Instant::now();
         if let Some(last) = self.kreate_last_poll {
@@ -3043,15 +3191,24 @@ fn draw_thermal_3d_tab(
 
                         #[cfg(not(target_os = "android"))]
                         if ui
-                            .button(lang.pick("📂 STEP/IGES/STL 열기", "📂 Import CAD/Mesh"))
+                            .button(lang.pick(
+                                "📂 .kreate / STEP / STL 열기",
+                                "📂 Open .kreate / CAD",
+                            ))
                             .on_hover_text(lang.pick(
-                                "ISO 10303 STEP(.step/.stp), IGES(.iges/.igs), STL, OBJ 3D 어셈블리를 직접 불러옵니다",
-                                "Imports ISO 10303 STEP (.step/.stp), IGES (.iges/.igs), STL, or OBJ assemblies",
+                                "Kreate 네이티브(.kreate), glTF/GLB, 3MF, PLY, FBX, ISO STEP, IGES, STL, OBJ 어셈블리를 직접 불러옵니다",
+                                "Imports native .kreate, glTF/GLB, 3MF, PLY, FBX, STEP, IGES, STL, or OBJ assemblies",
                             ))
                             .clicked()
                         {
                             if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("CAD / 3D Mesh", &["step", "stp", "iges", "igs", "stl", "obj"])
+                                .add_filter(
+                                    "Kreate / CAD / 3D Mesh",
+                                    &[
+                                        "kreate", "glb", "gltf", "3mf", "ply", "fbx", "step",
+                                        "stp", "iges", "igs", "stl", "obj",
+                                    ],
+                                )
                                 .pick_file()
                             {
                                 state.load_mesh_file(&path);
@@ -3060,7 +3217,10 @@ fn draw_thermal_3d_tab(
 
                         #[cfg(target_os = "android")]
                         if ui
-                            .button(lang.pick("📂 STEP/IGES/STL 열기", "📂 Import CAD/Mesh"))
+                            .button(lang.pick(
+                                "📂 .kreate / STEP / STL 열기",
+                                "📂 Open .kreate / CAD",
+                            ))
                             .clicked()
                         {
                             if !crate::android_bridge::request_open_mesh_file() {
@@ -7145,6 +7305,56 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                             }
                         }
                     }
+                    if ui
+                        .button(lang.pick(
+                            "🌊 CFD·열흐름 유선 GLB Kreate 전송",
+                            "🌊 Push CFD & Flux Streamlines to Kreate",
+                        ))
+                        .on_hover_text(lang.pick(
+                            "3D 공랭 CFD 유선 및 열유속 스트림튜브를 컬러 GLB로 변환해 Kreate 뷰포트에 겹쳐 표시합니다",
+                            "Exports 3D CFD velocity & heat-flux streamtubes as colored GLB directly into Kreate",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(ref sol) = state.solution_3d {
+                            match push_flow_overlay_to_kreate(&ep, sol, true, true) {
+                                Ok((p, n_lines, _)) => {
+                                    state.status_toast = format!(
+                                        "Kreate에 3D 유선 오버레이({n_lines}가닥)를 임포트했습니다! ({})",
+                                        p.display()
+                                    );
+                                }
+                                Err(e) => state.status_toast = e,
+                            }
+                        }
+                    }
+                    if ui
+                        .button(lang.pick(
+                            "🧬 3D SIMP 위상최적화 메쉬 전송",
+                            "🧬 Push 3D SIMP Topology Mesh",
+                        ))
+                        .on_hover_text(lang.pick(
+                            "상용 CAE 스튜디오에서 생성한 3D SIMP 유기 전열 형상을 온도 컬러맵 GLB로 Kreate에 직접 임포트합니다",
+                            "Imports the 3D SIMP organic topology mesh (temperature-colored GLB) straight into Kreate",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(ref tr) = state.cae.topo_result {
+                            match push_topology_to_kreate(&ep, tr, state.colormap) {
+                                Ok((p, _)) => {
+                                    state.status_toast = format!(
+                                        "3D SIMP 위상최적화 유기 형상을 Kreate에 임포트했습니다! ({})",
+                                        p.display()
+                                    );
+                                }
+                                Err(e) => state.status_toast = e,
+                            }
+                        } else {
+                            state.status_toast =
+                                "먼저 [상용 CAE · 최적화] 탭에서 3D SIMP 위상최적화를 실행해 주세요."
+                                    .into();
+                        }
+                    }
                 });
 
                 if !state.kreate_objects.is_empty() {
@@ -7249,9 +7459,164 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                 }
             } else {
                 ui.label(lang.pick(
-                    "현재 이 PC에서 실행 중인 Kreate 소켓(bridge.json)이 감지되지 않았습니다. Kreate 앱을 켜면 실시간 자동 동기화·접촉 감지·고해상도 열화상 GLB 임포트·핫스팟 마커 핀이 활성화되며, 오프라인에서도 .stl / .obj / .glb 및 아래 3D 열설계 생성기를 즉시 시뮬레이션할 수 있습니다.",
-                    "Kreate is not currently running on this machine. Launch Kreate for live auto-watch, contact auto-detection, thermal GLB import, and 3D hotspot pins — or simulate the parametric assemblies below offline.",
+                    "현재 이 PC에서 실행 중인 Kreate 소켓(bridge.json)이 감지되지 않았습니다. Kreate 앱을 켜거나 아래의 [.kreate 파일 직접 열기] 또는 [원격·모바일 실시간 협업 세션]으로 즉시 연동할 수 있습니다.",
+                    "No local Kreate socket (bridge.json) detected. Launch Kreate locally, open a .kreate file directly below, or join a live Kreate Collaborative Session over LAN/Wi-Fi.",
                 ));
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                #[cfg(not(target_os = "android"))]
+                if ui
+                    .button(lang.pick(
+                        "📂 .kreate / GLB / 3MF 파일 직접 열기 (오프라인)",
+                        "📂 Open .kreate / GLB / 3MF File Directly (Offline)",
+                    ))
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Kreate & 3D CAD",
+                            &[
+                                "kreate", "glb", "gltf", "3mf", "ply", "fbx", "step", "stp",
+                                "stl", "obj",
+                            ],
+                        )
+                        .pick_file()
+                    {
+                        state.load_mesh_file(&path);
+                    }
+                }
+                #[cfg(target_os = "android")]
+                if ui
+                    .button(lang.pick(
+                        "📂 .kreate / GLB / STEP 파일 열기",
+                        "📂 Open .kreate / GLB / STEP",
+                    ))
+                    .clicked()
+                {
+                    if !crate::android_bridge::request_open_mesh_file() {
+                        state.status_toast = "Android 파일 피커를 열 수 없습니다.".into();
+                    }
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Card 1.5: Kreate Remote & Mobile Collaborative Session (`kreate-collab` TCP 7878)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.subheading_or_strong(lang.pick(
+                    "🌐 Kreate 원격 · 모바일 실시간 협업 세션 (kreate-collab · TCP 7878)",
+                    "🌐 Kreate Remote & Mobile Live Session (kreate-collab · TCP 7878)",
+                ));
+                if let Some(ref link) = state.kreate_collab_link {
+                    let (col, txt) = if link.is_live() {
+                        (
+                            Color32::from_rgb(74, 222, 128),
+                            format!(
+                                "● LIVE ({} · {}명 · 편집 #{})",
+                                link.address(),
+                                link.peers(),
+                                link.edits()
+                            ),
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(250, 204, 21),
+                            format!("⏳ 연결 중 ({})", link.address()),
+                        )
+                    };
+                    ui.colored_label(col, txt);
+                }
+            });
+            ui.label(
+                RichText::new(lang.pick(
+                    "다른 PC 또는 Android 모바일 KThermo에서 Kreate 공유 세션(kreate-relay)에 접속해, CAD 수정 사항을 KSZ1 델타 패치로 실시간 동기화합니다.",
+                    "Connect from another PC or Android mobile KThermo to a Kreate shared session (kreate-relay) for real-time KSZ1 delta geometry sync.",
+                ))
+                .size(11.5)
+                .color(Color32::from_rgb(156, 163, 175)),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(lang.pick("세션 주소:", "Address:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.kreate_collab_address)
+                        .desired_width(175.0)
+                        .hint_text("192.168.0.10:7878"),
+                );
+                ui.label(lang.pick("룸:", "Room:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.kreate_collab_room)
+                        .desired_width(72.0)
+                        .hint_text("main"),
+                );
+                ui.label(lang.pick("세션 키:", "Key:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.kreate_collab_key)
+                        .desired_width(130.0)
+                        .password(true)
+                        .hint_text(lang.pick("공유 키 (선택)", "Session Key")),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let connected = state.kreate_collab_link.is_some();
+                if !connected {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lang.pick("🔗 세션 연결", "🔗 Connect Session"))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(37, 99, 235)),
+                        )
+                        .clicked()
+                    {
+                        let link = KreateSessionLink::with_room(
+                            &state.kreate_collab_address,
+                            &state.kreate_collab_room,
+                            &state.kreate_collab_key,
+                        );
+                        state.kreate_collab_status =
+                            format!("⏳ {} 연결 시도 중...", link.address());
+                        state.kreate_collab_link = Some(link);
+                    }
+                } else {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lang.pick("🔌 연결 해제", "🔌 Disconnect"))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(185, 28, 28)),
+                        )
+                        .clicked()
+                    {
+                        state.kreate_collab_link = None;
+                        state.kreate_collab_status = "연결 해제됨".into();
+                    }
+                    if ui
+                        .button(lang.pick(
+                            "📥 지금 씬 가져와 3D 열해석",
+                            "📥 Pull Session Scene & Solve 3D",
+                        ))
+                        .clicked()
+                    {
+                        state.apply_kreate_collab_scene(true);
+                        state.tab = WorkspaceTab::Thermal3D;
+                    }
+                }
+                ui.checkbox(
+                    &mut state.kreate_collab_auto_solve,
+                    lang.pick("⚡ 편집 수신 시 자동 재해석", "⚡ Auto-Solve on Live Edit"),
+                );
+            });
+            if !state.kreate_collab_status.is_empty() {
+                ui.add_space(2.0);
+                ui.monospace(&state.kreate_collab_status);
             }
         });
 

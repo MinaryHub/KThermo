@@ -63,10 +63,12 @@ use kthermo_kreate::bridge_client::infer_material_from_name;
 use kthermo_kreate::bridge_client::{
     capture_kreate_viewport, contacts_to_thermal_interfaces, detect_kreate_contacts,
     discover_kreate, pull_bodies_from_kreate, push_battery_coldplate_to_kreate,
-    push_heat_exchanger_to_kreate, push_heatsink_to_kreate, push_hotspot_markers_to_kreate,
-    push_thermal_colors_to_kreate, push_thermal_glb_to_kreate,
+    push_flow_overlay_to_kreate, push_heat_exchanger_to_kreate, push_heatsink_to_kreate,
+    push_hotspot_markers_to_kreate, push_thermal_colors_to_kreate, push_thermal_glb_to_kreate,
+    push_topology_to_kreate,
 };
 use kthermo_kreate::local_bridge::try_call_live_kthermo_gui;
+use kthermo_kreate::native_io::{is_kreate_native_extension, load_kreate_or_cad_file};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const KNOWN_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -342,9 +344,34 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"], "default": "CpuFinnedHeatsink" },
+                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb", "JetEngineTurbineBlade"], "default": "CpuFinnedHeatsink" },
                     "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" },
                     "include_hotspot_pins": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "push_topology_to_kreate",
+            "description": "Runs 3D SIMP thermal topology optimization (organic conductive heat spreader) and imports the temperature-colored 3D mesh `.glb` straight into a running Kreate scene (single undoable step).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "volume_fraction": { "type": "number", "default": 0.35, "description": "Target solid volume fraction (0.18..0.65)" },
+                    "iterations": { "type": "integer", "default": 14, "description": "SIMP optimization iterations (8..24)" },
+                    "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" }
+                }
+            }
+        },
+        {
+            "name": "push_flow_overlay_to_kreate",
+            "description": "Solves 3D thermal + conjugate CFD and exports 3D colored CFD velocity streamtubes and/or heat-flux streamlines as a binary `.glb` imported directly into Kreate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb", "JetEngineTurbineBlade"], "default": "CpuFinnedHeatsink" },
+                    "include_cfd": { "type": "boolean", "default": true },
+                    "include_flux": { "type": "boolean", "default": true },
+                    "inlet_velocity_m_s": { "type": "number", "default": 3.5 }
                 }
             }
         },
@@ -1957,6 +1984,96 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "hotspot_pins_reply": pins
             }))
         }
+        "push_topology_to_kreate" => {
+            let Some(ep) = discover_kreate() else {
+                return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
+            };
+            let vf = args
+                .get("volume_fraction")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.35)
+                .clamp(0.18, 0.65);
+            let iters = args
+                .get("iterations")
+                .and_then(Value::as_u64)
+                .unwrap_or(14)
+                .clamp(8, 24) as usize;
+            let cmap = match args
+                .get("colormap")
+                .and_then(Value::as_str)
+                .unwrap_or("Ironbow")
+            {
+                "Turbo" => ColormapKind::Turbo,
+                "Inferno" => ColormapKind::Inferno,
+                "Viridis" => ColormapKind::Viridis,
+                "Coolwarm" => ColormapKind::Coolwarm,
+                _ => ColormapKind::Ironbow,
+            };
+            let cfg = TopologyOptConfig {
+                volume_fraction: vf,
+                iterations: iters,
+                ..Default::default()
+            };
+            let topo = run_thermal_topology_opt(&cfg).map_err(ProtocolOrToolErr::ToolFailed)?;
+            let (glb_path, imp) =
+                push_topology_to_kreate(&ep, &topo, cmap).map_err(ProtocolOrToolErr::ToolFailed)?;
+            text_ok(json!({
+                "kreate_port": ep.port,
+                "imported_glb_path": glb_path,
+                "compliance_reduction_pct": topo.compliance_reduction_pct,
+                "achieved_volume_fraction": topo.achieved_volume_fraction,
+                "t_max_celsius": topo.t_max_c,
+                "triangles": topo.extracted_mesh.indices.len(),
+                "import_reply": imp
+            }))
+        }
+        "push_flow_overlay_to_kreate" => {
+            let Some(ep) = discover_kreate() else {
+                return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
+            };
+            let preset = match args
+                .get("preset")
+                .and_then(Value::as_str)
+                .unwrap_or("CpuFinnedHeatsink")
+            {
+                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
+                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
+                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
+                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
+                    ThermalPreset3D::JetEngineTurbineBlade
+                }
+                _ => ThermalPreset3D::CpuFinnedHeatsink,
+            };
+            let include_cfd = args
+                .get("include_cfd")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let include_flux = args
+                .get("include_flux")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let mut scene = ThermalScene3D::from_preset(preset);
+            if include_cfd {
+                scene.cfd.enabled = true;
+                scene.cfd.inlet_velocity_m_s = args
+                    .get("inlet_velocity_m_s")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(3.5)
+                    .clamp(0.1, 40.0);
+            }
+            let sol = solve_thermal_3d(&scene)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+            let (glb_path, n_lines, imp) =
+                push_flow_overlay_to_kreate(&ep, &sol, include_cfd, include_flux)
+                    .map_err(ProtocolOrToolErr::ToolFailed)?;
+            text_ok(json!({
+                "kreate_port": ep.port,
+                "imported_glb_path": glb_path,
+                "streamline_count": n_lines,
+                "t_max_celsius": sol.t_max_k - 273.15,
+                "import_reply": imp
+            }))
+        }
         "capture_kreate_viewport" => {
             let Some(ep) = discover_kreate() else {
                 return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
@@ -2283,6 +2400,74 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let Some(path_str) = args.get("path").and_then(Value::as_str) else {
                 return fail("missing required parameter `path`".into());
             };
+            let path = Path::new(path_str);
+            if is_kreate_native_extension(path) {
+                let mut bodies = load_kreate_or_cad_file(
+                    path,
+                    SolidMaterialId::Aluminum6063,
+                    &std::collections::BTreeMap::new(),
+                )
+                .map_err(ProtocolOrToolErr::ToolFailed)?;
+                let solids_meta: Vec<Value> = bodies
+                    .iter()
+                    .map(|b| {
+                        let (mn, mx) = b.mesh.bounds();
+                        json!({
+                            "name": b.name,
+                            "material": format!("{:?}", b.material),
+                            "vertices": b.mesh.positions.len(),
+                            "triangles": b.mesh.indices.len(),
+                            "size_mm": [
+                                (mx[0] - mn[0]) * 1e3,
+                                (mx[1] - mn[1]) * 1e3,
+                                (mx[2] - mn[2]) * 1e3
+                            ]
+                        })
+                    })
+                    .collect();
+                let solve_now = args
+                    .get("solve_thermal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let thermal_summary = if solve_now {
+                    if let Some(q) = args.get("heat_power_w").and_then(Value::as_f64) {
+                        if let Some(first) = bodies.first_mut() {
+                            first.heat_power_w = q.max(0.0);
+                        }
+                    }
+                    let res = args
+                        .get("grid_resolution")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(28) as usize;
+                    let scene = ThermalScene3D {
+                        title: path_str.to_string(),
+                        bodies,
+                        grid_resolution: res.clamp(16, 64),
+                        ..ThermalScene3D::default()
+                    };
+                    let sol = solve_thermal_3d(&scene)
+                        .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
+                    Some(json!({
+                        "t_max_celsius": sol.t_max_k - 273.15,
+                        "r_theta_ja_k_w": sol.r_theta_ja_k_w,
+                        "spec_audit": sol.spec_audit,
+                        "jedec_metrics": sol.jedec_metrics
+                    }))
+                } else {
+                    None
+                };
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("kreate")
+                    .to_ascii_uppercase();
+                return text_ok(json!({
+                    "format": format!("Kreate Native ({ext})"),
+                    "solid_count": solids_meta.len(),
+                    "solids": solids_meta,
+                    "thermal_result": thermal_summary
+                }));
+            }
             let cad_unit = match args
                 .get("cad_unit")
                 .and_then(Value::as_str)
@@ -2816,7 +3001,7 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 37);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 39);
 
         let solve = handle_mcp_message(&json!({
             "jsonrpc": "2.0",

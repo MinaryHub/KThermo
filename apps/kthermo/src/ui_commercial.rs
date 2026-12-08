@@ -698,18 +698,56 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     .size(11.2)
                     .color(Color32::from_rgb(167, 243, 208)),
                 );
-                if ui
-                    .small_button(lang.pick("★ 균형 최적안을 방열판 파라미터에 적용", "★ Apply Knee Design"))
-                    .clicked()
-                {
-                    state.heatsink_params = pareto_to_heatsink_params(&state.cae.pareto_cfg, k);
-                    state.status_toast = lang
-                        .pick(
-                            "파레토 최적 방열판 설계안을 적용했습니다!",
-                            "Applied Pareto knee design to heatsink parameters!",
-                        )
-                        .into();
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button(lang.pick(
+                            "★ 균형 최적안을 방열판 파라미터에 적용",
+                            "★ Apply Knee Design",
+                        ))
+                        .clicked()
+                    {
+                        state.heatsink_params = pareto_to_heatsink_params(&state.cae.pareto_cfg, k);
+                        state.status_toast = lang
+                            .pick(
+                                "파레토 최적 방열판 설계안을 적용했습니다!",
+                                "Applied Pareto knee design to heatsink parameters!",
+                            )
+                            .into();
+                    }
+                    if ui
+                        .small_button(lang.pick(
+                            "🚀 Kreate에 최적 방열판 생성",
+                            "🚀 Push Optimal Heatsink to Kreate",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(ep) = kthermo_kreate::bridge_client::discover_kreate() {
+                            state.kreate_endpoint = Some(ep.clone());
+                            match kthermo_kreate::bridge_client::push_pareto_best_to_kreate(
+                                &ep,
+                                &state.cae.pareto_cfg,
+                                k,
+                            ) {
+                                Ok(_) => {
+                                    state.status_toast = lang
+                                        .pick(
+                                            "NSGA-II 파레토 최적 방열판을 Kreate 씬에 생성했습니다!",
+                                            "Pushed NSGA-II Pareto optimal heatsink into Kreate!",
+                                        )
+                                        .into();
+                                }
+                                Err(e) => state.status_toast = e,
+                            }
+                        } else {
+                            state.status_toast = lang
+                                .pick(
+                                    "실행 중인 Kreate가 감지되지 않았습니다. Kreate를 먼저 실행해 주세요.",
+                                    "No running Kreate bridge detected. Launch Kreate first.",
+                                )
+                                .into();
+                        }
+                    }
+                });
                 ui.add_space(4.0);
                 draw_pareto_scatter(ui, pr);
             }
@@ -778,7 +816,7 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     .size(11.2)
                     .color(Color32::from_rgb(254, 215, 170)),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(lang.pick("3D 뷰포트에서 유기 형상 보기", "Preview Organic Mesh in 3D"))
                         .clicked()
@@ -786,6 +824,34 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         state.cae.topo_preview_active = true;
                         state.cae.topo_dirty_gpu = true;
                         state.tab = WorkspaceTab::Thermal3D;
+                    }
+                    if ui
+                        .button(lang.pick("🚀 Kreate에 유기 형상 전송", "🚀 Push Organic Mesh to Kreate"))
+                        .clicked()
+                    {
+                        if let Some(ep) = kthermo_kreate::bridge_client::discover_kreate() {
+                            state.kreate_endpoint = Some(ep.clone());
+                            match kthermo_kreate::bridge_client::push_topology_to_kreate(
+                                &ep,
+                                tr,
+                                state.colormap,
+                            ) {
+                                Ok((p, _)) => {
+                                    state.status_toast = format!(
+                                        "3D SIMP 유기 형상을 Kreate에 임포트했습니다! ({})",
+                                        p.display()
+                                    );
+                                }
+                                Err(e) => state.status_toast = e,
+                            }
+                        } else {
+                            state.status_toast = lang
+                                .pick(
+                                    "실행 중인 Kreate가 감지되지 않았습니다. Kreate를 먼저 실행해 주세요.",
+                                    "No running Kreate bridge detected. Launch Kreate first.",
+                                )
+                                .into();
+                        }
                     }
                     if ui
                         .button(lang.pick("STL 파일로 저장", "Export STL"))

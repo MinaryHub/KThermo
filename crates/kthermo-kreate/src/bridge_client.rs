@@ -20,8 +20,10 @@ use kthermo_core::materials::SolidMaterialId;
 use kthermo_core::mesh3d::{
     export_thermal_glb, BatteryColdplateSpec, BodyPart, ContactInterface, TriMesh, VolumeShape,
 };
+use kthermo_core::optimize_uq::{pareto_to_heatsink_params, ParetoDesignPoint, ParetoOptConfig};
 use kthermo_core::project::KreateThermalAssignment;
 use kthermo_core::solver3d::ThermalSolution3D;
+use kthermo_core::topology_opt::TopologyOptResult;
 use kthermo_core::ColormapKind;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -199,10 +201,7 @@ pub fn fetch_kreate_snapshot(ep: &KreateEndpoint) -> Result<KreateSceneSnapshot,
             let vertex_count = obj.get("vertices").and_then(Value::as_u64).unwrap_or(0) as usize;
             let face_count = obj.get("faces").and_then(Value::as_u64).unwrap_or(0) as usize;
 
-            if !name.starts_with("KThermo_Hotspot_")
-                && !name.starts_with("KThermo_Coldspot_")
-                && !name.starts_with("KThermo_Thermal_Overlay")
-            {
+            if !crate::native_io::is_kthermo_helper_object(&name) {
                 name.hash(&mut hasher);
                 vertex_count.hash(&mut hasher);
                 face_count.hash(&mut hasher);
@@ -331,19 +330,25 @@ pub fn pull_bodies_from_kreate(
 
 /// Pulls mesh geometry from `Kreate`, honoring user-configured per-object thermal assignments
 /// (material, heat load [W], fixed temperature [°C]) so live edits in Kreate preserve boundary conditions!
+///
+/// Uses Kreate's lossless binary `"export"` (`.glb`) + `kreate-io` fast path first (zero 100k-vertex
+/// JSON truncation, ~10× faster on dense assemblies), with transparent fallback to per-object `"mesh"` JSON RPC.
 pub fn pull_bodies_with_assignments(
     ep: &KreateEndpoint,
     only_selected: bool,
     default_material: SolidMaterialId,
     assignments: &BTreeMap<String, KreateThermalAssignment>,
 ) -> Result<Vec<BodyPart>, String> {
+    if let Ok(bodies) = pull_bodies_via_glb_export(ep, only_selected, default_material, assignments)
+    {
+        if !bodies.is_empty() {
+            return Ok(bodies);
+        }
+    }
+
     let objs: Vec<KreateObjectSummary> = list_kreate_meshes(ep)?
         .into_iter()
-        .filter(|o| {
-            !o.name.starts_with("KThermo_Hotspot_")
-                && !o.name.starts_with("KThermo_Coldspot_")
-                && !o.name.starts_with("KThermo_Thermal_Overlay")
-        })
+        .filter(|o| !crate::native_io::is_kthermo_helper_object(&o.name))
         .collect();
     if objs.is_empty() {
         return Err("Kreate 열린 문서에 메쉬(Mesh) 오브젝트가 없습니다".into());
@@ -985,6 +990,192 @@ pub fn push_thermal_colors_to_kreate(
     call_kreate(ep, "run", json!({ "script": script, "atomic": false }))
 }
 
+/// Lossless binary `.glb` pull via Kreate's `"export"` RPC + `kreate-io` parser.
+/// Avoids JSON vertex serialization overhead and the 100k-vertex `"mesh"` RPC limit.
+pub fn pull_bodies_via_glb_export(
+    ep: &KreateEndpoint,
+    only_selected: bool,
+    default_material: SolidMaterialId,
+    assignments: &BTreeMap<String, KreateThermalAssignment>,
+) -> Result<Vec<BodyPart>, String> {
+    let mut selected_names = Vec::new();
+    if only_selected {
+        if let Ok(ctx) = call_kreate(ep, "context", json!({})) {
+            if let Some(arr) = ctx.get("selected").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        selected_names.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let tmp_glb = std::env::temp_dir().join(format!(
+        "kthermo_kreate_pull_{}_{}.glb",
+        std::process::id(),
+        ep.port
+    ));
+    let _ = std::fs::remove_file(&tmp_glb);
+    call_kreate(ep, "export", json!({ "path": tmp_glb.to_string_lossy() }))?;
+    let bytes = std::fs::read(&tmp_glb)
+        .map_err(|e| format!("Kreate export GLB 읽기 실패 ({}): {e}", tmp_glb.display()))?;
+    let _ = std::fs::remove_file(&tmp_glb);
+
+    let filter = if only_selected && !selected_names.is_empty() {
+        Some(selected_names.as_slice())
+    } else {
+        None
+    };
+    crate::native_io::load_kreate_or_cad_bytes(
+        "kreate_live_export.glb",
+        &bytes,
+        filter,
+        default_material,
+        assignments,
+    )
+}
+
+/// Exports KThermo's 3D SIMP organic topology optimization mesh (colored by optimized temperature)
+/// as a binary `.glb` and imports it straight into `Kreate` (single undoable step)!
+pub fn push_topology_to_kreate(
+    ep: &KreateEndpoint,
+    topo: &TopologyOptResult,
+    colormap: ColormapKind,
+) -> Result<(PathBuf, Value), String> {
+    if topo.extracted_mesh.positions.is_empty() || topo.extracted_mesh.indices.is_empty() {
+        return Err("전송할 3D SIMP 위상최적화 메쉬가 비어 있습니다".into());
+    }
+    let [nx, ny, nz] = topo.dims;
+    let [sx, sy, sz] = topo.domain_size_m;
+    let t_min = topo.temps_c.iter().copied().fold(f32::INFINITY, f32::min);
+    let t_max = topo
+        .temps_c
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let span = (t_max - t_min).max(1.0);
+
+    let cols: Vec<[f32; 3]> = topo
+        .extracted_mesh
+        .positions
+        .iter()
+        .map(|p| {
+            let ix = (((p[0] + 0.5 * sx) / sx.max(1e-6)) * nx as f32)
+                .clamp(0.0, (nx.saturating_sub(1)) as f32) as usize;
+            let iy = (((p[1] + 0.5 * sy) / sy.max(1e-6)) * ny as f32)
+                .clamp(0.0, (ny.saturating_sub(1)) as f32) as usize;
+            let iz = ((p[2] / sz.max(1e-6)) * nz as f32).clamp(0.0, (nz.saturating_sub(1)) as f32)
+                as usize;
+            let idx = (iz * ny + iy) * nx + ix;
+            let tc = topo.temps_c.get(idx).copied().unwrap_or(t_min);
+            colormap.sample(((tc - t_min) / span).clamp(0.0, 1.0))
+        })
+        .collect();
+
+    let glb_path = std::env::temp_dir().join("KThermo_Topology_SIMP.glb");
+    export_thermal_glb(&glb_path, &topo.extracted_mesh, &cols)
+        .map_err(|e| format!("SIMP 위상최적화 GLB 생성 실패: {e}"))?;
+    let abs = glb_path.canonicalize().unwrap_or_else(|_| glb_path.clone());
+    let reply = call_kreate(ep, "import", json!({ "path": abs.to_string_lossy() }))?;
+    Ok((abs, reply))
+}
+
+/// Converts KThermo's 3D CFD coolant streamlines and/or 3D heat-flux streamlines into colored
+/// 3D hexagonal streamtubes (`.glb`) and imports them directly into `Kreate`!
+pub fn push_flow_overlay_to_kreate(
+    ep: &KreateEndpoint,
+    sol: &ThermalSolution3D,
+    include_cfd: bool,
+    include_flux: bool,
+) -> Result<(PathBuf, usize, Value), String> {
+    let extent = (sol.grid_max[0] - sol.grid_min[0])
+        .max(sol.grid_max[1] - sol.grid_min[1])
+        .max(sol.grid_max[2] - sol.grid_min[2])
+        .max(0.02);
+    let tube_radius = (extent * 0.0055).clamp(0.00025, 0.0035);
+
+    let mut polylines: Vec<Vec<([f32; 3], [f32; 3])>> = Vec::new();
+    let t_min = sol.t_min_k as f32;
+    let t_span = (sol.t_max_k - sol.t_min_k).max(1.0) as f32;
+
+    if include_cfd {
+        if let Some(ref cfd) = sol.cfd_result {
+            let tf_min = cfd.t_inlet_k as f32;
+            let tf_span = (cfd.t_outlet_k - cfd.t_inlet_k).max(1.0) as f32;
+            for line in &cfd.streamlines {
+                if line.points.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<([f32; 3], [f32; 3])> = line
+                    .points
+                    .iter()
+                    .map(|p| {
+                        // Cool cyan -> warm amber along fluid heating
+                        let u = ((p.t_fluid_k - tf_min) / tf_span).clamp(0.0, 1.0);
+                        let col = [
+                            0.14 + 0.84 * u,
+                            0.78 - 0.14 * u,
+                            0.95 * (1.0 - u) + 0.18 * u,
+                        ];
+                        (p.pos, col)
+                    })
+                    .collect();
+                polylines.push(pts);
+            }
+        }
+    }
+
+    if include_flux {
+        for line in &sol.flux_streamlines {
+            if line.points.len() < 2 {
+                continue;
+            }
+            let pts: Vec<([f32; 3], [f32; 3])> = line
+                .points
+                .iter()
+                .map(|p| {
+                    // Platinum gold (hot source) -> coral magenta (cooled sink)
+                    let u = ((p.temp_k - t_min) / t_span).clamp(0.0, 1.0);
+                    let col = [0.96, 0.32 + 0.62 * u, 0.28 + 0.56 * u * u];
+                    (p.pos, col)
+                })
+                .collect();
+            polylines.push(pts);
+        }
+    }
+
+    if polylines.is_empty() {
+        return Err(
+            "전송할 3D 유선/열흐름 데이터가 없습니다. 먼저 3D 열해석 또는 CFD 해석을 실행하세요."
+                .into(),
+        );
+    }
+
+    let line_count = polylines.len();
+    let (mesh, cols) = crate::native_io::build_colored_streamtube_mesh(&polylines, tube_radius);
+    if mesh.indices.is_empty() {
+        return Err("스트림튜브 메쉬 생성 결과가 비어 있습니다".into());
+    }
+
+    let glb_path = std::env::temp_dir().join("KThermo_Flow_Overlay.glb");
+    export_thermal_glb(&glb_path, &mesh, &cols)
+        .map_err(|e| format!("유선 오버레이 GLB 생성 실패: {e}"))?;
+    let abs = glb_path.canonicalize().unwrap_or_else(|_| glb_path.clone());
+    let reply = call_kreate(ep, "import", json!({ "path": abs.to_string_lossy() }))?;
+    Ok((abs, line_count, reply))
+}
+
+/// Pushes an NSGA-II Pareto optimal heatsink candidate directly into a live `Kreate` scene.
+pub fn push_pareto_best_to_kreate(
+    ep: &KreateEndpoint,
+    cfg: &ParetoOptConfig,
+    best: &ParetoDesignPoint,
+) -> Result<Value, String> {
+    let hp = pareto_to_heatsink_params(cfg, best);
+    push_heatsink_to_kreate(ep, &hp)
+}
+
 /// Triggers Kreate's native `"undo"` step via bridge.
 pub fn kreate_undo(ep: &KreateEndpoint) -> Result<Value, String> {
     call_kreate(ep, "undo", json!({}))
@@ -1021,7 +1212,8 @@ mod tests {
         let tok_srv = token.clone();
 
         let srv = std::thread::spawn(move || {
-            for _ in 0..8 {
+            // 10 requests: context + export(err->fallback) + scene + mesh + overlaps + 3 runs + import + undo
+            for _ in 0..10 {
                 let (stream, _) = listener.accept().unwrap();
                 let mut out = stream.try_clone().unwrap();
                 let mut reader = BufReader::new(stream);
@@ -1030,6 +1222,8 @@ mod tests {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(req["token"].as_str(), Some(tok_srv.as_str()));
                 let reply = match req["method"].as_str().unwrap() {
+                    "context" => json!({ "ok": { "selected": ["Kreate_Block"] } }),
+                    "export" => json!({ "error": "mock export disabled to test JSON fallback" }),
                     "scene" => json!({
                         "ok": {
                             "objects": [{
@@ -1094,7 +1288,7 @@ mod tests {
             source_file: PathBuf::from("mock_bridge.json"),
         };
 
-        // 1. Pull with custom thermal assignment
+        // 1. Pull with custom thermal assignment (exercises fallback from export -> scene+mesh)
         let mut assignments = BTreeMap::new();
         assignments.insert(
             "Kreate_Block".to_string(),
@@ -1146,5 +1340,195 @@ mod tests {
         kreate_undo(&ep).expect("undo ok");
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn native_kreate_container_and_glb_export_and_cae_pushes() {
+        // 1. Build a real Kreate Document with two parts (CPU_Die + Copper_Spreader)
+        let mut doc = kreate_scene::Document::new();
+        let m_die = kreate_mesh::primitives::cube(0.02);
+        let m_spreader = kreate_mesh::primitives::cube(0.06);
+        doc.add_mesh_object("CPU_Die", m_die.clone());
+        doc.add_mesh_object("Copper_Spreader", m_spreader.clone());
+
+        // Save as native `.kreate` bytes via kreate-io and load directly into KThermo BodyParts
+        let mut kreate_buf = Vec::new();
+        kreate_io::container::write_to(
+            std::io::Cursor::new(&mut kreate_buf),
+            &doc,
+            &kreate_io::container::Manifest::default(),
+            &[],
+        )
+        .expect("write .kreate");
+        let bodies = crate::native_io::load_kreate_or_cad_bytes(
+            "assembly.kreate",
+            &kreate_buf,
+            None,
+            SolidMaterialId::Aluminum6063,
+            &BTreeMap::new(),
+        )
+        .expect("load .kreate");
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.iter().any(|b| {
+            b.name == "CPU_Die" && b.material == SolidMaterialId::SiliconDie && b.heat_power_w > 0.0
+        }));
+        assert!(bodies
+            .iter()
+            .any(|b| b.name == "Copper_Spreader" && b.material == SolidMaterialId::CopperC10200));
+
+        // 2. Test lossless binary `.glb` pull + 3D SIMP topology push + CFD/flux streamtube push!
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "fedcba9876543210fedcba9876543210".to_string();
+        let tok_srv = token.clone();
+        let (glb_bytes, _notes) = kreate_io::gltf_export::write_gltf(
+            &[
+                ("CPU_Die".to_string(), &m_die),
+                ("Copper_Spreader".to_string(), &m_spreader),
+            ],
+            &[],
+            &Default::default(),
+        );
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut out = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["token"].as_str(), Some(tok_srv.as_str()));
+                let reply = match req["method"].as_str().unwrap() {
+                    "export" => {
+                        let p = req["params"]["path"].as_str().unwrap();
+                        std::fs::write(p, &glb_bytes).unwrap();
+                        json!({"ok": {"exported": p}})
+                    }
+                    "import" => {
+                        let p = req["params"]["path"].as_str().unwrap();
+                        assert!(std::path::Path::new(p).exists());
+                        assert!(p.ends_with(".glb"));
+                        json!({"ok": {"imported": p}})
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                writeln!(out, "{reply}").unwrap();
+            }
+        });
+
+        let ep = KreateEndpoint {
+            port,
+            token,
+            pid: Some(4321),
+            source_file: PathBuf::from("mock_glb_bridge.json"),
+        };
+
+        // Fast binary GLB pull (no `scene` or `mesh` JSON calls needed!)
+        let pulled = pull_bodies_with_assignments(
+            &ep,
+            false,
+            SolidMaterialId::Aluminum6063,
+            &BTreeMap::new(),
+        )
+        .expect("binary glb pull");
+        assert_eq!(pulled.len(), 2);
+
+        // Push 3D SIMP Topology Optimization mesh to Kreate
+        let topo_cfg = kthermo_core::topology_opt::TopologyOptConfig {
+            dims: [8, 8, 5],
+            iterations: 8,
+            ..Default::default()
+        };
+        let topo = kthermo_core::topology_opt::run_thermal_topology_opt(&topo_cfg).unwrap();
+        let (_tp, t_imp) =
+            push_topology_to_kreate(&ep, &topo, ColormapKind::Ironbow).expect("topo push");
+        assert!(t_imp["imported"].as_str().unwrap().contains("Topology"));
+
+        // Push 3D Heat-Flux + CFD Streamtubes to Kreate
+        let mut scene = kthermo_core::mesh3d::ThermalScene3D {
+            grid_resolution: 18,
+            ..Default::default()
+        };
+        scene.cfd.enabled = true;
+        let sol = kthermo_core::solver3d::solve_thermal_3d(&scene).unwrap();
+        let (_fp, n_lines, f_imp) =
+            push_flow_overlay_to_kreate(&ep, &sol, true, true).expect("flow push");
+        assert!(n_lines > 0);
+        assert!(f_imp["imported"].as_str().unwrap().contains("Flow"));
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn live_kreate_collab_relay_sync_roundtrip() {
+        // Spin up a real in-process kreate-collab Relay server!
+        let relay = kreate_collab::Relay::start(
+            "127.0.0.1:0",
+            kreate_collab::RelayConfig {
+                key: "kthermo-test-key".into(),
+                ..Default::default()
+            },
+        )
+        .expect("start kreate relay");
+        let addr = relay.addr().to_string();
+
+        // Host (simulating Kreate) connects and seeds a 3D scene
+        let host = kreate_collab::client::Connection::open(
+            &addr,
+            "KreateHost",
+            "main",
+            "kthermo-test-key",
+        )
+        .expect("host connect");
+        let welcome = host.wait(Duration::from_secs(3)).expect("host welcome");
+        assert!(matches!(
+            welcome,
+            kreate_collab::client::Incoming::Frame(f)
+                if matches!(f.msg, kreate_collab::wire::Msg::Welcome { seeded: false, .. })
+        ));
+
+        let mut doc = kreate_scene::Document::new();
+        doc.add_mesh_object("Heatsink_Live", kreate_mesh::primitives::cube(0.05));
+        let snap_bytes = kreate_io::sync::encode_all(&doc).expect("encode snapshot");
+        host.send(kreate_collab::wire::Frame::with_body(
+            kreate_collab::wire::Msg::Patch,
+            snap_bytes,
+        ));
+        let _ = host.wait(Duration::from_secs(2));
+
+        // KThermo subscribes via KreateSessionLink (same path used by Desktop & Android!)
+        let mut link = crate::collab_link::KreateSessionLink::new(&addr, "kthermo-test-key");
+        let mut got_scene = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            for ev in link.poll() {
+                if let crate::collab_link::KreateSessionEvent::SceneUpdated { body_count, .. } = ev
+                {
+                    assert_eq!(body_count, 1);
+                    got_scene = true;
+                }
+            }
+            if got_scene {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            got_scene,
+            "KThermo KreateSessionLink should receive seeded scene"
+        );
+        assert!(link.is_live());
+
+        let bodies = link
+            .extract_bodies(SolidMaterialId::Aluminum6063, &BTreeMap::new())
+            .expect("extract live bodies");
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].name, "Heatsink_Live");
+        assert!(!bodies[0].mesh.indices.is_empty());
+
+        drop(link);
+        drop(host);
+        drop(relay);
     }
 }

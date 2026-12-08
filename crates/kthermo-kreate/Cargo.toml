@@ -9,6 +9,11 @@ repository.workspace = true
 
 [dependencies]
 kthermo-core.workspace = true
+kreate-math.workspace = true
+kreate-mesh.workspace = true
+kreate-scene.workspace = true
+kreate-io.workspace = true
+kreate-collab.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 getrandom.workspace = true

@@ -21,6 +21,13 @@ publish = false
 kthermo-core   = { path = "crates/kthermo-core" }
 kthermo-kreate = { path = "crates/kthermo-kreate" }
 
+# --- Kreate native scene, .kreate file I/O & live collab protocol (MinaryHub/Kreate v0.21.0) ---
+kreate-math   = { git = "https://github.com/MinaryHub/Kreate.git", rev = "0baae437cff7f979fb9c5cc6e8c811cf683f21e2" }
+kreate-mesh   = { git = "https://github.com/MinaryHub/Kreate.git", rev = "0baae437cff7f979fb9c5cc6e8c811cf683f21e2" }
+kreate-scene  = { git = "https://github.com/MinaryHub/Kreate.git", rev = "0baae437cff7f979fb9c5cc6e8c811cf683f21e2" }
+kreate-io     = { git = "https://github.com/MinaryHub/Kreate.git", rev = "0baae437cff7f979fb9c5cc6e8c811cf683f21e2" }
+kreate-collab = { git = "https://github.com/MinaryHub/Kreate.git", rev = "0baae437cff7f979fb9c5cc6e8c811cf683f21e2" }
+
 # --- graphics cluster (matched with Kreate) ---
 wgpu       = "=29.0.4"
 winit      = "=0.30.13"

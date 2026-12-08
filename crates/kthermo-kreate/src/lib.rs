@@ -1,9 +1,12 @@
-//! `kthermo-kreate`: Bidirectional integration with `Kreate`, KThermo's local GUI socket bridge,
-//! and 1-click MCP configuration for Claude Desktop, Claude Code, Cursor, VS Code, Gemini CLI, and Codex CLI.
+//! `kthermo-kreate`: Bidirectional integration with `Kreate` (Local TCP Bridge, native `.kreate`
+//! & CAD I/O via `kreate-io`, real-time multi-device collaboration via `kreate-collab`),
+//! KThermo's local GUI socket bridge, and 1-click MCP configuration.
 
 pub mod ai_connect;
 pub mod bridge_client;
+pub mod collab_link;
 pub mod local_bridge;
+pub mod native_io;
 
 /// Standard RFC 4648 padded base64 encoder (zero extra dependencies, shared by MCP & GUI viewport capture).
 pub fn encode_base64(bytes: &[u8]) -> String {
