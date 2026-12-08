@@ -7132,20 +7132,30 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
 
 fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
     let lang = state.lang;
-    ScrollArea::vertical().show(ui, |ui| {
-        ui.heading(lang.pick(
-            "🔗 Kreate 3D CAD 실시간 양방향 코디자인 스튜디오 & AI MCP 허브",
-            "🔗 Kreate Live 3D CAD Co-Design Studio & AI MCP Hub",
-        ));
-        ui.add_space(6.0);
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(lang.pick(
+                        "🔗 Kreate 3D CAD 실시간 양방향 코디자인 스튜디오 & AI MCP 허브",
+                        "🔗 Kreate Live 3D CAD Co-Design Studio & AI MCP Hub",
+                    ))
+                    .size(18.0)
+                    .strong(),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
 
-        // Card 1: Kreate Live Bridge, Auto-Sync Watch, Contact Detection & Per-Part Thermal Table
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            // Card 1: Kreate Live Bridge, Auto-Sync Watch, Contact Detection & Per-Part Thermal Table
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.subheading_or_strong(lang.pick(
                     "1. Kreate 실시간 브리지 & 자동 동기화 (bridge.json)",
                     "1. Kreate Live Socket Bridge & Auto-Sync",
                 ));
+                ui.horizontal_wrapped(|ui| {
                 if ui.button(lang.pick("🔄 다시 검색", "🔄 Rescan Kreate")).clicked() {
                     state.refresh_kreate();
                 }
@@ -7366,66 +7376,70 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         ))
                         .strong(),
                     );
-                    egui::Grid::new("kreate_obj_grid").striped(true).show(ui, |ui| {
-                        ui.strong(lang.pick("Kreate 오브젝트", "Object"));
-                        ui.strong(lang.pick("선택", "Sel"));
-                        ui.strong(lang.pick("크기 (m)", "Size (m)"));
-                        ui.strong(lang.pick("할당 재질", "Material"));
-                        ui.strong(lang.pick("발열 Q [W]", "Heat Q [W]"));
-                        ui.strong(lang.pick("고정온도", "Fixed T"));
-                        ui.end_row();
-                        let objs_clone = state.kreate_objects.clone();
-                        for (idx, o) in objs_clone.iter().enumerate() {
-                            let entry = state
-                                .kreate_assignments
-                                .entry(o.name.clone())
-                                .or_insert_with(|| KreateThermalAssignment {
-                                    material: infer_material_from_name(&o.name)
-                                        .unwrap_or(SolidMaterialId::Aluminum6063),
-                                    heat_power_w: 0.0,
-                                    fixed_temperature_c: None,
-                                });
-                            ui.label(&o.name);
-                            ui.label(if o.selected { "✔" } else { "-" });
-                            ui.monospace(format!(
-                                "{:.3}×{:.3}×{:.3}",
-                                o.dimensions_m[0], o.dimensions_m[1], o.dimensions_m[2]
-                            ));
-                            egui::ComboBox::from_id_salt(("kreate_mat", idx))
-                                .width(135.0)
-                                .selected_text(format!("{:?}", entry.material))
-                                .show_ui(ui, |ui| {
-                                    for &m in &SolidMaterialId::PRESETS {
-                                        ui.selectable_value(
-                                            &mut entry.material,
-                                            m,
-                                            format!("{m:?}"),
-                                        );
-                                    }
-                                });
-                            ui.add(
-                                egui::DragValue::new(&mut entry.heat_power_w)
-                                    .range(0.0..=500.0)
-                                    .speed(0.5)
-                                    .suffix(" W"),
-                            );
-                            let mut has_fixed = entry.fixed_temperature_c.is_some();
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut has_fixed, "").changed() {
-                                    entry.fixed_temperature_c =
-                                        if has_fixed { Some(22.0) } else { None };
-                                }
-                                if let Some(ref mut tc) = entry.fixed_temperature_c {
+                    ScrollArea::horizontal()
+                        .id_salt("kreate_obj_hscroll")
+                        .show(ui, |ui| {
+                            egui::Grid::new("kreate_obj_grid").striped(true).show(ui, |ui| {
+                                ui.strong(lang.pick("Kreate 오브젝트", "Object"));
+                                ui.strong(lang.pick("선택", "Sel"));
+                                ui.strong(lang.pick("크기 (m)", "Size (m)"));
+                                ui.strong(lang.pick("할당 재질", "Material"));
+                                ui.strong(lang.pick("발열 Q [W]", "Heat Q [W]"));
+                                ui.strong(lang.pick("고정온도", "Fixed T"));
+                                ui.end_row();
+                                let objs_clone = state.kreate_objects.clone();
+                                for (idx, o) in objs_clone.iter().enumerate() {
+                                    let entry = state
+                                        .kreate_assignments
+                                        .entry(o.name.clone())
+                                        .or_insert_with(|| KreateThermalAssignment {
+                                            material: infer_material_from_name(&o.name)
+                                                .unwrap_or(SolidMaterialId::Aluminum6063),
+                                            heat_power_w: 0.0,
+                                            fixed_temperature_c: None,
+                                        });
+                                    ui.label(&o.name);
+                                    ui.label(if o.selected { "✔" } else { "-" });
+                                    ui.monospace(format!(
+                                        "{:.3}×{:.3}×{:.3}",
+                                        o.dimensions_m[0], o.dimensions_m[1], o.dimensions_m[2]
+                                    ));
+                                    egui::ComboBox::from_id_salt(("kreate_mat", idx))
+                                        .width(135.0)
+                                        .selected_text(format!("{:?}", entry.material))
+                                        .show_ui(ui, |ui| {
+                                            for &m in &SolidMaterialId::PRESETS {
+                                                ui.selectable_value(
+                                                    &mut entry.material,
+                                                    m,
+                                                    format!("{m:?}"),
+                                                );
+                                            }
+                                        });
                                     ui.add(
-                                        egui::DragValue::new(tc)
-                                            .range(-40.0..=400.0)
-                                            .suffix(" °C"),
+                                        egui::DragValue::new(&mut entry.heat_power_w)
+                                            .range(0.0..=500.0)
+                                            .speed(0.5)
+                                            .suffix(" W"),
                                     );
+                                    let mut has_fixed = entry.fixed_temperature_c.is_some();
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut has_fixed, "").changed() {
+                                            entry.fixed_temperature_c =
+                                                if has_fixed { Some(22.0) } else { None };
+                                        }
+                                        if let Some(ref mut tc) = entry.fixed_temperature_c {
+                                            ui.add(
+                                                egui::DragValue::new(tc)
+                                                    .range(-40.0..=400.0)
+                                                    .suffix(" °C"),
+                                            );
+                                        }
+                                    });
+                                    ui.end_row();
                                 }
                             });
-                            ui.end_row();
-                        }
-                    });
+                        });
                 }
 
                 if !state.kreate_contacts.is_empty() {
@@ -7437,25 +7451,31 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         ))
                         .strong(),
                     );
-                    egui::Grid::new("kreate_contacts_grid").striped(true).show(ui, |ui| {
-                        ui.strong("Part A");
-                        ui.strong("Part B");
-                        ui.strong(lang.pick("상태", "Status"));
-                        ui.strong(lang.pick("겹침 깊이 [mm]", "Overlap [mm]"));
-                        ui.end_row();
-                        for c in &state.kreate_contacts {
-                            ui.label(&c.body_a);
-                            ui.label(&c.body_b);
-                            let col = if c.contact_kind == "touching" {
-                                Color32::from_rgb(74, 222, 128)
-                            } else {
-                                Color32::from_rgb(251, 146, 60)
-                            };
-                            ui.colored_label(col, &c.contact_kind);
-                            ui.monospace(format!("{:.3}", c.overlap_depth_m * 1e3));
-                            ui.end_row();
-                        }
-                    });
+                    ScrollArea::horizontal()
+                        .id_salt("kreate_contacts_hscroll")
+                        .show(ui, |ui| {
+                            egui::Grid::new("kreate_contacts_grid")
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.strong("Part A");
+                                    ui.strong("Part B");
+                                    ui.strong(lang.pick("상태", "Status"));
+                                    ui.strong(lang.pick("겹침 깊이 [mm]", "Overlap [mm]"));
+                                    ui.end_row();
+                                    for c in &state.kreate_contacts {
+                                        ui.label(&c.body_a);
+                                        ui.label(&c.body_b);
+                                        let col = if c.contact_kind == "touching" {
+                                            Color32::from_rgb(74, 222, 128)
+                                        } else {
+                                            Color32::from_rgb(251, 146, 60)
+                                        };
+                                        ui.colored_label(col, &c.contact_kind);
+                                        ui.monospace(format!("{:.3}", c.overlap_depth_m * 1e3));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                 }
             } else {
                 ui.label(lang.pick(
@@ -7506,11 +7526,12 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
 
         // Card 1.5: Kreate Remote & Mobile Collaborative Session (`kreate-collab` TCP 7878)
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.subheading_or_strong(lang.pick(
+                "🌐 Kreate 원격 · 모바일 실시간 협업 세션 (kreate-collab · TCP 7878)",
+                "🌐 Kreate Remote & Mobile Live Session (kreate-collab · TCP 7878)",
+            ));
             ui.horizontal_wrapped(|ui| {
-                ui.subheading_or_strong(lang.pick(
-                    "🌐 Kreate 원격 · 모바일 실시간 협업 세션 (kreate-collab · TCP 7878)",
-                    "🌐 Kreate Remote & Mobile Live Session (kreate-collab · TCP 7878)",
-                ));
                 if let Some(ref link) = state.kreate_collab_link {
                     let (col, txt) = if link.is_live() {
                         (
@@ -7541,25 +7562,31 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(lang.pick("세션 주소:", "Address:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.kreate_collab_address)
-                        .desired_width(175.0)
-                        .hint_text("192.168.0.10:7878"),
-                );
-                ui.label(lang.pick("룸:", "Room:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.kreate_collab_room)
-                        .desired_width(72.0)
-                        .hint_text("main"),
-                );
-                ui.label(lang.pick("세션 키:", "Key:"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.kreate_collab_key)
-                        .desired_width(130.0)
-                        .password(true)
-                        .hint_text(lang.pick("공유 키 (선택)", "Session Key")),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(lang.pick("세션 주소:", "Address:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.kreate_collab_address)
+                            .desired_width(155.0)
+                            .hint_text("192.168.0.10:7878"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(lang.pick("룸:", "Room:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.kreate_collab_room)
+                            .desired_width(64.0)
+                            .hint_text("main"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(lang.pick("세션 키:", "Key:"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.kreate_collab_key)
+                            .desired_width(130.0)
+                            .password(true)
+                            .hint_text(lang.pick("공유 키 (선택)", "Session Key")),
+                    );
+                });
             });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -7623,23 +7650,33 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
         ui.add_space(8.0);
 
         // Card 2: Parametric Thermal CAD Assembly Generators -> Kreate Live Push & KThermo Solve
+        let is_narrow = ui.available_width() < 760.0;
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.subheading_or_strong(lang.pick(
                 "2. 파라메트릭 열설계 3D CAD 어셈블리 생성기 (KThermo 해석 ↔ Kreate 즉시 생성)",
                 "2. Parametric Thermal CAD Assembly Generators (Simulate in KThermo ↔ Push to Kreate)",
             ));
             ui.add_space(4.0);
-            ui.columns(3, |cols| {
-                // Generator A: CPU Finned Heatsink
-                egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
+
+            let render_gen_heatsink = |ui: &mut Ui, state: &mut AppState| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.strong(lang.pick("🔥 CPU 핀 방열판", "🔥 CPU Finned Heatsink"));
-                    ui.monospace(format!(
-                        "{} fins | H={:.0}mm | {:.0}W | {:?}",
-                        state.heatsink_params.fin_count,
-                        state.heatsink_params.fin_height_m * 1e3,
-                        state.heatsink_params.heat_load_w,
-                        state.heatsink_params.material
-                    ));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} fins | H={:.0}mm | {:.0}W | {:?}",
+                                state.heatsink_params.fin_count,
+                                state.heatsink_params.fin_height_m * 1e3,
+                                state.heatsink_params.heat_load_w,
+                                state.heatsink_params.material
+                            ))
+                            .monospace(),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(lang.pick("▶ 3D 해석", "▶ Solve 3D")).clicked() {
                             state.scene_3d = ThermalScene3D::from_heatsink(&state.heatsink_params);
@@ -7668,14 +7705,16 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         }
                     });
                 });
+            };
 
-                // Generator B: EV Battery Module + Liquid Cold-Plate
-                egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
+            let render_gen_battery = |ui: &mut Ui, state: &mut AppState| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.strong(lang.pick(
                         "⚡ EV 배터리 + 수냉 콜드플레이트",
                         "⚡ EV Battery + Liquid Cold-Plate",
                     ));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut state.battery_spec.rows)
                                 .range(1..=6)
@@ -7694,11 +7733,15 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     });
                     let mut cool_c = state.battery_spec.coolant_temp_k - 273.15;
                     if ui
-                        .add(Slider::new(&mut cool_c, 5.0..=45.0).text(lang.pick("냉각수 °C", "Coolant °C")))
+                        .add(
+                            Slider::new(&mut cool_c, 5.0..=45.0)
+                                .text(lang.pick("냉각수 °C", "Coolant °C")),
+                        )
                         .changed()
                     {
                         state.battery_spec.coolant_temp_k = cool_c + 273.15;
                     }
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(lang.pick("▶ 3D 해석", "▶ Solve 3D")).clicked() {
                             state.scene_3d =
@@ -7730,25 +7773,40 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         }
                     });
                 });
+            };
 
-                // Generator C: Shell-and-Tube Heat Exchanger
-                egui::Frame::group(cols[2].style()).show(&mut cols[2], |ui| {
+            let render_gen_hx = |ui: &mut Ui, state: &mut AppState| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.strong(lang.pick(
                         "🔄 다관식 열교환기 (Shell & Tube)",
                         "🔄 Shell-and-Tube Heat Exchanger",
                     ));
-                    ui.monospace(format!(
-                        "Q={:.1} kW | A={:.1} m² | ε={:.0}%",
-                        state.hx_result.q_dot_w * 1e-3,
-                        state.hx_spec.area_m2,
-                        state.hx_result.effectiveness * 100.0
-                    ));
-                    ui.monospace(format!(
-                        "LMTD={:.1}K | Hot {:.0}°C→{:.0}°C",
-                        state.hx_result.lmtd_k,
-                        state.hx_spec.t_hot_in_k - 273.15,
-                        state.hx_result.t_hot_out_k - 273.15
-                    ));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Q={:.1} kW | A={:.1} m² | ε={:.0}%",
+                                state.hx_result.q_dot_w * 1e-3,
+                                state.hx_spec.area_m2,
+                                state.hx_result.effectiveness * 100.0
+                            ))
+                            .monospace(),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "LMTD={:.1}K | Hot {:.0}°C→{:.0}°C",
+                                state.hx_result.lmtd_k,
+                                state.hx_spec.t_hot_in_k - 273.15,
+                                state.hx_result.t_hot_out_k - 273.15
+                            ))
+                            .monospace(),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .button(lang.pick("📐 설계 탭 열기", "📐 Edit HX Spec"))
@@ -7782,52 +7840,83 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         }
                     });
                 });
-            });
+            };
+
+            if is_narrow {
+                render_gen_heatsink(ui, state);
+                ui.add_space(6.0);
+                render_gen_battery(ui, state);
+                ui.add_space(6.0);
+                render_gen_hx(ui, state);
+            } else {
+                ui.columns(3, |cols| {
+                    render_gen_heatsink(&mut cols[0], state);
+                    render_gen_battery(&mut cols[1], state);
+                    render_gen_hx(&mut cols[2], state);
+                });
+            }
         });
 
         ui.add_space(8.0);
 
         // Card 3: 1-Click AI Assistant MCP Registration
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.subheading_or_strong(lang.pick(
-                "3. AI 코딩·설계 어시스턴트 MCP 서버 원클릭 등록 (kreate-mcp와 동시 사용 가능)",
+                "3. AI 코딩·설계 어시스턴트 MCP 서버 원클릭 등록 (kreate-mcp 동시 사용)",
                 "3. 1-Click MCP Server Registration (Works side-by-side with kreate-mcp)",
             ));
             let mcp_path = locate_sibling_mcp_binary()
                 .unwrap_or_else(|| PathBuf::from("kthermo-mcp"));
-            ui.monospace(format!("MCP Binary: {}", mcp_path.display()));
+            ui.add(
+                egui::Label::new(RichText::new(format!("MCP Binary: {}", mcp_path.display())).monospace())
+                    .wrap(),
+            );
 
-            egui::Grid::new("mcp_apps_grid").striped(true).show(ui, |ui| {
-                for app in AiClientApp::ALL {
-                    ui.strong(app.name());
-                    let st = app.status(&mcp_path);
-                    let badge = match st {
-                        ConnectStatus::Connected => RichText::new(lang.pick("연결됨", "Connected"))
-                            .color(Color32::from_rgb(74, 222, 128)),
-                        ConnectStatus::Ready => RichText::new(lang.pick("설치 감지됨", "Installed"))
-                            .color(Color32::from_rgb(250, 204, 21)),
-                        ConnectStatus::Absent => RichText::new(lang.pick("미설치/수동", "Not Found"))
-                            .color(Color32::GRAY),
-                    };
-                    ui.label(badge);
-                    if ui
-                        .button(lang.pick("kthermo-mcp 등록", "Register MCP"))
-                        .clicked()
-                    {
-                        match app.register(&mcp_path) {
-                            Ok(msg) => state.status_toast = msg,
-                            Err(e) => state.status_toast = e,
+            ScrollArea::horizontal()
+                .id_salt("mcp_apps_hscroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("mcp_apps_grid").striped(true).show(ui, |ui| {
+                        for app in AiClientApp::ALL {
+                            ui.strong(app.name());
+                            let st = app.status(&mcp_path);
+                            let badge = match st {
+                                ConnectStatus::Connected => {
+                                    RichText::new(lang.pick("연결됨", "Connected"))
+                                        .color(Color32::from_rgb(74, 222, 128))
+                                }
+                                ConnectStatus::Ready => {
+                                    RichText::new(lang.pick("설치 감지됨", "Installed"))
+                                        .color(Color32::from_rgb(250, 204, 21))
+                                }
+                                ConnectStatus::Absent => {
+                                    RichText::new(lang.pick("미설치/수동", "Not Found"))
+                                        .color(Color32::GRAY)
+                                }
+                            };
+                            ui.label(badge);
+                            if ui
+                                .button(lang.pick("kthermo-mcp 등록", "Register MCP"))
+                                .clicked()
+                            {
+                                match app.register(&mcp_path) {
+                                    Ok(msg) => state.status_toast = msg,
+                                    Err(e) => state.status_toast = e,
+                                }
+                            }
+                            ui.end_row();
                         }
-                    }
-                    ui.end_row();
-                }
-            });
+                    });
+                });
 
             ui.add_space(6.0);
-            ui.label(lang.pick(
-                "제공되는 29개 MCP 도구: fluid_state, estimate_convection, solve_cycle (9종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, import_cad_inspect (STEP/IGES/STL/OBJ), run_doe_matrix, jedec_thermal_report (JESD51), extract_rc_thermal_network (SPICE), calibrate_thermal_model, solve_fan_and_flow_network, run_vv_benchmarks (NAFEMS), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
-                "29 MCP Tools: fluid_state, estimate_convection, solve_cycle (9 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, mesh_convergence_study, sample_thermal_probes, audit_thermal_design, import_cad_inspect (STEP/IGES/STL/OBJ), run_doe_matrix, jedec_thermal_report (JESD51), extract_rc_thermal_network (SPICE), calibrate_thermal_model, solve_fan_and_flow_network, run_vv_benchmarks (NAFEMS), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, capture_kreate_viewport, export_thermal_mesh, export_thermal_report, capture_thermal_viewport",
-            ));
+            ui.add(
+                egui::Label::new(lang.pick(
+                    "제공되는 39개 MCP 도구: fluid_state, estimate_convection, solve_cycle (10종), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, optimize_3d_heatsink_loop, solve_3d_thermal, run_cfd_3d_navier_stokes, run_s2s_radiation, run_battery_thermal_runaway, run_pareto_optimization, run_monte_carlo_uq, run_topology_optimization, export_cae_artifacts, import_cad_inspect (.kreate/GLB/3MF/STEP/STL), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, push_topology_to_kreate, push_flow_overlay_to_kreate 등",
+                    "39 MCP Tools: fluid_state, estimate_convection, solve_cycle (10 cycles), parametric_cycle_sweep, psychrometric_state, design_heat_exchanger, optimize_heatsink, solve_3d_thermal, run_cfd_3d_navier_stokes, run_s2s_radiation, run_battery_thermal_runaway, run_pareto_optimization, run_monte_carlo_uq, run_topology_optimization, export_cae_artifacts, import_cad_inspect (.kreate/GLB/3MF/STEP/STL), pull_kreate_and_solve, detect_kreate_thermal_contacts, push_heatsink_to_kreate, push_battery_coldplate_to_kreate, push_heat_exchanger_to_kreate, push_thermal_overlay_to_kreate, push_topology_to_kreate, push_flow_overlay_to_kreate, etc.",
+                ))
+                .wrap(),
+            );
         });
     });
 }
@@ -7838,7 +7927,7 @@ trait UiExt {
 
 impl UiExt for Ui {
     fn subheading_or_strong(&mut self, text: &str) {
-        self.label(RichText::new(text).size(14.5).strong());
+        self.add(egui::Label::new(RichText::new(text).size(14.5).strong()).wrap());
     }
 }
 

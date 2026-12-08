@@ -368,6 +368,86 @@ fn invoke_android_install_apk(
     }
 }
 
+fn pull_android_safe_insets(android: &AndroidApp) {
+    unsafe {
+        let vm = android.vm_as_ptr() as *mut JavaVM;
+        let activity = android.activity_as_ptr() as jobject;
+        if vm.is_null() || activity.is_null() {
+            return;
+        }
+        let mut env: *mut c_void = null_mut();
+        let get_env = (**vm).GetEnv;
+        let attach = (**vm).AttachCurrentThread;
+        let detach = (**vm).DetachCurrentThread;
+        let mut attached = false;
+        let rc = get_env
+            .map(|f| f(vm, &mut env, JNI_VERSION_1_6))
+            .unwrap_or(-1);
+        if rc != JNI_OK {
+            if attach.map(|f| f(vm, &mut env, null_mut())).unwrap_or(-1) != JNI_OK {
+                return;
+            }
+            attached = true;
+        }
+        let env = env as *mut JNIEnv;
+        if !env.is_null() {
+            if let (
+                Some(get_cls),
+                Some(get_mid),
+                Some(call_obj),
+                Some(get_len),
+                Some(get_elems),
+                Some(rel_elems),
+                Some(del_local),
+            ) = (
+                (**env).GetObjectClass,
+                (**env).GetMethodID,
+                (**env).CallObjectMethod,
+                (**env).GetArrayLength,
+                (**env).GetFloatArrayElements,
+                (**env).ReleaseFloatArrayElements,
+                (**env).DeleteLocalRef,
+            ) {
+                let cls = get_cls(env, activity);
+                if !cls.is_null() {
+                    let mid = get_mid(env, cls, c"getSafeInsetsDp".as_ptr(), c"()[F".as_ptr());
+                    if !mid.is_null() {
+                        let arr_obj = call_obj(env, activity, mid);
+                        if !arr_obj.is_null() {
+                            let arr = arr_obj as jni_sys::jfloatArray;
+                            let len = get_len(env, arr);
+                            if len >= 4 {
+                                let ptr = get_elems(env, arr, null_mut());
+                                if !ptr.is_null() {
+                                    let vals = std::slice::from_raw_parts(ptr, 4);
+                                    kthermo::android_bridge::set_safe_area_insets(
+                                        vals[0], vals[1], vals[2], vals[3],
+                                    );
+                                    rel_elems(env, arr, ptr, jni_sys::JNI_ABORT);
+                                }
+                            }
+                            del_local(env, arr_obj);
+                        }
+                    }
+                    del_local(env, cls);
+                }
+            }
+            if let Some(exc_check) = (**env).ExceptionCheck {
+                if exc_check(env) != 0 {
+                    if let Some(exc_clear) = (**env).ExceptionClear {
+                        exc_clear(env);
+                    }
+                }
+            }
+        }
+        if attached {
+            if let Some(detach_fn) = detach {
+                let _ = detach_fn(vm);
+            }
+        }
+    }
+}
+
 #[no_mangle]
 fn android_main(android: AndroidApp) {
     let internal = android.internal_data_path();
@@ -381,6 +461,8 @@ fn android_main(android: AndroidApp) {
         std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
         std::env::set_var("XDG_DATA_HOME", dir.join("data"));
     }
+
+    pull_android_safe_insets(&android);
 
     let picker_app = android.clone();
     kthermo::android_bridge::register_open_picker(move || {

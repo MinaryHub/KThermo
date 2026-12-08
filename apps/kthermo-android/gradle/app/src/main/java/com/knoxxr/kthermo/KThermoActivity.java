@@ -42,41 +42,91 @@ public class KThermoActivity extends NativeActivity {
     private volatile String pendingApkUrl = null;
     private volatile String pendingApkSha256 = null;
     private volatile boolean waitingForInstallPermission = false;
+    private volatile float safeTopDp = 0f;
+    private volatile float safeBottomDp = 0f;
+    private volatile float safeLeftDp = 0f;
+    private volatile float safeRightDp = 0f;
+
+    static {
+        try {
+            System.loadLibrary("kthermo_android");
+        } catch (Throwable ignored) {
+        }
+    }
 
     private static native void nativeOnFilePicked(String cachedPath);
     private static native void nativeOnSafeInsets(float topDp, float bottomDp, float leftDp, float rightDp);
 
+    private float resourceDimenDp(String name) {
+        int id = getResources().getIdentifier(name, "dimen", "android");
+        if (id > 0) {
+            float density = Math.max(1.0f, getResources().getDisplayMetrics().density);
+            return getResources().getDimensionPixelSize(id) / density;
+        }
+        return 0f;
+    }
+
+    private void updateSafeInsets(WindowInsets insets) {
+        float density = Math.max(1.0f, getResources().getDisplayMetrics().density);
+        float top = 0f;
+        float bottom = 0f;
+        float left = 0f;
+        float right = 0f;
+        if (insets != null) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sb = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                top = sb.top / density;
+                bottom = sb.bottom / density;
+                left = sb.left / density;
+                right = sb.right / density;
+            } else {
+                top = insets.getSystemWindowInsetTop() / density;
+                bottom = insets.getSystemWindowInsetBottom() / density;
+                left = insets.getSystemWindowInsetLeft() / density;
+                right = insets.getSystemWindowInsetRight() / density;
+            }
+        }
+        // Fallback for devices (e.g. Samsung One UI / Android 14-15) before first insets pass
+        if (top < 1.0f) {
+            top = Math.max(24.0f, resourceDimenDp("status_bar_height"));
+        }
+        safeTopDp = top;
+        safeBottomDp = bottom;
+        safeLeftDp = left;
+        safeRightDp = right;
+        try {
+            nativeOnSafeInsets(top, bottom, left, right);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    /** Called via JNI by Rust on startup so safe insets are guaranteed even if WindowInsets fired early. */
+    public float[] getSafeInsetsDp() {
+        if (safeTopDp < 1.0f) {
+            View decor = getWindow() != null ? getWindow().getDecorView() : null;
+            updateSafeInsets(decor != null ? decor.getRootWindowInsets() : null);
+        }
+        return new float[]{safeTopDp, safeBottomDp, safeLeftDp, safeRightDp};
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getWindow() != null) {
+            getWindow().setStatusBarColor(0xFF0F141F);
+            getWindow().setNavigationBarColor(0xFF0E131E);
+        }
         View decor = getWindow() != null ? getWindow().getDecorView() : null;
         if (decor != null) {
             decor.setOnApplyWindowInsetsListener((v, insets) -> {
-                float density = Math.max(1.0f, getResources().getDisplayMetrics().density);
-                float top;
-                float bottom;
-                float left;
-                float right;
-                if (Build.VERSION.SDK_INT >= 30) {
-                    android.graphics.Insets sb = insets.getInsets(
-                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                    top = sb.top / density;
-                    bottom = sb.bottom / density;
-                    left = sb.left / density;
-                    right = sb.right / density;
-                } else {
-                    top = insets.getSystemWindowInsetTop() / density;
-                    bottom = insets.getSystemWindowInsetBottom() / density;
-                    left = insets.getSystemWindowInsetLeft() / density;
-                    right = insets.getSystemWindowInsetRight() / density;
-                }
-                try {
-                    nativeOnSafeInsets(top, bottom, left, right);
-                } catch (UnsatisfiedLinkError ignored) {
-                }
+                updateSafeInsets(insets);
                 return v.onApplyWindowInsets(insets);
             });
+            updateSafeInsets(decor.getRootWindowInsets());
             decor.requestApplyInsets();
+        } else {
+            updateSafeInsets(null);
         }
         handleInstallResultIntent(getIntent());
     }
@@ -89,8 +139,20 @@ public class KThermoActivity extends NativeActivity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && getWindow() != null && getWindow().getDecorView() != null) {
+            updateSafeInsets(getWindow().getDecorView().getRootWindowInsets());
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        if (getWindow() != null && getWindow().getDecorView() != null) {
+            updateSafeInsets(getWindow().getDecorView().getRootWindowInsets());
+            getWindow().getDecorView().requestApplyInsets();
+        }
         if (waitingForInstallPermission && pendingApkUrl != null) {
             if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
                 waitingForInstallPermission = false;

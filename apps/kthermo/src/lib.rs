@@ -1057,6 +1057,11 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             "kthermo_ui_mobile_hx.png",
         ),
         (
+            WorkspaceTab::KreateMcp,
+            crate::ui::MobileSheetSnap::Collapsed,
+            "kthermo_ui_mobile_kreate.png",
+        ),
+        (
             WorkspaceTab::Thermal3D,
             crate::ui::MobileSheetSnap::Collapsed,
             "kthermo_ui_mobile_menu.png",
@@ -1067,7 +1072,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     {
         state.tab = tab;
         state.mobile_sheet_snap = snap;
-        state.mobile_menu_open = m_idx == 6;
+        state.mobile_menu_open = m_idx == 7;
         if m_idx == 0 {
             state.xray_mode = false;
             state.show_flux_arrows = true;
