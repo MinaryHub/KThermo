@@ -6,6 +6,7 @@ pub mod gpu_solver;
 pub mod i18n;
 pub mod plots;
 pub mod renderer3d;
+pub mod smart_controls;
 pub mod ui;
 pub mod ui_commercial;
 
@@ -743,8 +744,11 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         state.xray_mode = false;
         state.cae.topo_preview_active = false;
         state.cae.show_isosurface = false;
+        state.selected_body_3d = None;
         if idx == 1 {
-            // Showcase Conjugate CFD curved 3D streamtubes + Transient 0->60s heating + Contact R
+            // Showcase Conjugate CFD + White-Box Boundary Setup + Goal Auto-Tune + SmartParam + Live ΔT Badge
+            state.sidebar_3d_tab = crate::ui::Sidebar3DTab::Boundary;
+            state.prev_t_max_c = Some(89.5);
             state.scene_3d.cfd.enabled = true;
             state.scene_3d.cfd.inlet_velocity_m_s = 3.5;
             state.scene_3d.transient_duration_s = 60.0;
@@ -765,14 +769,25 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 );
             }
         } else if idx == 2 {
-            // Showcase v0.9.2: Fresnel X-Ray + 3D Heat-Flux Streamtubes + 3D CFD Coolant Streamtubes + Particles!
+            // Showcase Fresnel X-Ray + 3D Streamtubes + In-Canvas 3D Part Direct-Manipulation Popover!
             state.xray_mode = true;
             state.show_flux_arrows = true;
             state.show_cfd_arrows = true;
             state.camera.yaw = -0.62;
             state.camera.pitch = 0.44;
+            if let Some(first_body) = state.scene_3d.bodies.first() {
+                state.selected_body_3d = Some(crate::renderer3d::PickedBodyFace {
+                    body_idx: 0,
+                    body_name: first_body.name.clone(),
+                    face_side: kthermo_core::mesh3d::FaceSide::PosZ,
+                    pos_m: [0.0, 0.0, 0.012],
+                });
+            }
         } else if idx == 3 {
-            // Showcase Jet Engine HPT Turbine Blade (Inconel 718 + YSZ TBC + Internal Bleed-Air Cooling + Heat Flow)
+            // Showcase Jet Engine HPT Turbine Blade + Step 3 Analysis & Prescriptions
+            state.sidebar_3d_tab = crate::ui::Sidebar3DTab::Analysis;
+            state.prev_t_max_c = None;
+            state.target_temp_goal_c = 1120.0;
             state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::JetEngineTurbineBlade;
             state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
             state.sync_hidden_bodies_len();
@@ -816,6 +831,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             // Showcase v1.0.0: Commercial CAE Studio — 3D Navier-Stokes CFD + S2S Radiosity + Battery Runaway + PCB/Joule + DELPHI
             state.cae.sub_tab = CommercialSubTab::Multiphysics;
             state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
+            state.target_temp_goal_c = 75.0;
             state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
             state.sync_hidden_bodies_len();
             state.run_3d_solver();
@@ -908,8 +924,8 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             &mut thermal_renderer,
             &mut state,
         );
-        // Run two passes so egui layout settles exact sizes and textures
-        for _ in 0..2 {
+        // Run three passes so egui layout and resized offscreen viewport textures settle completely
+        for _ in 0..3 {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1005,6 +1021,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     state.mobile_menu_open = false;
     state.mobile_ui_preview = false; // naturally compact at 430pt width
     state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::JetEngineTurbineBlade;
+    state.target_temp_goal_c = 1120.0;
     state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
     state.sync_hidden_bodies_len();
     state.xray_mode = false;
@@ -1087,6 +1104,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
         } else if m_idx == 1 {
             // Mobile CFD + Fresnel X-Ray + Heat Flux Streamlines on CPU Pin-Fin Heatsink
             state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
+            state.target_temp_goal_c = 75.0;
             state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
             state.sync_hidden_bodies_len();
             state.scene_3d.cfd.enabled = true;
@@ -1111,7 +1129,10 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 );
             }
         } else if m_idx == 2 {
-            // Restore Jet Engine Blade for bottom-sheet workflow showcase
+            // Restore Jet Engine Blade for bottom-sheet White-Box & SmartParam workflow showcase
+            state.sidebar_3d_tab = crate::ui::Sidebar3DTab::Boundary;
+            state.prev_t_max_c = Some(1148.0);
+            state.target_temp_goal_c = 1120.0;
             state.active_preset_3d = kthermo_core::mesh3d::ThermalPreset3D::JetEngineTurbineBlade;
             state.scene_3d = ThermalScene3D::from_preset(state.active_preset_3d);
             state.sync_hidden_bodies_len();

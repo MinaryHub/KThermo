@@ -32,8 +32,9 @@ use kthermo_core::topology_opt::{run_thermal_topology_opt, TopologyOptConfig, To
 use kthermo_core::ColormapKind;
 
 use crate::gpu_solver::GpuComputeBenchmark;
-use crate::i18n::{Lang, WorkspaceTab};
+use crate::i18n::{Lang, UxLevel, WorkspaceTab};
 use crate::renderer3d::{FieldMode3D, PickedBodyFace};
+use crate::smart_controls::{PresetChip, SmartParam, SmartUsizeParam, UnitDomain};
 use crate::ui::AppState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,7 @@ pub enum CommercialSubTab {
 /// Consolidated state for all Commercial-Grade CAE tools (Phases 1–3).
 pub struct CommercialCaeState {
     pub sub_tab: CommercialSubTab,
+    pub show_expert_in_beginner: bool,
 
     // Phase 1: Post-processing, Face-Click BC, A/B Diff, Stretched Grid, Interop
     pub baseline_solution: Option<ThermalSolution3D>,
@@ -102,6 +104,7 @@ impl Default for CommercialCaeState {
         let joule_result = Some(solve_joule_heating(&joule_spec));
         Self {
             sub_tab: CommercialSubTab::OptimizeAndTopo,
+            show_expert_in_beginner: false,
             baseline_solution: None,
             baseline_label: "Baseline A".into(),
             ab_diff: None,
@@ -258,12 +261,340 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
             ui.add_space(6.0);
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(if is_narrow { 8 } else { 14 }, 4))
-                .show(ui, |ui| match state.cae.sub_tab {
-                    CommercialSubTab::Multiphysics => draw_multiphysics_subtab(ui, state, lang),
-                    CommercialSubTab::OptimizeAndTopo => draw_optimize_subtab(ui, state, lang),
-                    CommercialSubTab::InteropAndGpu => draw_interop_subtab(ui, state, lang),
+                .show(ui, |ui| {
+                    if state.ux_level == UxLevel::Beginner {
+                        draw_beginner_commercial_wizard(ui, state, lang, is_narrow);
+                        ui.add_space(8.0);
+                        let has_any_result = state.cae.pareto_result.is_some()
+                            || state.cae.uq_result.is_some()
+                            || state.cae.topo_result.is_some()
+                            || state.cae.cfd3d_result.is_some();
+                        if state.cae.show_expert_in_beginner || has_any_result {
+                            match state.cae.sub_tab {
+                                CommercialSubTab::Multiphysics => {
+                                    draw_multiphysics_subtab(ui, state, lang)
+                                }
+                                CommercialSubTab::OptimizeAndTopo => {
+                                    draw_optimize_subtab(ui, state, lang)
+                                }
+                                CommercialSubTab::InteropAndGpu => {
+                                    draw_interop_subtab(ui, state, lang)
+                                }
+                            }
+                        }
+                    } else {
+                        match state.cae.sub_tab {
+                            CommercialSubTab::Multiphysics => {
+                                draw_multiphysics_subtab(ui, state, lang)
+                            }
+                            CommercialSubTab::OptimizeAndTopo => {
+                                draw_optimize_subtab(ui, state, lang)
+                            }
+                            CommercialSubTab::InteropAndGpu => draw_interop_subtab(ui, state, lang),
+                        }
+                    }
                 });
             ui.add_space(16.0);
+        });
+}
+
+fn draw_beginner_commercial_wizard(ui: &mut Ui, state: &mut AppState, lang: Lang, is_narrow: bool) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(16, 26, 42))
+        .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            let wiz_title = RichText::new(lang.pick(
+                "🌱 초보자 원클릭 상용 CAE 마법사 (동일 전문가 엔진 100% 구동)",
+                "🌱 Guided 1-Click Commercial CAE Wizard (100% Full Expert Engines)",
+            ))
+            .strong()
+            .size(13.8)
+            .color(Color32::from_rgb(125, 211, 252));
+            let exp_lbl = if state.cae.show_expert_in_beginner {
+                lang.pick("세부 설정 접기 ▲", "Hide Details ▲")
+            } else {
+                lang.pick("전문가 세부 패널 보기 ▼", "Show Detailed Panels ▼")
+            };
+            if is_narrow {
+                ui.label(wiz_title);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button(exp_lbl).clicked() {
+                        state.cae.show_expert_in_beginner = !state.cae.show_expert_in_beginner;
+                    }
+                    if ui
+                        .small_button(lang.pick("🔬 전문가 모드로 전환", "🔬 Switch to Expert"))
+                        .clicked()
+                    {
+                        state.ux_level = UxLevel::Expert;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(wiz_title);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(lang.pick("🔬 전문가 모드로 전환", "🔬 Switch to Expert"))
+                            .clicked()
+                        {
+                            state.ux_level = UxLevel::Expert;
+                        }
+                        if ui.small_button(exp_lbl).clicked() {
+                            state.cae.show_expert_in_beginner = !state.cae.show_expert_in_beginner;
+                        }
+                    });
+                });
+            }
+            ui.label(
+                RichText::new(lang.pick(
+                    "복잡한 알고리즘 설정 없이 목표만 누르면 NSGA-II 다목적 최적화 · 몬테카를로 3σ 공차 검증 · 3D SIMP 위상최적화를 즉시 실행합니다.",
+                    "Run NSGA-II Pareto design, Monte Carlo 3σ yield verification, and 3D SIMP organic topology optimization in one click.",
+                ))
+                .size(11.2)
+                .color(Color32::from_rgb(176, 194, 218)),
+            );
+            ui.add_space(6.0);
+
+            SmartParam::new(
+                "wiz_target_t",
+                lang.pick("목표 허용 최고온도", "Target Max Temp"),
+                &mut state.cae.pareto_cfg.max_temp_limit_c,
+                45.0..=135.0,
+                1.0,
+                75.0,
+            )
+            .unit(" °C", UnitDomain::TempC)
+            .safe_zone(78.0, 95.0)
+            .presets(&[
+                PresetChip::new(lang.pick("65°C 저온안정", "65°C Cool"), 65.0),
+                PresetChip::new(lang.pick("75°C 표준권장", "75°C Recommended"), 75.0),
+                PresetChip::new(lang.pick("85°C 상한선", "85°C Limit"), 85.0),
+            ])
+            .show(ui, lang);
+            state.cae.uq_cfg.target_max_temp_c = state.cae.pareto_cfg.max_temp_limit_c;
+
+            ui.add_space(6.0);
+            let draw_card_1 = |ui: &mut Ui, state: &mut AppState| {
+                card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "🎯 1. 가장 가볍고 시원한 방열판 찾기",
+                            "🎯 1. Auto-Design Best Heatsink",
+                        ))
+                        .strong()
+                        .color(Color32::from_rgb(52, 211, 153)),
+                    );
+                    ui.label(
+                        RichText::new("Engine: NSGA-II Pareto (1,200+ evals)")
+                            .size(10.0)
+                            .monospace()
+                            .color(Color32::from_rgb(110, 231, 183)),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lang.pick(
+                                    "⚡ 최적 방열판 자동 설계 & 3D 적용",
+                                    "⚡ Auto-Find & Apply to 3D",
+                                ))
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(16, 128, 86))
+                            .min_size(Vec2::new(ui.available_width(), 30.0)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(ref sol) = state.solution_3d {
+                            if state.cae.baseline_solution.is_none() {
+                                state.cae.baseline_solution = Some(sol.clone());
+                                state.cae.baseline_label =
+                                    format!("Base A ({:.1}°C)", sol.t_max_k - 273.15);
+                            }
+                            if sol.total_heat_in_w > 1.0 {
+                                state.cae.pareto_cfg.heat_load_w = sol.total_heat_in_w;
+                            }
+                        }
+                        state.push_undo_snapshot();
+                        let pr = run_pareto_optimization(&state.cae.pareto_cfg);
+                        let k = pr.knee_design.clone();
+                        state.heatsink_params =
+                            pareto_to_heatsink_params(&state.cae.pareto_cfg, &k);
+                        state.active_preset_3d =
+                            kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
+                        state.scene_3d = kthermo_core::mesh3d::ThermalScene3D::from_heatsink(
+                            &state.heatsink_params,
+                        );
+                        state.scene_3d.cfd.enabled = true;
+                        state.scene_3d.cfd.inlet_velocity_m_s = k.air_velocity_m_s;
+                        let (mn, mx) = state.scene_3d.bounds();
+                        state.camera.fit_bounds(mn, mx);
+                        state.cae.pareto_result = Some(pr);
+                        state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
+                        state.run_3d_solver();
+                    }
+                    if let Some(ref pr) = state.cae.pareto_result {
+                        let k = &pr.knee_design;
+                        ui.label(
+                            RichText::new(format!(
+                                "★ 핀 {}개 · 높이 {:.0}mm · 풍속 {:.1}m/s → {:.1}°C ({:.0}g)",
+                                k.fin_count,
+                                k.fin_height_mm,
+                                k.air_velocity_m_s,
+                                k.t_max_c,
+                                k.mass_g
+                            ))
+                            .size(10.8)
+                            .color(Color32::from_rgb(167, 243, 208)),
+                        );
+                        if ui
+                            .small_button(lang.pick("3D 화면으로 이동 →", "Open 3D View →"))
+                            .clicked()
+                        {
+                            state.tab = WorkspaceTab::Thermal3D;
+                        }
+                    }
+                });
+            };
+
+            let draw_card_2 = |ui: &mut Ui, state: &mut AppState| {
+                card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "● 2. 양산 불량률(공차) 1초 점검",
+                            "● 2. Mass-Production Yield Check",
+                        ))
+                        .strong()
+                        .color(Color32::from_rgb(96, 165, 250)),
+                    );
+                    ui.label(
+                        RichText::new("Engine: Monte Carlo 3σ · Cpk · Tornado")
+                            .size(10.0)
+                            .monospace()
+                            .color(Color32::from_rgb(147, 197, 253)),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lang.pick(
+                                    "⚡ 대량생산 과열 불량률 진단",
+                                    "⚡ Check 3σ Overheat Yield",
+                                ))
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(37, 99, 235))
+                            .min_size(Vec2::new(ui.available_width(), 30.0)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(ref sol) = state.solution_3d {
+                            state.cae.uq_cfg.nominal_power_w = sol.total_heat_in_w.max(5.0);
+                            state.cae.uq_cfg.nominal_r_theta_k_w =
+                                sol.r_theta_ja_k_w.unwrap_or(0.58).max(0.08);
+                            state.cae.uq_cfg.nominal_t_amb_c =
+                                state.scene_3d.t_ambient_k - 273.15;
+                        }
+                        state.cae.uq_result = Some(run_monte_carlo_uq(&state.cae.uq_cfg));
+                        state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
+                    }
+                    if let Some(ref uq) = state.cae.uq_result {
+                        let ok = uq.pass_probability_pct >= 99.0;
+                        ui.label(
+                            RichText::new(format!(
+                                "{} 합격률 {:.1}% · 3σ 상한 {:.1}°C (Cpk {:.2})",
+                                if ok { "● 양산 안전:" } else { "⚠ 여유 부족:" },
+                                uq.pass_probability_pct,
+                                uq.p99_7_three_sigma_c,
+                                uq.cpk_index
+                            ))
+                            .size(10.8)
+                            .color(if ok {
+                                Color32::from_rgb(134, 239, 172)
+                            } else {
+                                Color32::from_rgb(253, 224, 71)
+                            }),
+                        );
+                    }
+                });
+            };
+
+            let draw_card_3 = |ui: &mut Ui, state: &mut AppState| {
+                card_frame().show(ui, |ui| {
+                    ui.label(
+                        RichText::new(lang.pick(
+                            "★ 3. AI 유기적 방열 형상 생성",
+                            "★ 3. AI Organic Heat Spreader",
+                        ))
+                        .strong()
+                        .color(Color32::from_rgb(251, 146, 60)),
+                    );
+                    ui.label(
+                        RichText::new("Engine: 3D SIMP Topology (p=3)")
+                            .size(10.0)
+                            .monospace()
+                            .color(Color32::from_rgb(253, 186, 116)),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lang.pick(
+                                    "⚡ 유기적 전열 형상 자동 조각",
+                                    "⚡ Sculpt 3D Organic Mesh",
+                                ))
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(217, 119, 6))
+                            .min_size(Vec2::new(ui.available_width(), 30.0)),
+                        )
+                        .clicked()
+                    {
+                        if let Ok(res) = run_thermal_topology_opt(&state.cae.topo_cfg) {
+                            state.cae.topo_result = Some(res);
+                            state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
+                        }
+                    }
+                    if let Some(ref tr) = state.cae.topo_result {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "열저항 {:.0}% 개선 ({:.1}°C)",
+                                    tr.compliance_reduction_pct, tr.t_max_c
+                                ))
+                                .size(10.8)
+                                .color(Color32::from_rgb(254, 215, 170)),
+                            );
+                            if ui
+                                .small_button(lang.pick("3D 보기", "3D View"))
+                                .clicked()
+                            {
+                                state.cae.topo_preview_active = true;
+                                state.cae.topo_dirty_gpu = true;
+                                state.tab = WorkspaceTab::Thermal3D;
+                            }
+                        });
+                    }
+                });
+            };
+
+            if is_narrow {
+                draw_card_1(ui, state);
+                ui.add_space(6.0);
+                draw_card_2(ui, state);
+                ui.add_space(6.0);
+                draw_card_3(ui, state);
+            } else {
+                ui.columns(3, |cols| {
+                    draw_card_1(&mut cols[0], state);
+                    draw_card_2(&mut cols[1], state);
+                    draw_card_3(&mut cols[2], state);
+                });
+            }
         });
 }
 
@@ -296,27 +627,29 @@ fn draw_mp_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .color(Color32::from_rgb(156, 172, 196)),
             );
             ui.add_space(6.0);
+            SmartParam::new(
+                "ns_cfd_vel",
+                lang.pick("3D 입구 풍속", "3D Inlet Velocity"),
+                &mut state.cae.cfd3d_cfg.inlet_velocity_m_s,
+                0.0..=15.0,
+                0.2,
+                2.2,
+            )
+            .unit(" m/s", UnitDomain::VelocityMs)
+            .safe_zone(5.5, 10.0)
+            .presets(&[
+                PresetChip::new(lang.pick("0 자연대류", "0 Natural"), 0.0),
+                PresetChip::new(lang.pick("1.5 저소음", "1.5 Quiet"), 1.5),
+                PresetChip::new(lang.pick("3.5 표준팬", "3.5 Std"), 3.5),
+                PresetChip::new(lang.pick("7.5 서버팬", "7.5 Server"), 7.5),
+            ])
+            .show(ui, lang);
             ui.horizontal_wrapped(|ui| {
-                ui.label(lang.pick("입구 풍속 [m/s]:", "Inlet Vel [m/s]:"));
-                ui.add(
-                    egui::DragValue::new(&mut state.cae.cfd3d_cfg.inlet_velocity_m_s)
-                        .range(0.0..=15.0)
-                        .speed(0.1)
-                        .suffix(" m/s"),
-                );
                 ui.checkbox(
                     &mut state.cae.cfd3d_cfg.enable_buoyancy,
                     lang.pick("Boussinesq 부력", "Buoyancy"),
                 );
-                if ui
-                    .small_button(lang.pick("자연대류 (0 m/s)", "Natural (0 m/s)"))
-                    .clicked()
-                {
-                    state.cae.cfd3d_cfg.inlet_velocity_m_s = 0.0;
-                    state.cae.cfd3d_cfg.enable_buoyancy = true;
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
+                ui.separator();
                 ui.label(lang.pick("축:", "Axis:"));
                 for (ax, lbl) in [
                     (CfdFlowAxis::PosX, "+X"),
@@ -661,24 +994,55 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .size(13.5)
                 .color(Color32::from_rgb(52, 211, 153)),
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.pick("발열 [W]:", "Heat [W]:"));
-                ui.add(egui::DragValue::new(&mut state.cae.pareto_cfg.heat_load_w).range(10.0..=500.0));
-                ui.label(lang.pick("목표 Tmax [°C]:", "Limit [°C]:"));
-                ui.add(egui::DragValue::new(&mut state.cae.pareto_cfg.max_temp_limit_c).range(40.0..=150.0));
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(lang.pick("▶ 파레토 탐색", "▶ Run NSGA-II"))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(16, 128, 86)),
+            SmartParam::new(
+                "pareto_heat_w",
+                lang.pick("설계 발열량", "Design Heat Load"),
+                &mut state.cae.pareto_cfg.heat_load_w,
+                10.0..=500.0,
+                5.0,
+                95.0,
+            )
+            .unit(" W", UnitDomain::PowerW)
+            .safe_zone(125.0, 260.0)
+            .presets(&[
+                PresetChip::new("35W", 35.0),
+                PresetChip::new("65W", 65.0),
+                PresetChip::new("125W", 125.0),
+                PresetChip::new("250W", 250.0),
+            ])
+            .show(ui, lang);
+            SmartParam::new(
+                "pareto_tmax_c",
+                lang.pick("목표 최고온도 상한", "Target Max Temp Limit"),
+                &mut state.cae.pareto_cfg.max_temp_limit_c,
+                40.0..=150.0,
+                1.0,
+                78.0,
+            )
+            .unit(" °C", UnitDomain::TempC)
+            .safe_zone(78.0, 95.0)
+            .presets(&[
+                PresetChip::new("65°C", 65.0),
+                PresetChip::new("75°C", 75.0),
+                PresetChip::new("85°C", 85.0),
+            ])
+            .show(ui, lang);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(lang.pick(
+                            "▶ 다목적 NSGA-II 파레토 탐색 실행",
+                            "▶ Run NSGA-II Pareto Search",
+                        ))
+                        .strong()
+                        .color(Color32::WHITE),
                     )
-                    .clicked()
-                {
-                    state.cae.pareto_result = Some(run_pareto_optimization(&state.cae.pareto_cfg));
-                }
-            });
+                    .fill(Color32::from_rgb(16, 128, 86)),
+                )
+                .clicked()
+            {
+                state.cae.pareto_result = Some(run_pareto_optimization(&state.cae.pareto_cfg));
+            }
             if let Some(ref pr) = state.cae.pareto_result.clone() {
                 let k = &pr.knee_design;
                 ui.add_space(4.0);
@@ -701,16 +1065,34 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .small_button(lang.pick(
-                            "★ 균형 최적안을 방열판 파라미터에 적용",
-                            "★ Apply Knee Design",
+                            "★ 균형 최적안을 3D 방열판에 즉시 적용",
+                            "★ Apply Knee Design to 3D",
                         ))
                         .clicked()
                     {
+                        if let Some(ref sol) = state.solution_3d {
+                            if state.cae.baseline_solution.is_none() {
+                                state.cae.baseline_solution = Some(sol.clone());
+                                state.cae.baseline_label =
+                                    format!("Base A ({:.1}°C)", sol.t_max_k - 273.15);
+                            }
+                        }
+                        state.push_undo_snapshot();
                         state.heatsink_params = pareto_to_heatsink_params(&state.cae.pareto_cfg, k);
+                        state.active_preset_3d =
+                            kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
+                        state.scene_3d = kthermo_core::mesh3d::ThermalScene3D::from_heatsink(
+                            &state.heatsink_params,
+                        );
+                        state.scene_3d.cfd.enabled = true;
+                        state.scene_3d.cfd.inlet_velocity_m_s = k.air_velocity_m_s;
+                        let (mn, mx) = state.scene_3d.bounds();
+                        state.camera.fit_bounds(mn, mx);
+                        state.run_3d_solver();
                         state.status_toast = lang
                             .pick(
-                                "파레토 최적 방열판 설계안을 적용했습니다!",
-                                "Applied Pareto knee design to heatsink parameters!",
+                                "파레토 최적 방열판 설계안을 3D 모델에 적용하고 재해석했습니다!",
+                                "Applied Pareto knee design to 3D heatsink and solved!",
                             )
                             .into();
                     }
@@ -766,21 +1148,35 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .size(13.5)
                 .color(Color32::from_rgb(251, 146, 60)),
             );
+            let mut vf_pct = (state.cae.topo_cfg.volume_fraction * 100.0).round();
+            if SmartParam::new(
+                "simp_vol_pct",
+                lang.pick("목표 소재 체적률", "Target Volume Fraction"),
+                &mut vf_pct,
+                18.0..=65.0,
+                2.0,
+                38.0,
+            )
+            .unit(" %", UnitDomain::Percent)
+            .decimals(0)
+            .presets(&[
+                PresetChip::new(lang.pick("25% 초경량", "25% Light"), 25.0),
+                PresetChip::new(lang.pick("38% 표준", "38% Std"), 38.0),
+                PresetChip::new(lang.pick("50% 고강성", "50% Dense"), 50.0),
+            ])
+            .show(ui, lang)
+            .any()
+            {
+                state.cae.topo_cfg.volume_fraction = (vf_pct / 100.0).clamp(0.18, 0.65);
+            }
             ui.horizontal_wrapped(|ui| {
-                ui.label(lang.pick("체적 제약:", "Vol Frac:"));
-                let mut vf_pct = (state.cae.topo_cfg.volume_fraction * 100.0).round();
-                if ui
-                    .add(egui::DragValue::new(&mut vf_pct).range(18.0..=65.0).suffix("%"))
-                    .changed()
-                {
-                    state.cae.topo_cfg.volume_fraction = vf_pct / 100.0;
-                }
-                ui.label(lang.pick("반복:", "Iters:"));
+                ui.label(lang.pick("반복 횟수:", "Iterations:"));
                 ui.add(egui::DragValue::new(&mut state.cae.topo_cfg.iterations).range(8..=24));
                 if ui
                     .add(
                         egui::Button::new(
                             RichText::new(lang.pick("▶ SIMP 위상최적화 실행", "▶ Run 3D SIMP"))
+                                .strong()
                                 .color(Color32::WHITE),
                         )
                         .fill(Color32::from_rgb(217, 119, 6)),
@@ -885,29 +1281,54 @@ fn draw_opt_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .size(13.5)
                 .color(Color32::from_rgb(96, 165, 250)),
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(lang.pick("샘플 수:", "Samples:"));
-                ui.add(egui::DragValue::new(&mut state.cae.uq_cfg.n_samples).range(100..=3000).speed(50));
-                ui.label(lang.pick("허용상한 [°C]:", "Spec Max [°C]:"));
-                ui.add(egui::DragValue::new(&mut state.cae.uq_cfg.target_max_temp_c).range(40.0..=150.0));
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(lang.pick("▶ UQ 공차 해석", "▶ Run Monte Carlo UQ"))
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(37, 99, 235)),
+            SmartUsizeParam::new(
+                "uq_samples",
+                lang.pick("몬테카를로 샘플 수", "Monte Carlo Samples"),
+                &mut state.cae.uq_cfg.n_samples,
+                100..=3000,
+                100,
+                1000,
+            )
+            .presets(&[("500", 500), ("1000", 1000), ("2500", 2500)])
+            .show(ui, lang);
+            SmartParam::new(
+                "uq_target_t",
+                lang.pick("허용 최고온도 규격 상한", "Spec Upper Temp Limit"),
+                &mut state.cae.uq_cfg.target_max_temp_c,
+                40.0..=150.0,
+                1.0,
+                85.0,
+            )
+            .unit(" °C", UnitDomain::TempC)
+            .safe_zone(85.0, 105.0)
+            .presets(&[
+                PresetChip::new("75°C", 75.0),
+                PresetChip::new("85°C", 85.0),
+                PresetChip::new("100°C", 100.0),
+            ])
+            .show(ui, lang);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(lang.pick(
+                            "▶ 몬테카를로 UQ 3σ 공차 해석 실행",
+                            "▶ Run Monte Carlo 3σ UQ",
+                        ))
+                        .strong()
+                        .color(Color32::WHITE),
                     )
-                    .clicked()
-                {
-                    if let Some(ref sol) = state.solution_3d {
-                        state.cae.uq_cfg.nominal_power_w = sol.total_heat_in_w.max(5.0);
-                        state.cae.uq_cfg.nominal_r_theta_k_w = sol.r_theta_ja_k_w.unwrap_or(0.58).max(0.08);
-                        state.cae.uq_cfg.nominal_t_amb_c = state.scene_3d.t_ambient_k - 273.15;
-                    }
-                    state.cae.uq_result = Some(run_monte_carlo_uq(&state.cae.uq_cfg));
+                    .fill(Color32::from_rgb(37, 99, 235)),
+                )
+                .clicked()
+            {
+                if let Some(ref sol) = state.solution_3d {
+                    state.cae.uq_cfg.nominal_power_w = sol.total_heat_in_w.max(5.0);
+                    state.cae.uq_cfg.nominal_r_theta_k_w =
+                        sol.r_theta_ja_k_w.unwrap_or(0.58).max(0.08);
+                    state.cae.uq_cfg.nominal_t_amb_c = state.scene_3d.t_ambient_k - 273.15;
                 }
-            });
+                state.cae.uq_result = Some(run_monte_carlo_uq(&state.cae.uq_cfg));
+            }
             if let Some(ref uq) = state.cae.uq_result {
                 ui.add_space(6.0);
                 ui.label(

@@ -208,6 +208,19 @@ impl OrbitCamera {
         let dir = (far_w - near_w).normalize_or_zero();
         (self.eye(), dir)
     }
+
+    /// Projects a 3D world-space point `[x, y, z]` to normalized screen coordinates `(nx, ny)` in `0.0..=1.0`.
+    pub fn project_to_screen(&self, aspect: f32, world_pos: [f32; 3]) -> Option<(f32, f32)> {
+        let clip =
+            self.view_proj(aspect) * Vec4::new(world_pos[0], world_pos[1], world_pos[2], 1.0);
+        if clip.w <= 1e-5 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        let nx = (ndc.x * 0.5 + 0.5).clamp(0.0, 1.0);
+        let ny = (0.5 - ndc.y * 0.5).clamp(0.0, 1.0);
+        Some((nx, ny))
+    }
 }
 
 /// Interactive 3D surface ray-pick reading at the exact clicked triangle point.
@@ -346,11 +359,39 @@ pub fn pick_body_face(
     ny: f32,
     scene: &kthermo_core::mesh3d::ThermalScene3D,
 ) -> Option<PickedBodyFace> {
+    pick_body_face_ex(camera, aspect, nx, ny, scene, &[], SliceAxis::None, 1.0)
+}
+
+/// Visibility- and clip-plane-aware 3D body & face picker for interactive in-viewport part manipulation.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_body_face_ex(
+    camera: &OrbitCamera,
+    aspect: f32,
+    nx: f32,
+    ny: f32,
+    scene: &kthermo_core::mesh3d::ThermalScene3D,
+    hidden_bodies: &[bool],
+    slice_axis: SliceAxis,
+    slice_frac: f32,
+) -> Option<PickedBodyFace> {
     let (ray_o, ray_d) = camera.screen_ray(aspect, nx, ny);
+    let (mn, mx) = scene.bounds();
+    let clip_test = |pos: Vec3| -> bool {
+        match slice_axis {
+            SliceAxis::None => false,
+            SliceAxis::X => pos.x > mn[0] + slice_frac.clamp(0.02, 1.0) * (mx[0] - mn[0]),
+            SliceAxis::Y => pos.y > mn[1] + slice_frac.clamp(0.02, 1.0) * (mx[1] - mn[1]),
+            SliceAxis::Z => pos.z > mn[2] + slice_frac.clamp(0.02, 1.0) * (mx[2] - mn[2]),
+        }
+    };
+
     let mut best_t = f32::INFINITY;
     let mut best: Option<PickedBodyFace> = None;
 
     for (bi, body) in scene.bodies.iter().enumerate() {
+        if hidden_bodies.get(bi).copied().unwrap_or(false) {
+            continue;
+        }
         let mesh = &body.mesh;
         for &[i0, i1, i2] in &mesh.indices {
             let (Some(&p0), Some(&p1), Some(&p2)) = (
@@ -383,6 +424,10 @@ pub fn pick_body_face(
             }
             let t = e2.dot(qvec) * inv_det;
             if t > 1e-5 && t < best_t {
+                let hit_pos = ray_o + ray_d * t;
+                if clip_test(hit_pos) {
+                    continue;
+                }
                 best_t = t;
                 let n = e1.cross(e2).normalize_or_zero();
                 let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
@@ -407,7 +452,7 @@ pub fn pick_body_face(
                     body_idx: bi,
                     body_name: body.name.clone(),
                     face_side,
-                    pos_m: (ray_o + ray_d * t).to_array(),
+                    pos_m: hit_pos.to_array(),
                 });
             }
         }
@@ -814,10 +859,32 @@ impl OffscreenViewport {
         if rw == self.width && rh == self.height {
             return;
         }
-        if let Some(id) = self.egui_tex_id.take() {
-            egui_renderer.free_texture(&id);
+        let existing_id = self.egui_tex_id;
+        let mut next = Self::new(device, None, rw, rh);
+        if let Some(id) = existing_id {
+            let sampled_view = next.color_tex.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(Self::SAMPLED_FORMAT),
+                ..Default::default()
+            });
+            egui_renderer.update_egui_texture_from_wgpu_texture(
+                device,
+                &sampled_view,
+                wgpu::FilterMode::Linear,
+                id,
+            );
+            next.egui_tex_id = Some(id);
+        } else {
+            let sampled_view = next.color_tex.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(Self::SAMPLED_FORMAT),
+                ..Default::default()
+            });
+            next.egui_tex_id = Some(egui_renderer.register_native_texture(
+                device,
+                &sampled_view,
+                wgpu::FilterMode::Linear,
+            ));
         }
-        *self = Self::new(device, Some(egui_renderer), rw, rh);
+        *self = next;
     }
 
     /// Reads the rendered `Rgba8UnormSrgb` viewport texture back from GPU into PNG bytes.
