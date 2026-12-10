@@ -5,6 +5,22 @@
 
 ---
 
+## 스크린샷 미리보기 / Screenshots (`v1.2.0`)
+
+![KThermo Feature Graphic](screenshots/store_assets/feature_graphic_1024x500.png)
+
+| 데스크톱 3D CFD · X-Ray · 부품 직접 조작 | 데스크톱 원클릭 CAE 마법사 · 파레토 · SIMP |
+| :---: | :---: |
+| ![Desktop 3D CFD & Direct Manipulation](screenshots/tablet/02_desktop_cfd_xray.png) | ![Desktop Guided CAE Wizard](screenshots/tablet/05_desktop_pareto_uq_topo.png) |
+
+| 모바일 3D CFD 유선 & X-Ray | 모바일 화이트박스 자동 역설계 | 모바일 원클릭 CAE 마법사 |
+| :---: | :---: | :---: |
+| ![Mobile 3D CFD](screenshots/phone/02_3d_cfd_streamlines.png) | ![Mobile White-Box Auto-Tune](screenshots/phone/06_mobile_touch_workflow.png) | ![Mobile CAE Wizard](screenshots/phone/04_cae_optimization.png) |
+
+> 전체 스토어 등록용 고해상도 스크린샷(`1920×1080` 태블릿·데스크톱 6종 / `1080×1920` 스마트폰 6종)은 [`screenshots/`](screenshots/README.md) 폴더에서 확인할 수 있습니다.
+
+---
+
 ## 주요 기능 / Key Features
 
 ### 1. 3D 열전달·유동 FVM/FEA 솔버 (`kthermo-core::solver3d`, `cfd_channel`, `report`)
