@@ -101,47 +101,56 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $verBase = ($ver -split '-')[0]
+          $ver4 = "$verBase.0"
+          Write-Host "Packaging KThermo $ver ($ver4) for Windows x86_64"
+
           New-Item -ItemType Directory -Force -Path dist/kthermo-${{ matrix.label }} | Out-Null
           Copy-Item target/${{ matrix.target }}/release/kthermo.exe dist/kthermo-${{ matrix.label }}/
           Copy-Item target/${{ matrix.target }}/release/kthermo-mcp.exe dist/kthermo-${{ matrix.label }}/
           Copy-Item target/${{ matrix.target }}/release/kthermo-cli.exe dist/kthermo-${{ matrix.label }}/
+          Copy-Item assets/kthermo.ico dist/kthermo-${{ matrix.label }}/
           Copy-Item README.md, THIRD_PARTY.md, LICENSE-MIT, LICENSE-APACHE dist/kthermo-${{ matrix.label }}/
-          Compress-Archive -Path dist/kthermo-${{ matrix.label }}/* -DestinationPath dist/kthermo-${{ matrix.label }}.zip
-          if (Get-Command makensis -ErrorAction SilentlyContinue) {
-            @'
-          !include "MUI2.nsh"
-          Name "KThermo"
-          OutFile "dist\kthermo-windows-x86_64-setup.exe"
-          InstallDir "$LOCALAPPDATA\Programs\KThermo"
-          RequestExecutionLevel user
-          !insertmacro MUI_PAGE_DIRECTORY
-          !insertmacro MUI_PAGE_INSTFILES
-          !insertmacro MUI_LANGUAGE "English"
-          Section "Install"
-            SetOutPath "$INSTDIR"
-            File "dist\kthermo-windows-x86_64\kthermo.exe"
-            File "dist\kthermo-windows-x86_64\kthermo-mcp.exe"
-            File "dist\kthermo-windows-x86_64\kthermo-cli.exe"
-            File "dist\kthermo-windows-x86_64\README.md"
-            File "dist\kthermo-windows-x86_64\LICENSE-MIT"
-            CreateDirectory "$SMPROGRAMS\KThermo"
-            CreateShortCut "$SMPROGRAMS\KThermo\KThermo.lnk" "$INSTDIR\kthermo.exe"
-            WriteUninstaller "$INSTDIR\Uninstall.exe"
-          SectionEnd
-          Section "Uninstall"
-            Delete "$SMPROGRAMS\KThermo\KThermo.lnk"
-            RMDir "$SMPROGRAMS\KThermo"
-            Delete "$INSTDIR\kthermo.exe"
-            Delete "$INSTDIR\kthermo-mcp.exe"
-            Delete "$INSTDIR\kthermo-cli.exe"
-            Delete "$INSTDIR\README.md"
-            Delete "$INSTDIR\LICENSE-MIT"
-            Delete "$INSTDIR\Uninstall.exe"
-            RMDir "$INSTDIR"
-          SectionEnd
-          '@ | Set-Content -Encoding UTF8 kthermo_installer.nsi
-            makensis kthermo_installer.nsi
+          Compress-Archive -Force -Path dist/kthermo-${{ matrix.label }}/* -DestinationPath dist/kthermo-${{ matrix.label }}.zip
+
+          # Locate or install NSIS (makensis.exe) so kthermo-windows-x86_64-setup.exe is always produced
+          $makensis = $null
+          $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+          if ($cmd) { $makensis = $cmd.Source }
+          if (-not $makensis) {
+            foreach ($cand in @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe"
+            )) {
+              if (Test-Path $cand) { $makensis = $cand; break }
+            }
           }
+          if (-not $makensis) {
+            Write-Host "NSIS not preinstalled — installing via Chocolatey..."
+            choco install nsis --no-progress -y
+            foreach ($cand in @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe"
+            )) {
+              if (Test-Path $cand) { $makensis = $cand; break }
+            }
+            if (-not $makensis) {
+              $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+              if ($cmd) { $makensis = $cmd.Source }
+            }
+          }
+          if (-not $makensis) {
+            throw "ERROR: makensis.exe could not be found or installed!"
+          }
+          Write-Host "Using NSIS compiler: $makensis"
+
+          & $makensis /V3 "/DAPP_VERSION=$ver" "/DAPP_VERSION_4=$ver4" packaging/windows/kthermo_installer.nsi
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\kthermo-windows-x86_64-setup.exe")) {
+            throw "ERROR: NSIS failed to produce dist\kthermo-windows-x86_64-setup.exe"
+          }
+          Get-Item "dist\kthermo-windows-x86_64-setup.exe" | Format-List Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
