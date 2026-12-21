@@ -9,6 +9,7 @@ pub mod renderer3d;
 pub mod smart_controls;
 pub mod ui;
 pub mod ui_commercial;
+pub mod ui_guided;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -203,9 +204,15 @@ impl Default for KThermoApp {
 
 impl KThermoApp {
     pub fn new() -> Self {
+        let state = AppState {
+            autosave_enabled: true,
+            has_autosave: kthermo_core::project::autosave_path().exists(),
+            recent_projects: kthermo_core::project::load_recent_projects(),
+            ..Default::default()
+        };
         Self {
             egui_ctx: egui::Context::default(),
-            state: AppState::default(),
+            state,
             gpu: None,
             bridge: None,
             fonts_installed: false,
@@ -495,6 +502,7 @@ impl KThermoApp {
                     png_b64.as_deref(),
                 ) {
                     Ok(()) => {
+                        self.state.last_exported_path = Some(report_path.clone());
                         self.state.status_toast = format!(
                             "HTML 엔지니어링 보고서 저장 완료: {}",
                             report_path.display()
@@ -741,6 +749,10 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     {
         state.tab = tab;
         state.update_modal_open = false;
+        state.home_launcher_open = false;
+        state.cad_import_wizard = None;
+        state.active_help_topic = None;
+        state.assistant_open = false;
         state.xray_mode = false;
         state.cae.topo_preview_active = false;
         state.cae.show_isosurface = false;

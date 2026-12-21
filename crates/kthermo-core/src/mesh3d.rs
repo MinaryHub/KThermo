@@ -433,14 +433,22 @@ pub enum ThermalPreset3D {
     InsulatedSteamPipe,
     MultiChipPcb,
     JetEngineTurbineBlade,
+    SealedChargerAdapter,
+    HighPowerLedLamp,
+    LaptopHeatpipeCooler,
+    MotorDriverEnclosure,
 }
 
 impl ThermalPreset3D {
-    pub const ALL: [ThermalPreset3D; 5] = [
+    pub const ALL: [ThermalPreset3D; 9] = [
         Self::CpuFinnedHeatsink,
+        Self::SealedChargerAdapter,
+        Self::HighPowerLedLamp,
+        Self::LaptopHeatpipeCooler,
+        Self::MotorDriverEnclosure,
         Self::BatteryPackCooling,
-        Self::InsulatedSteamPipe,
         Self::MultiChipPcb,
+        Self::InsulatedSteamPipe,
         Self::JetEngineTurbineBlade,
     ];
 
@@ -453,6 +461,10 @@ impl ThermalPreset3D {
             Self::JetEngineTurbineBlade => {
                 "제트엔진 고압 터빈 블레이드 (Inconel 718 + TBC + 내부 공랭)"
             }
+            Self::SealedChargerAdapter => "고속 충전기 · 밀폐 플라스틱 어댑터 (25W 자연대류)",
+            Self::HighPowerLedLamp => "고출력 LED 조명 방열 모듈 (45W)",
+            Self::LaptopHeatpipeCooler => "노트북 · 미니PC 히트파이프 쿨러 (45W)",
+            Self::MotorDriverEnclosure => "모터 드라이버 · 산업용 제어함 (60W)",
         }
     }
 
@@ -463,6 +475,78 @@ impl ThermalPreset3D {
             Self::InsulatedSteamPipe => "Insulated High-Temp Steam Pipe",
             Self::MultiChipPcb => "Multi-Chip FR-4 PCB (SoC + VRM)",
             Self::JetEngineTurbineBlade => "Jet Engine HPT Turbine Blade (Inconel 718 + YSZ TBC)",
+            Self::SealedChargerAdapter => "Sealed GaN Fast Charger / Plastic Adapter (25W)",
+            Self::HighPowerLedLamp => "High-Power LED Floodlight Heatsink Module (45W)",
+            Self::LaptopHeatpipeCooler => "Laptop / Mini-PC Heat-Pipe Cooler (45W)",
+            Self::MotorDriverEnclosure => "Motor Driver Industrial Enclosure (60W)",
+        }
+    }
+
+    pub fn default_target_temp_c(self) -> f64 {
+        match self {
+            Self::JetEngineTurbineBlade => 1120.0,
+            Self::BatteryPackCooling => 42.0,
+            Self::InsulatedSteamPipe => 220.0,
+            Self::SealedChargerAdapter => 75.0,
+            Self::HighPowerLedLamp => 80.0,
+            Self::LaptopHeatpipeCooler => 82.0,
+            Self::MotorDriverEnclosure => 85.0,
+            Self::MultiChipPcb => 85.0,
+            Self::CpuFinnedHeatsink => 75.0,
+        }
+    }
+
+    pub fn summary_ko(self) -> &'static str {
+        match self {
+            Self::CpuFinnedHeatsink => "데스크톱 CPU와 알루미늄 핀 방열판의 표준 공랭 시뮬레이션",
+            Self::SealedChargerAdapter => {
+                "팬 없는 밀폐형 GaN 충전기·어댑터 내부 발열과 외장 표면 온도 점검"
+            }
+            Self::HighPowerLedLamp => "야외·산업용 고출력 LED 기판 및 방사형 방열판 냉각 설계",
+            Self::LaptopHeatpipeCooler => {
+                "얇은 노트북·미니PC용 구리 히트파이프 + 알루미늄 핀 방열 성능 확인"
+            }
+            Self::MotorDriverEnclosure => {
+                "밀폐/반밀폐 금속 제어함 내부 드라이버 칩과 외함 방열 분석"
+            }
+            Self::BatteryPackCooling => {
+                "원통형 리튬이온 셀 급속충전 핫스팟 및 수냉 플레이트 온도 편차 검증"
+            }
+            Self::MultiChipPcb => "SoC·전원부(VRM)·기판(PCB) 다중 발열원 상호 열간섭 분석",
+            Self::InsulatedSteamPipe => {
+                "고온 배관 단열재 두께에 따른 외부 화상 방지 및 열손실 검증"
+            }
+            Self::JetEngineTurbineBlade => {
+                "고온 가스터빈 블레이드 열차폐 코팅(TBC) 및 내부 공랭 해석"
+            }
+        }
+    }
+
+    pub fn summary_en(self) -> &'static str {
+        match self {
+            Self::CpuFinnedHeatsink => {
+                "Standard desktop CPU with aluminum finned air-cooled heatsink"
+            }
+            Self::SealedChargerAdapter => {
+                "Fanless sealed GaN charger internal & plastic housing touch temp"
+            }
+            Self::HighPowerLedLamp => {
+                "Outdoor high-power LED board and aluminum heatsink cooling check"
+            }
+            Self::LaptopHeatpipeCooler => {
+                "Slim laptop/mini-PC copper heat-pipe and remote fin cooling"
+            }
+            Self::MotorDriverEnclosure => {
+                "Industrial motor driver power module inside aluminum enclosure"
+            }
+            Self::BatteryPackCooling => {
+                "EV cylindrical cell hotspot and liquid cold-plate uniformity"
+            }
+            Self::MultiChipPcb => "Multi-source SoC, VRM & multi-layer PCB thermal crosstalk",
+            Self::InsulatedSteamPipe => {
+                "Steam pipe mineral-wool insulation thickness & surface safety"
+            }
+            Self::JetEngineTurbineBlade => "Aero HPT blade TBC ceramic coating & bleed-air cooling",
         }
     }
 }
@@ -704,6 +788,10 @@ impl ThermalScene3D {
             ThermalPreset3D::InsulatedSteamPipe => Self::insulated_pipe_scene(),
             ThermalPreset3D::MultiChipPcb => Self::multichip_pcb_scene(),
             ThermalPreset3D::JetEngineTurbineBlade => Self::jet_turbine_blade_scene(),
+            ThermalPreset3D::SealedChargerAdapter => Self::sealed_charger_scene(),
+            ThermalPreset3D::HighPowerLedLamp => Self::led_lamp_scene(),
+            ThermalPreset3D::LaptopHeatpipeCooler => Self::laptop_heatpipe_scene(),
+            ThermalPreset3D::MotorDriverEnclosure => Self::motor_driver_scene(),
         }
     }
 
@@ -1333,6 +1421,654 @@ impl ThermalScene3D {
                 },
             ],
             criteria: EngineeringCriteria::default(),
+        }
+    }
+
+    /// Sealed Fanless GaN Fast Charger / Plastic Adapter (25 W):
+    /// Models internal heat spreading from a SiC/GaN power IC and transformer
+    /// through a thermal pad to a sealed ABS plastic enclosure for touch-safety evaluation.
+    pub fn sealed_charger_scene() -> Self {
+        let mut bodies = vec![
+            BodyPart {
+                name: "Case_Bottom_ABS".into(),
+                material: SolidMaterialId::AbsPlastic,
+                mesh: TriMesh::box_solid([-0.034, -0.024, 0.0], [0.034, 0.024, 0.0025]),
+                shape: VolumeShape::Box {
+                    min: [-0.034, -0.024, 0.0],
+                    max: [0.034, 0.024, 0.0025],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Case_Top_ABS".into(),
+                material: SolidMaterialId::AbsPlastic,
+                mesh: TriMesh::box_solid([-0.034, -0.024, 0.0275], [0.034, 0.024, 0.030]),
+                shape: VolumeShape::Box {
+                    min: [-0.034, -0.024, 0.0275],
+                    max: [0.034, 0.024, 0.030],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Case_Wall_Left_ABS".into(),
+                material: SolidMaterialId::AbsPlastic,
+                mesh: TriMesh::box_solid([-0.034, -0.024, 0.0025], [-0.0315, 0.024, 0.0275]),
+                shape: VolumeShape::Box {
+                    min: [-0.034, -0.024, 0.0025],
+                    max: [-0.0315, 0.024, 0.0275],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Case_Wall_Right_ABS".into(),
+                material: SolidMaterialId::AbsPlastic,
+                mesh: TriMesh::box_solid([0.0315, -0.024, 0.0025], [0.034, 0.024, 0.0275]),
+                shape: VolumeShape::Box {
+                    min: [0.0315, -0.024, 0.0025],
+                    max: [0.034, 0.024, 0.0275],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Case_Wall_Front_ABS".into(),
+                material: SolidMaterialId::AbsPlastic,
+                mesh: TriMesh::box_solid([-0.0315, -0.024, 0.0025], [0.0315, -0.0215, 0.0275]),
+                shape: VolumeShape::Box {
+                    min: [-0.0315, -0.024, 0.0025],
+                    max: [0.0315, -0.0215, 0.0275],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Case_Wall_Back_ABS".into(),
+                material: SolidMaterialId::AbsPlastic,
+                mesh: TriMesh::box_solid([-0.0315, 0.0215, 0.0025], [0.0315, 0.024, 0.0275]),
+                shape: VolumeShape::Box {
+                    min: [-0.0315, 0.0215, 0.0025],
+                    max: [0.0315, 0.024, 0.0275],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "TIM_Bottom_Potting".into(),
+                material: SolidMaterialId::ThermalPasteTim,
+                mesh: TriMesh::box_solid([-0.030, -0.020, 0.0025], [0.030, 0.020, 0.0055]),
+                shape: VolumeShape::Box {
+                    min: [-0.030, -0.020, 0.0025],
+                    max: [0.030, 0.020, 0.0055],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Main_PCB".into(),
+                material: SolidMaterialId::PcbMultiLayerCu,
+                mesh: TriMesh::box_solid([-0.030, -0.020, 0.0055], [0.030, 0.020, 0.0075]),
+                shape: VolumeShape::Box {
+                    min: [-0.030, -0.020, 0.0055],
+                    max: [0.030, 0.020, 0.0075],
+                },
+                heat_power_w: 2.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "GaN_Power_IC".into(),
+                material: SolidMaterialId::SiliconCarbide,
+                mesh: TriMesh::box_solid([-0.018, -0.008, 0.0075], [-0.006, 0.004, 0.011]),
+                shape: VolumeShape::Box {
+                    min: [-0.018, -0.008, 0.0075],
+                    max: [-0.006, 0.004, 0.011],
+                },
+                heat_power_w: 14.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Transformer_Core".into(),
+                material: SolidMaterialId::AluminaCeramic,
+                mesh: TriMesh::box_solid([0.003, -0.012, 0.0075], [0.023, 0.012, 0.0225]),
+                shape: VolumeShape::Box {
+                    min: [0.003, -0.012, 0.0075],
+                    max: [0.023, 0.012, 0.0225],
+                },
+                heat_power_w: 9.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "TIM_Top_Pad".into(),
+                material: SolidMaterialId::ThermalPasteTim,
+                mesh: TriMesh::box_solid([-0.020, -0.013, 0.0225], [0.024, 0.013, 0.0275]),
+                shape: VolumeShape::Box {
+                    min: [-0.020, -0.013, 0.0225],
+                    max: [0.024, 0.013, 0.0275],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "TIM_GaN_Bridge".into(),
+                material: SolidMaterialId::ThermalPasteTim,
+                mesh: TriMesh::box_solid([-0.020, -0.010, 0.011], [-0.004, 0.006, 0.0225]),
+                shape: VolumeShape::Box {
+                    min: [-0.020, -0.010, 0.011],
+                    max: [-0.004, 0.006, 0.0225],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+        ];
+        // Add aluminum internal spreader plate just beneath top TIM for realistic heat distribution
+        bodies.push(BodyPart {
+            name: "Internal_Spreader_Al".into(),
+            material: SolidMaterialId::Aluminum6063,
+            mesh: TriMesh::box_solid([-0.028, -0.018, 0.0255], [0.028, 0.018, 0.0275]),
+            shape: VolumeShape::Box {
+                min: [-0.028, -0.018, 0.0255],
+                max: [0.028, 0.018, 0.0275],
+            },
+            heat_power_w: 0.0,
+            fixed_temperature_k: None,
+            custom_material: None,
+            load_profile: HeatLoadProfile::Constant,
+        });
+
+        Self {
+            title: "Sealed GaN Fast Charger Adapter (25W)".into(),
+            bodies,
+            t_ambient_k: 298.15,
+            h_conv_w_m2_k: 12.0,
+            enable_radiation: true,
+            insulate_bottom: false,
+            grid_resolution: 32,
+            transient_duration_s: 0.0,
+            transient_dt_s: 5.0,
+            initial_temperature_k: 298.15,
+            default_contact_resistance_m2_k_w: 4.0e-5,
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: 298.15,
+                axis: crate::cfd_channel::CfdFlowAxis::PosX,
+                ..Default::default()
+            },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_GaN_IC".into(),
+                    pos_m: [-0.012, -0.002, 0.009],
+                },
+                ThermalProbe {
+                    name: "TC2_Transformer".into(),
+                    pos_m: [0.013, 0.0, 0.015],
+                },
+                ThermalProbe {
+                    name: "TC3_Case_Top".into(),
+                    pos_m: [0.0, 0.0, 0.029],
+                },
+            ],
+            criteria: EngineeringCriteria {
+                target_max_temp_c: Some(85.0),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// High-Power Outdoor LED Floodlight Heatsink Module (45 W):
+    /// Models a central LED array on an aluminum MCPCB bonded to a cylindrical finned heatsink.
+    pub fn led_lamp_scene() -> Self {
+        let mut bodies = vec![
+            BodyPart {
+                name: "LED_Array_Die".into(),
+                material: SolidMaterialId::SiliconDie,
+                mesh: TriMesh::box_solid([-0.018, -0.018, 0.0], [0.018, 0.018, 0.002]),
+                shape: VolumeShape::Box {
+                    min: [-0.018, -0.018, 0.0],
+                    max: [0.018, 0.018, 0.002],
+                },
+                heat_power_w: 45.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "MCPCB_Plate".into(),
+                material: SolidMaterialId::Aluminum6061,
+                mesh: TriMesh::box_solid([-0.044, -0.044, 0.002], [0.044, 0.044, 0.0045]),
+                shape: VolumeShape::Box {
+                    min: [-0.044, -0.044, 0.002],
+                    max: [0.044, 0.044, 0.0045],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "TIM_Grease".into(),
+                material: SolidMaterialId::ThermalPasteTim,
+                mesh: TriMesh::box_solid([-0.044, -0.044, 0.0045], [0.044, 0.044, 0.0055]),
+                shape: VolumeShape::Box {
+                    min: [-0.044, -0.044, 0.0045],
+                    max: [0.044, 0.044, 0.0055],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Heatsink_Base_Al".into(),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::cylinder_z([0.0, 0.0], 0.0055, 0.014, 0.0, 0.060, 28),
+                shape: VolumeShape::CylinderZ {
+                    center_xy: [0.0, 0.0],
+                    z0: 0.0055,
+                    z1: 0.014,
+                    r_inner: 0.0,
+                    r_outer: 0.060,
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+        ];
+
+        let fin_count = 7usize;
+        let fin_t = 0.004_f32;
+        for i in 0..fin_count {
+            let frac = i as f32 / (fin_count - 1) as f32;
+            let yc = -0.046 + frac * 0.092;
+            let half_x = (0.058_f32 * 0.058_f32 - yc * yc).max(0.0004).sqrt();
+            let mn = [-half_x, yc - fin_t * 0.5, 0.014];
+            let mx = [half_x, yc + fin_t * 0.5, 0.048];
+            bodies.push(BodyPart {
+                name: format!("Heatsink_Fin_{}", i + 1),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::box_solid(mn, mx),
+                shape: VolumeShape::Box { min: mn, max: mx },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            });
+        }
+
+        Self {
+            title: "High-Power LED Floodlight Heatsink (45W)".into(),
+            bodies,
+            t_ambient_k: 303.15, // 30 °C outdoor ambient
+            h_conv_w_m2_k: 18.0, // Outdoor natural/breeze convection
+            enable_radiation: true,
+            insulate_bottom: false,
+            grid_resolution: 32,
+            transient_duration_s: 0.0,
+            transient_dt_s: 5.0,
+            initial_temperature_k: 303.15,
+            default_contact_resistance_m2_k_w: 2.5e-5,
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: 303.15,
+                axis: crate::cfd_channel::CfdFlowAxis::PosX,
+                ..Default::default()
+            },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_LED_Junction".into(),
+                    pos_m: [0.0, 0.0, 0.001],
+                },
+                ThermalProbe {
+                    name: "TC2_MCPCB_Edge".into(),
+                    pos_m: [0.036, 0.0, 0.003],
+                },
+                ThermalProbe {
+                    name: "TC3_Fin_Tip".into(),
+                    pos_m: [0.0, 0.0, 0.045],
+                },
+            ],
+            criteria: EngineeringCriteria {
+                target_max_temp_c: Some(85.0),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Slim Laptop / Mini-PC Heat-Pipe Cooler (45 W):
+    /// Models an APU die coupled via a copper cold block and dual high-conductivity
+    /// copper heat pipes to a remote aluminum fin stack under blower airflow.
+    pub fn laptop_heatpipe_scene() -> Self {
+        let mut bodies = vec![
+            BodyPart {
+                name: "APU_Die".into(),
+                material: SolidMaterialId::SiliconDie,
+                mesh: TriMesh::box_solid([-0.042, -0.010, 0.0], [-0.022, 0.010, 0.0018]),
+                shape: VolumeShape::Box {
+                    min: [-0.042, -0.010, 0.0],
+                    max: [-0.022, 0.010, 0.0018],
+                },
+                heat_power_w: 45.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "TIM_Paste".into(),
+                material: SolidMaterialId::ThermalPasteTim,
+                mesh: TriMesh::box_solid([-0.042, -0.010, 0.0018], [-0.022, 0.010, 0.0028]),
+                shape: VolumeShape::Box {
+                    min: [-0.042, -0.010, 0.0018],
+                    max: [-0.022, 0.010, 0.0028],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Copper_Cold_Block".into(),
+                material: SolidMaterialId::CopperC10200,
+                mesh: TriMesh::box_solid([-0.052, -0.020, 0.0028], [-0.012, 0.020, 0.0068]),
+                shape: VolumeShape::Box {
+                    min: [-0.052, -0.020, 0.0028],
+                    max: [-0.012, 0.020, 0.0068],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "HeatPipe_Upper".into(),
+                material: SolidMaterialId::CopperHeatPipe,
+                mesh: TriMesh::box_solid([-0.046, 0.004, 0.0068], [0.064, 0.012, 0.0108]),
+                shape: VolumeShape::Box {
+                    min: [-0.046, 0.004, 0.0068],
+                    max: [0.064, 0.012, 0.0108],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "HeatPipe_Lower".into(),
+                material: SolidMaterialId::CopperHeatPipe,
+                mesh: TriMesh::box_solid([-0.046, -0.012, 0.0068], [0.064, -0.004, 0.0108]),
+                shape: VolumeShape::Box {
+                    min: [-0.046, -0.012, 0.0068],
+                    max: [0.064, -0.004, 0.0108],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+        ];
+
+        let fin_count = 9usize;
+        let fin_t = 0.0022_f32;
+        for i in 0..fin_count {
+            let frac = i as f32 / (fin_count - 1) as f32;
+            let yc = -0.022 + frac * 0.044;
+            let mn = [0.016, yc - fin_t * 0.5, 0.0025];
+            let mx = [0.066, yc + fin_t * 0.5, 0.0205];
+            bodies.push(BodyPart {
+                name: format!("Remote_Fin_{}", i + 1),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::box_solid(mn, mx),
+                shape: VolumeShape::Box { min: mn, max: mx },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            });
+        }
+
+        Self {
+            title: "Laptop / Mini-PC Heat-Pipe Cooler (45W)".into(),
+            bodies,
+            t_ambient_k: 298.15,
+            h_conv_w_m2_k: 65.0, // Slim blower airflow across remote fin stack
+            enable_radiation: false,
+            insulate_bottom: true,
+            grid_resolution: 34,
+            transient_duration_s: 0.0,
+            transient_dt_s: 2.0,
+            initial_temperature_k: 298.15,
+            default_contact_resistance_m2_k_w: 2.0e-5,
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: 298.15,
+                axis: crate::cfd_channel::CfdFlowAxis::PosX,
+                ..Default::default()
+            },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_APU_Die".into(),
+                    pos_m: [-0.032, 0.0, 0.001],
+                },
+                ThermalProbe {
+                    name: "TC2_HeatPipe_Mid".into(),
+                    pos_m: [0.005, 0.008, 0.0088],
+                },
+                ThermalProbe {
+                    name: "TC3_Fin_Exhaust".into(),
+                    pos_m: [0.056, 0.0, 0.012],
+                },
+            ],
+            criteria: EngineeringCriteria {
+                target_max_temp_c: Some(85.0),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Motor Driver Industrial Aluminum Enclosure (60 W):
+    /// Models dual SiC MOSFET banks bolted to a ribbed aluminum chassis housing with PCB.
+    pub fn motor_driver_scene() -> Self {
+        let mut bodies = vec![
+            BodyPart {
+                name: "Enclosure_Base_Al".into(),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::box_solid([-0.070, -0.048, 0.0], [0.070, 0.048, 0.006]),
+                shape: VolumeShape::Box {
+                    min: [-0.070, -0.048, 0.0],
+                    max: [0.070, 0.048, 0.006],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Enclosure_Wall_Left".into(),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::box_solid([-0.070, -0.048, 0.006], [-0.065, 0.048, 0.038]),
+                shape: VolumeShape::Box {
+                    min: [-0.070, -0.048, 0.006],
+                    max: [-0.065, 0.048, 0.038],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Enclosure_Wall_Right".into(),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::box_solid([0.065, -0.048, 0.006], [0.070, 0.048, 0.038]),
+                shape: VolumeShape::Box {
+                    min: [0.065, -0.048, 0.006],
+                    max: [0.070, 0.048, 0.038],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Enclosure_Top_Lid".into(),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::box_solid([-0.070, -0.048, 0.038], [0.070, 0.048, 0.042]),
+                shape: VolumeShape::Box {
+                    min: [-0.070, -0.048, 0.038],
+                    max: [0.070, 0.048, 0.042],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "Power_PCB".into(),
+                material: SolidMaterialId::PcbMultiLayerCu,
+                mesh: TriMesh::box_solid([-0.060, -0.038, 0.011], [0.060, 0.038, 0.0135]),
+                shape: VolumeShape::Box {
+                    min: [-0.060, -0.038, 0.011],
+                    max: [0.060, 0.038, 0.0135],
+                },
+                heat_power_w: 8.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "TIM_Mount_Pad_A".into(),
+                material: SolidMaterialId::ThermalPasteTim,
+                mesh: TriMesh::box_solid([-0.044, -0.018, 0.006], [-0.012, 0.018, 0.0075]),
+                shape: VolumeShape::Box {
+                    min: [-0.044, -0.018, 0.006],
+                    max: [-0.012, 0.018, 0.0075],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "MOSFET_Bank_A".into(),
+                material: SolidMaterialId::SiliconCarbide,
+                mesh: TriMesh::box_solid([-0.042, -0.015, 0.0075], [-0.014, 0.015, 0.011]),
+                shape: VolumeShape::Box {
+                    min: [-0.042, -0.015, 0.0075],
+                    max: [-0.014, 0.015, 0.011],
+                },
+                heat_power_w: 26.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "TIM_Mount_Pad_B".into(),
+                material: SolidMaterialId::ThermalPasteTim,
+                mesh: TriMesh::box_solid([0.012, -0.018, 0.006], [0.044, 0.018, 0.0075]),
+                shape: VolumeShape::Box {
+                    min: [0.012, -0.018, 0.006],
+                    max: [0.044, 0.018, 0.0075],
+                },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+            BodyPart {
+                name: "MOSFET_Bank_B".into(),
+                material: SolidMaterialId::SiliconCarbide,
+                mesh: TriMesh::box_solid([0.014, -0.015, 0.0075], [0.042, 0.015, 0.011]),
+                shape: VolumeShape::Box {
+                    min: [0.014, -0.015, 0.0075],
+                    max: [0.042, 0.015, 0.011],
+                },
+                heat_power_w: 26.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            },
+        ];
+
+        for i in 0..6 {
+            let yc = -0.040 + i as f32 * 0.016;
+            let mn = [-0.068, yc - 0.0022, 0.042];
+            let mx = [0.068, yc + 0.0022, 0.056];
+            bodies.push(BodyPart {
+                name: format!("Chassis_Rib_{}", i + 1),
+                material: SolidMaterialId::Aluminum6063,
+                mesh: TriMesh::box_solid(mn, mx),
+                shape: VolumeShape::Box { min: mn, max: mx },
+                heat_power_w: 0.0,
+                fixed_temperature_k: None,
+                custom_material: None,
+                load_profile: HeatLoadProfile::Constant,
+            });
+        }
+
+        Self {
+            title: "Motor Driver Industrial Enclosure (60W)".into(),
+            bodies,
+            t_ambient_k: 308.15, // 35 °C factory panel ambient
+            h_conv_w_m2_k: 20.0,
+            enable_radiation: true,
+            insulate_bottom: false,
+            grid_resolution: 34,
+            transient_duration_s: 0.0,
+            transient_dt_s: 5.0,
+            initial_temperature_k: 308.15,
+            default_contact_resistance_m2_k_w: 3.0e-5,
+            contact_interfaces: Vec::new(),
+            face_bcs: Vec::new(),
+            cfd: crate::cfd_channel::ChannelCfdConfig {
+                t_inlet_k: 308.15,
+                axis: crate::cfd_channel::CfdFlowAxis::PosX,
+                ..Default::default()
+            },
+            probes: vec![
+                ThermalProbe {
+                    name: "TC1_MOSFET_A".into(),
+                    pos_m: [-0.028, 0.0, 0.009],
+                },
+                ThermalProbe {
+                    name: "TC2_MOSFET_B".into(),
+                    pos_m: [0.028, 0.0, 0.009],
+                },
+                ThermalProbe {
+                    name: "TC3_Chassis_Rib".into(),
+                    pos_m: [0.0, 0.0, 0.052],
+                },
+            ],
+            criteria: EngineeringCriteria {
+                target_max_temp_c: Some(90.0),
+                ..Default::default()
+            },
         }
     }
 

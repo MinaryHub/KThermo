@@ -171,6 +171,10 @@ fn main() -> anyhow::Result<()> {
                 "jet" | "turbine" | "jetturbine" | "blade" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "charger" | "adapter" | "gan" => ThermalPreset3D::SealedChargerAdapter,
+                "led" | "lamp" | "floodlight" => ThermalPreset3D::HighPowerLedLamp,
+                "laptop" | "heatpipe" | "minipc" => ThermalPreset3D::LaptopHeatpipeCooler,
+                "motor" | "enclosure" | "driver" => ThermalPreset3D::MotorDriverEnclosure,
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let mut scene = ThermalScene3D::from_preset(preset);
@@ -361,6 +365,10 @@ fn main() -> anyhow::Result<()> {
                 "jet" | "turbine" | "jetturbine" | "blade" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "charger" | "adapter" | "gan" => ThermalPreset3D::SealedChargerAdapter,
+                "led" | "lamp" | "floodlight" => ThermalPreset3D::HighPowerLedLamp,
+                "laptop" | "heatpipe" | "minipc" => ThermalPreset3D::LaptopHeatpipeCooler,
+                "motor" | "enclosure" | "driver" => ThermalPreset3D::MotorDriverEnclosure,
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
@@ -395,6 +403,10 @@ fn main() -> anyhow::Result<()> {
                 "jet" | "turbine" | "jetturbine" | "blade" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "charger" | "adapter" | "gan" => ThermalPreset3D::SealedChargerAdapter,
+                "led" | "lamp" | "floodlight" => ThermalPreset3D::HighPowerLedLamp,
+                "laptop" | "heatpipe" | "minipc" => ThermalPreset3D::LaptopHeatpipeCooler,
+                "motor" | "enclosure" | "driver" => ThermalPreset3D::MotorDriverEnclosure,
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
@@ -415,6 +427,10 @@ fn main() -> anyhow::Result<()> {
                 "jet" | "turbine" | "jetturbine" | "blade" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "charger" | "adapter" | "gan" => ThermalPreset3D::SealedChargerAdapter,
+                "led" | "lamp" | "floodlight" => ThermalPreset3D::HighPowerLedLamp,
+                "laptop" | "heatpipe" | "minipc" => ThermalPreset3D::LaptopHeatpipeCooler,
+                "motor" | "enclosure" | "driver" => ThermalPreset3D::MotorDriverEnclosure,
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let tpl_str = args
@@ -460,6 +476,10 @@ fn main() -> anyhow::Result<()> {
                 "jet" | "turbine" | "jetturbine" | "blade" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "charger" | "adapter" | "gan" => ThermalPreset3D::SealedChargerAdapter,
+                "led" | "lamp" | "floodlight" => ThermalPreset3D::HighPowerLedLamp,
+                "laptop" | "heatpipe" | "minipc" => ThermalPreset3D::LaptopHeatpipeCooler,
+                "motor" | "enclosure" | "driver" => ThermalPreset3D::MotorDriverEnclosure,
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
@@ -530,6 +550,10 @@ fn main() -> anyhow::Result<()> {
                 "jet" | "turbine" | "jetturbine" | "blade" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "charger" | "adapter" | "gan" => ThermalPreset3D::SealedChargerAdapter,
+                "led" | "lamp" | "floodlight" => ThermalPreset3D::HighPowerLedLamp,
+                "laptop" | "heatpipe" | "minipc" => ThermalPreset3D::LaptopHeatpipeCooler,
+                "motor" | "enclosure" | "driver" => ThermalPreset3D::MotorDriverEnclosure,
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
@@ -558,6 +582,10 @@ fn main() -> anyhow::Result<()> {
                 "jet" | "turbine" | "jetturbine" | "blade" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "charger" | "adapter" | "gan" => ThermalPreset3D::SealedChargerAdapter,
+                "led" | "lamp" | "floodlight" => ThermalPreset3D::HighPowerLedLamp,
+                "laptop" | "heatpipe" | "minipc" => ThermalPreset3D::LaptopHeatpipeCooler,
+                "motor" | "enclosure" | "driver" => ThermalPreset3D::MotorDriverEnclosure,
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let fan = FanCurvePreset::from_name(args.get(2).map(String::as_str).unwrap_or("80mm"));

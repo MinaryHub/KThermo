@@ -36,6 +36,9 @@ use crate::i18n::{Lang, UxLevel, WorkspaceTab};
 use crate::renderer3d::{FieldMode3D, PickedBodyFace};
 use crate::smart_controls::{PresetChip, SmartParam, SmartUsizeParam, UnitDomain};
 use crate::ui::AppState;
+use crate::ui_guided::{draw_help_button, HelpTopic};
+#[cfg(not(target_os = "android"))]
+use kthermo_core::updater::open_path_in_os;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommercialSubTab {
@@ -203,13 +206,15 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
                 if !is_narrow {
                     ui.separator();
                 }
-                for (st, lbl_ko, lbl_en, short_ko, short_en) in [
+                for (st, lbl_ko, lbl_en, short_ko, short_en, beg_ko, beg_en) in [
                     (
                         CommercialSubTab::Multiphysics,
                         "1. 3D NS CFD · 복사 · 배터리/PCB",
                         "1. 3D NS CFD · Radiosity · Battery/PCB",
                         "1. CFD·복사",
                         "1. CFD·Rad",
+                        "1. 바람·복사·배터리 안전",
+                        "1. Airflow · Radiation · Battery",
                     ),
                     (
                         CommercialSubTab::OptimizeAndTopo,
@@ -217,6 +222,8 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
                         "2. Pareto Opt · Monte Carlo UQ · SIMP Topology",
                         "2. 파레토·UQ",
                         "2. Opt·UQ",
+                        "2. 자동 최적 설계·불량률",
+                        "2. Auto-Design · Yield",
                     ),
                     (
                         CommercialSubTab::InteropAndGpu,
@@ -224,11 +231,15 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
                         "3. VTK/FMI/PDF · FLIR · GPU Compute",
                         "3. VTK·GPU",
                         "3. VTK·GPU",
+                        "3. 보고서·실측 비교",
+                        "3. Reports · Compare",
                     ),
                 ] {
                     let active = state.cae.sub_tab == st;
                     let text = if is_narrow {
                         lang.pick(short_ko, short_en)
+                    } else if state.ux_level == UxLevel::Beginner {
+                        lang.pick(beg_ko, beg_en)
                     } else {
                         lang.pick(lbl_ko, lbl_en)
                     };
@@ -265,11 +276,7 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
                     if state.ux_level == UxLevel::Beginner {
                         draw_beginner_commercial_wizard(ui, state, lang, is_narrow);
                         ui.add_space(8.0);
-                        let has_any_result = state.cae.pareto_result.is_some()
-                            || state.cae.uq_result.is_some()
-                            || state.cae.topo_result.is_some()
-                            || state.cae.cfd3d_result.is_some();
-                        if state.cae.show_expert_in_beginner || has_any_result {
+                        if state.cae.show_expert_in_beginner {
                             match state.cae.sub_tab {
                                 CommercialSubTab::Multiphysics => {
                                     draw_multiphysics_subtab(ui, state, lang)
@@ -281,6 +288,8 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
                                     draw_interop_subtab(ui, state, lang)
                                 }
                             }
+                        } else {
+                            draw_beginner_commercial_summary_cards(ui, state, lang);
                         }
                     } else {
                         match state.cae.sub_tab {
@@ -296,6 +305,219 @@ pub fn draw_commercial_cae_tab(ui: &mut Ui, state: &mut AppState) {
                 });
             ui.add_space(16.0);
         });
+}
+
+fn draw_beginner_commercial_summary_cards(ui: &mut Ui, state: &mut AppState, lang: Lang) {
+    let has_any = state.cae.pareto_result.is_some()
+        || state.cae.uq_result.is_some()
+        || state.cae.topo_result.is_some()
+        || state.cae.cfd3d_result.is_some();
+    if !has_any {
+        return;
+    }
+
+    if let Some(pr) = state.cae.pareto_result.clone() {
+        let k = &pr.knee_design;
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "★ 자동 최적 방열판 추천 결과",
+                        "★ Auto-Designed Heatsink Summary",
+                    ))
+                    .strong()
+                    .size(13.0)
+                    .color(Color32::from_rgb(52, 211, 153)),
+                );
+                if ui
+                    .small_button(lang.pick("3D 모델에 적용 →", "Apply to 3D →"))
+                    .clicked()
+                {
+                    state.push_undo_snapshot();
+                    let new_hp = pareto_to_heatsink_params(&state.cae.pareto_cfg, k);
+                    state.heatsink_params = new_hp;
+                    state.active_preset_3d =
+                        kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
+                    state.scene_3d =
+                        kthermo_core::mesh3d::ThermalScene3D::from_heatsink(&state.heatsink_params);
+                    state.sync_hidden_bodies_len();
+                    state.mesh_dirty_gpu = true;
+                    state.tab = WorkspaceTab::Thermal3D;
+                    state.start_3d_solver_async();
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} {}개 · {:.1}mm · {:.1}m/s  →  Tmax {:.1}°C · {:.0}g · ΔP {:.1}Pa",
+                    lang.pick("추천 균형안", "Balanced Knee"),
+                    lang.pick("핀", "Fins"),
+                    k.fin_count,
+                    k.fin_height_mm,
+                    k.air_velocity_m_s,
+                    k.t_max_c,
+                    k.mass_g,
+                    k.pressure_drop_pa
+                ))
+                .size(11.6)
+                .color(Color32::from_rgb(226, 232, 240)),
+            );
+        });
+        ui.add_space(6.0);
+    }
+
+    if let Some(uq) = state.cae.uq_result.clone() {
+        let pass_n = (uq.pass_probability_pct * 10.0).round().clamp(0.0, 1000.0) as usize;
+        let fail_pct = (100.0 - uq.pass_probability_pct).max(0.0);
+        let accent = if uq.cpk_index >= 1.33 {
+            Color32::from_rgb(52, 211, 153)
+        } else if uq.cpk_index >= 1.0 {
+            Color32::from_rgb(251, 191, 36)
+        } else {
+            Color32::from_rgb(248, 113, 113)
+        };
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "● 양산 공차 합격률 요약",
+                        "● Manufacturing Yield Summary",
+                    ))
+                    .strong()
+                    .size(13.0)
+                    .color(accent),
+                );
+                draw_help_button(
+                    ui,
+                    &mut state.active_help_topic,
+                    HelpTopic::CpkYield,
+                    lang,
+                );
+            });
+            ui.label(
+                RichText::new(if lang == Lang::Ko {
+                    format!(
+                        "1,000개 양산 시 약 {pass_n}개 안전 합격 (불량률 {fail_pct:.2}% · Cpk = {:.2})",
+                        uq.cpk_index
+                    )
+                } else {
+                    format!(
+                        "~{pass_n} / 1,000 units pass safely ({fail_pct:.2}% risk · Cpk = {:.2})",
+                        uq.cpk_index
+                    )
+                })
+                .size(12.2)
+                .strong()
+                .color(Color32::from_rgb(241, 245, 249)),
+            );
+            // Compact histogram bar strip
+            if !uq.histogram_bins.is_empty() {
+                let max_cnt = uq
+                    .histogram_bins
+                    .iter()
+                    .map(|(_, c)| *c)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1) as f32;
+                let w = ui.available_width().clamp(160.0, 520.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 46.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 5.0, Color32::from_rgb(12, 18, 28));
+                let n = uq.histogram_bins.len() as f32;
+                let bw = (rect.width() - 8.0) / n.max(1.0);
+                let lim_c = state.cae.uq_cfg.target_max_temp_c;
+                for (i, (temp_c, cnt)) in uq.histogram_bins.iter().enumerate() {
+                    let frac = (*cnt as f32 / max_cnt).clamp(0.04, 1.0);
+                    let bh = frac * (rect.height() - 10.0);
+                    let x0 = rect.left() + 4.0 + i as f32 * bw;
+                    let r = Rect::from_min_max(
+                        Pos2::new(x0 + 1.0, rect.bottom() - 4.0 - bh),
+                        Pos2::new((x0 + bw - 1.0).max(x0 + 2.0), rect.bottom() - 4.0),
+                    );
+                    let col = if *temp_c <= lim_c {
+                        Color32::from_rgb(52, 211, 153)
+                    } else {
+                        Color32::from_rgb(248, 113, 113)
+                    };
+                    ui.painter().rect_filled(r, 2.0, col);
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    if let Some(ref topo) = state.cae.topo_result {
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "★ 3D 형상 위상최적화 결과",
+                        "★ 3D Topology Optimization Result",
+                    ))
+                    .strong()
+                    .size(13.0)
+                    .color(Color32::from_rgb(167, 139, 250)),
+                );
+                if ui
+                    .small_button(lang.pick("3D 뷰포트에서 보기 →", "Preview in 3D →"))
+                    .clicked()
+                {
+                    state.cae.topo_preview_active = true;
+                    state.cae.topo_dirty_gpu = true;
+                    state.tab = WorkspaceTab::Thermal3D;
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "{}: {:.1}%  ·  {}: {:.0}%  ·  Tmax {:.1}°C",
+                    lang.pick("열저항 컴플라이언스 개선", "Thermal Compliance Reduction"),
+                    topo.compliance_reduction_pct,
+                    lang.pick("재료 사용 비율", "Volume Fraction"),
+                    topo.achieved_volume_fraction * 100.0,
+                    topo.t_max_c
+                ))
+                .size(11.6)
+                .color(Color32::from_rgb(226, 232, 240)),
+            );
+        });
+        ui.add_space(6.0);
+    }
+
+    if let Some(ref cfd) = state.cae.cfd3d_result {
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "🌀 3D 공기 유동 시뮬레이션 완료",
+                        "🌀 3D Airflow CFD Complete",
+                    ))
+                    .strong()
+                    .size(13.0)
+                    .color(Color32::from_rgb(56, 189, 248)),
+                );
+                if ui
+                    .small_button(lang.pick("3D 뷰포트에서 유선 보기 →", "View Streamlines →"))
+                    .clicked()
+                {
+                    state.show_cfd_arrows = true;
+                    state.cae.cfd3d_dirty_gpu = true;
+                    state.tab = WorkspaceTab::Thermal3D;
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "{} {:.2} m/s  ·  {} {:.1} Pa  ·  {} {:.1}°C",
+                    lang.pick("최대 풍속", "Max speed"),
+                    cfd.max_speed_m_s,
+                    lang.pick("압력강하", "dP"),
+                    cfd.pressure_drop_pa,
+                    lang.pick("출구 최고온도", "Outlet max"),
+                    cfd.t_outlet_max_c
+                ))
+                .size(11.6)
+                .color(Color32::from_rgb(226, 232, 240)),
+            );
+        });
+    }
 }
 
 fn draw_beginner_commercial_wizard(ui: &mut Ui, state: &mut AppState, lang: Lang, is_narrow: bool) {
@@ -1401,12 +1623,22 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .clicked()
             {
                 if let Some(ref sol) = state.solution_3d {
-                    let p = std::env::temp_dir().join("kthermo_volume_field.vtk");
-                    match export_vtk_volume(sol, &p) {
-                        Ok(()) => {
-                            state.status_toast = format!("ParaView VTK 저장 완료: {}", p.display());
+                    #[cfg(not(target_os = "android"))]
+                    let target = rfd::FileDialog::new()
+                        .set_file_name("kthermo_volume_field.vtk")
+                        .add_filter("ParaView VTK", &["vtk"])
+                        .save_file();
+                    #[cfg(target_os = "android")]
+                    let target = Some(std::env::temp_dir().join("kthermo_volume_field.vtk"));
+                    if let Some(p) = target {
+                        match export_vtk_volume(sol, &p) {
+                            Ok(()) => {
+                                state.last_exported_path = Some(p.clone());
+                                state.status_toast =
+                                    format!("ParaView VTK 저장 완료: {}", p.display());
+                            }
+                            Err(e) => state.status_toast = e,
                         }
-                        Err(e) => state.status_toast = e,
                     }
                 }
             }
@@ -1416,12 +1648,19 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             {
                 if let Some(ref sol) = state.solution_3d {
                     if let Ok(rc) = extract_rc_thermal_network(&state.scene_3d, Some(sol), 3) {
-                        let dir = std::env::temp_dir().join("kthermo_fmi2_fmu");
-                        match export_fmi2_model(&state.scene_3d.title, &rc, &dir) {
-                            Ok((xml, c)) => {
-                                state.status_toast = format!("FMI 2.0 FMU 생성 완료: {xml} & {c}");
+                        #[cfg(not(target_os = "android"))]
+                        let target_dir = rfd::FileDialog::new().pick_folder();
+                        #[cfg(target_os = "android")]
+                        let target_dir = Some(std::env::temp_dir().join("kthermo_fmi2_fmu"));
+                        if let Some(dir) = target_dir {
+                            match export_fmi2_model(&state.scene_3d.title, &rc, &dir) {
+                                Ok((xml, c)) => {
+                                    state.last_exported_path = Some(dir);
+                                    state.status_toast =
+                                        format!("FMI 2.0 FMU 생성 완료: {xml} & {c}");
+                                }
+                                Err(e) => state.status_toast = e,
                             }
-                            Err(e) => state.status_toast = e,
                         }
                     }
                 }
@@ -1437,22 +1676,57 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .clicked()
             {
                 if let Some(ref sol) = state.solution_3d {
-                    let p = std::env::temp_dir().join("kthermo_approval_report.pdf");
-                    match export_pdf_report(
-                        &state.scene_3d,
-                        sol,
-                        &state.cae.pdf_doc_id,
-                        &state.cae.pdf_engineer,
-                        &p,
-                    ) {
-                        Ok(()) => {
-                            state.status_toast = format!("결재용 PDF 저장 완료: {}", p.display());
+                    #[cfg(not(target_os = "android"))]
+                    let target = rfd::FileDialog::new()
+                        .set_file_name("kthermo_approval_report.pdf")
+                        .add_filter("PDF Document", &["pdf"])
+                        .save_file();
+                    #[cfg(target_os = "android")]
+                    let target = Some(std::env::temp_dir().join("kthermo_approval_report.pdf"));
+                    if let Some(p) = target {
+                        match export_pdf_report(
+                            &state.scene_3d,
+                            sol,
+                            &state.cae.pdf_doc_id,
+                            &state.cae.pdf_engineer,
+                            &p,
+                        ) {
+                            Ok(()) => {
+                                state.last_exported_path = Some(p.clone());
+                                state.status_toast =
+                                    format!("결재용 PDF 저장 완료: {}", p.display());
+                            }
+                            Err(e) => state.status_toast = e,
                         }
-                        Err(e) => state.status_toast = e,
                     }
                 }
             }
         });
+        #[cfg(not(target_os = "android"))]
+        if let Some(ref saved_p) = state.last_exported_path.clone() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button(lang.pick("▣ 저장한 파일 바로 열기", "▣ Open Saved File"))
+                    .on_hover_text(saved_p.display().to_string())
+                    .clicked()
+                {
+                    if let Err(e) = open_path_in_os(saved_p) {
+                        state.status_toast = format!("파일 열기 오류: {e}");
+                    }
+                }
+                ui.label(
+                    RichText::new(
+                        saved_p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("saved"),
+                    )
+                    .size(10.5)
+                    .color(Color32::from_rgb(148, 163, 184)),
+                );
+            });
+        }
     });
 
     ui.add_space(10.0);

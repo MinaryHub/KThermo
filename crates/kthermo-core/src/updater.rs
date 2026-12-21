@@ -1058,7 +1058,49 @@ pub fn open_url_in_browser(url: &str) -> Result<()> {
 
     #[cfg(target_os = "android")]
     {
-        bail!("Android URL opener hook is not registered");
+        Err(anyhow!("Android URL opener hook is not registered"))
+    }
+}
+
+/// Opens a local file or directory in the OS default viewer / file manager.
+pub fn open_path_in_os(path: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &path.display().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("open path on Windows")?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("open path on macOS")?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("open path via xdg-open")?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        Err(anyhow!("Android file viewer is not supported directly"))
     }
 }
 

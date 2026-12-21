@@ -344,7 +344,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb", "JetEngineTurbineBlade"], "default": "CpuFinnedHeatsink" },
+                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb", "JetEngineTurbineBlade", "SealedChargerAdapter", "HighPowerLedLamp", "LaptopHeatpipeCooler", "MotorDriverEnclosure"], "default": "CpuFinnedHeatsink" },
                     "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" },
                     "include_hotspot_pins": { "type": "boolean", "default": true }
                 }
@@ -368,7 +368,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb", "JetEngineTurbineBlade"], "default": "CpuFinnedHeatsink" },
+                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb", "JetEngineTurbineBlade", "SealedChargerAdapter", "HighPowerLedLamp", "LaptopHeatpipeCooler", "MotorDriverEnclosure"], "default": "CpuFinnedHeatsink" },
                     "include_cfd": { "type": "boolean", "default": true },
                     "include_flux": { "type": "boolean", "default": true },
                     "inlet_velocity_m_s": { "type": "number", "default": 3.5 }
@@ -1535,6 +1535,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                         ThermalPreset3D::JetEngineTurbineBlade
                     }
+                    "SealedChargerAdapter" | "charger" | "adapter" => {
+                        ThermalPreset3D::SealedChargerAdapter
+                    }
+                    "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                    "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                        ThermalPreset3D::LaptopHeatpipeCooler
+                    }
+                    "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                        ThermalPreset3D::MotorDriverEnclosure
+                    }
                     _ => ThermalPreset3D::CpuFinnedHeatsink,
                 };
                 ThermalScene3D::from_preset(preset)
@@ -1944,6 +1954,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let cmap = match args
@@ -2042,6 +2062,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let include_cfd = args
@@ -2114,6 +2144,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let cmap = match args
@@ -2166,6 +2206,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
+                }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
                 }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
@@ -2271,6 +2321,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let resolutions: Vec<usize> = args
@@ -2300,6 +2360,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
+                }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
                 }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
@@ -2356,6 +2426,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
+                }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
                 }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
@@ -2566,6 +2646,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let tpl = DoeTemplate::from_name(
@@ -2601,6 +2691,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
+                }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
                 }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
@@ -2645,6 +2745,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let n_stages = args.get("n_stages").and_then(Value::as_u64).unwrap_or(4) as usize;
@@ -2667,6 +2777,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
+                }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
                 }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
@@ -2718,6 +2838,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
                     ThermalPreset3D::JetEngineTurbineBlade
                 }
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let fan = FanCurvePreset::from_name(
@@ -2767,6 +2897,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
                 "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let mut scene = ThermalScene3D::from_preset(preset);
@@ -2813,6 +2953,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "CpuFinnedHeatsink" => ThermalPreset3D::CpuFinnedHeatsink,
                 "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::MultiChipPcb,
             };
             let mut scene = ThermalScene3D::from_preset(preset);
@@ -2935,6 +3085,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
                 "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
                 "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
+                "SealedChargerAdapter" | "charger" | "adapter" => {
+                    ThermalPreset3D::SealedChargerAdapter
+                }
+                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
+                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
+                    ThermalPreset3D::LaptopHeatpipeCooler
+                }
+                "MotorDriverEnclosure" | "motor" | "enclosure" => {
+                    ThermalPreset3D::MotorDriverEnclosure
+                }
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let mut scene = ThermalScene3D::from_preset(preset);

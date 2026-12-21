@@ -101,6 +101,72 @@ pub fn load_autosave() -> Option<KThermoProject> {
     }
 }
 
+/// Entry stored in `~/.kthermo/recent_projects.json` for 1-click reopening in the Home Launcher.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProjectEntry {
+    pub path: String,
+    pub name: String,
+    pub saved_unix: u64,
+}
+
+/// Returns the default recent-projects index path (`~/.kthermo/recent_projects.json`).
+pub fn recent_projects_path() -> std::path::PathBuf {
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(".kthermo").join("recent_projects.json")
+}
+
+/// Loads up to 8 recently saved/opened projects from `index_path`.
+pub fn load_recent_projects_at(index_path: &Path) -> Vec<RecentProjectEntry> {
+    std::fs::read_to_string(index_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<RecentProjectEntry>>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Loads up to 8 recently saved/opened projects from the default config directory.
+pub fn load_recent_projects() -> Vec<RecentProjectEntry> {
+    load_recent_projects_at(&recent_projects_path())
+}
+
+/// Deduplicates and prepends a project entry into `index_path` (keeping the newest 8), written atomically.
+pub fn record_recent_project_at(index_path: &Path, project_path: &Path, name: &str) {
+    let mut entries = load_recent_projects_at(index_path);
+    let path_str = project_path.display().to_string();
+    entries.retain(|e| e.path != path_str);
+    let saved_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    entries.insert(
+        0,
+        RecentProjectEntry {
+            path: path_str,
+            name: name.to_string(),
+            saved_unix,
+        },
+    );
+    entries.truncate(8);
+    if let Some(parent) = index_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&entries) {
+        let tmp = index_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, index_path);
+        }
+    }
+}
+
+/// Records a project path into the default recent-projects list.
+pub fn record_recent_project(path: &Path, name: &str) {
+    record_recent_project_at(&recent_projects_path(), path, name);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +214,20 @@ mod tests {
                 .map(|a| a.heat_power_w),
             Some(95.0)
         );
+    }
+
+    #[test]
+    fn recent_projects_roundtrip_and_dedup() {
+        let idx = std::env::temp_dir().join("kthermo_recent_projects_test.json");
+        let _ = std::fs::remove_file(&idx);
+        record_recent_project_at(&idx, Path::new("/tmp/a.kthermo"), "Alpha");
+        record_recent_project_at(&idx, Path::new("/tmp/b.kthermo"), "Beta");
+        record_recent_project_at(&idx, Path::new("/tmp/a.kthermo"), "Alpha Updated");
+        let list = load_recent_projects_at(&idx);
+        let _ = std::fs::remove_file(&idx);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "Alpha Updated");
+        assert_eq!(list[0].path, "/tmp/a.kthermo");
+        assert_eq!(list[1].name, "Beta");
     }
 }

@@ -35,13 +35,53 @@ pub enum SolidMaterialId {
     ThermalPasteTim,
     BorosilicateGlass,
     MineralInsulation,
+    AbsPlastic,
     Inconel718,
     YszTbc,
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaterialCategory {
+    HeatSinkMetal,
+    ThermalInterface,
+    ElectronicsAndCell,
+    HighTempAndStructural,
+    InsulatorAndCase,
+}
+
+impl MaterialCategory {
+    pub const ALL: [MaterialCategory; 5] = [
+        Self::HeatSinkMetal,
+        Self::ThermalInterface,
+        Self::ElectronicsAndCell,
+        Self::HighTempAndStructural,
+        Self::InsulatorAndCase,
+    ];
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::HeatSinkMetal => "방열 금속 · 히트파이프",
+            Self::ThermalInterface => "열전달 패드 · 구리스 · 잠열재",
+            Self::ElectronicsAndCell => "반도체 · 기판 · 배터리",
+            Self::HighTempAndStructural => "고온 · 구조 금속",
+            Self::InsulatorAndCase => "단열재 · 외장 케이스",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::HeatSinkMetal => "Heatsink Metals & Heat Pipes",
+            Self::ThermalInterface => "TIM & Phase-Change Materials",
+            Self::ElectronicsAndCell => "Semiconductors, PCB & Battery",
+            Self::HighTempAndStructural => "Structural & High-Temp Alloys",
+            Self::InsulatorAndCase => "Insulation & Enclosures",
+        }
+    }
+}
+
 impl SolidMaterialId {
-    pub const PRESETS: [SolidMaterialId; 21] = [
+    pub const PRESETS: [SolidMaterialId; 22] = [
         SolidMaterialId::Aluminum6063,
         SolidMaterialId::Aluminum6061,
         SolidMaterialId::CopperC10200,
@@ -63,7 +103,90 @@ impl SolidMaterialId {
         SolidMaterialId::AluminaCeramic,
         SolidMaterialId::BorosilicateGlass,
         SolidMaterialId::MineralInsulation,
+        SolidMaterialId::AbsPlastic,
     ];
+
+    pub fn category(self) -> MaterialCategory {
+        match self {
+            Self::Aluminum6063
+            | Self::Aluminum6061
+            | Self::CopperC10200
+            | Self::CopperHeatPipe
+            | Self::VaporChamberCu
+            | Self::GraphiteSpreader => MaterialCategory::HeatSinkMetal,
+            Self::ThermalPasteTim | Self::ParaffinPcm55 => MaterialCategory::ThermalInterface,
+            Self::SiliconDie
+            | Self::SiliconCarbide
+            | Self::PcbMultiLayerCu
+            | Self::Fr4Pcb
+            | Self::LithiumIonCell => MaterialCategory::ElectronicsAndCell,
+            Self::Stainless304
+            | Self::CarbonSteel1020
+            | Self::TitaniumTi64
+            | Self::Inconel718
+            | Self::YszTbc
+            | Self::AluminaCeramic => MaterialCategory::HighTempAndStructural,
+            Self::BorosilicateGlass | Self::MineralInsulation | Self::AbsPlastic | Self::Custom => {
+                MaterialCategory::InsulatorAndCase
+            }
+        }
+    }
+
+    pub fn display_name(self, is_ko: bool) -> String {
+        if self == Self::Custom {
+            return if is_ko {
+                "사용자 정의 재질".into()
+            } else {
+                "Custom Material".into()
+            };
+        }
+        let mat = SolidMaterial::preset(self);
+        if is_ko {
+            mat.name_ko
+        } else {
+            mat.name_en
+        }
+    }
+
+    pub fn conductivity_stars(self) -> &'static str {
+        let k = SolidMaterial::preset(self).k_300_w_m_k;
+        if k >= 300.0 {
+            "★★★★★"
+        } else if k >= 100.0 {
+            "★★★★☆"
+        } else if k >= 20.0 {
+            "★★★☆☆"
+        } else if k >= 2.0 {
+            "★★☆☆☆"
+        } else {
+            "★☆☆☆☆"
+        }
+    }
+
+    /// Relative material cost multiplier per unit mass for quick A/B/C trade-off comparisons.
+    pub fn relative_cost_tier(self) -> f64 {
+        match self {
+            Self::MineralInsulation => 0.5,
+            Self::AbsPlastic => 0.6,
+            Self::CarbonSteel1020 => 0.8,
+            Self::Aluminum6063 | Self::Aluminum6061 => 1.0,
+            Self::BorosilicateGlass => 1.2,
+            Self::Stainless304 => 1.6,
+            Self::Fr4Pcb => 2.0,
+            Self::ThermalPasteTim => 2.8,
+            Self::PcbMultiLayerCu => 2.6,
+            Self::AluminaCeramic => 2.5,
+            Self::ParaffinPcm55 => 2.4,
+            Self::CopperC10200 => 3.2,
+            Self::SiliconDie => 4.0,
+            Self::SiliconCarbide => 4.8,
+            Self::LithiumIonCell => 3.5,
+            Self::GraphiteSpreader => 4.2,
+            Self::CopperHeatPipe | Self::VaporChamberCu => 5.0,
+            Self::Inconel718 | Self::TitaniumTi64 | Self::YszTbc => 8.5,
+            Self::Custom => 2.0,
+        }
+    }
 
     pub fn from_name(s: &str) -> Option<Self> {
         let n = s.trim().to_ascii_lowercase().replace(['-', '_', ' '], "");
@@ -107,6 +230,9 @@ impl SolidMaterialId {
             "tim" | "thermalpaste" | "써멀구리스" => Some(Self::ThermalPasteTim),
             "glass" | "borosilicate" | "유리" => Some(Self::BorosilicateGlass),
             "insulation" | "mineralwool" | "단열재" => Some(Self::MineralInsulation),
+            "abs" | "absplastic" | "plastic" | "polycarbonate" | "플라스틱" | "케이스" => {
+                Some(Self::AbsPlastic)
+            }
             "custom" | "사용자정의" => Some(Self::Custom),
             _ => None,
         }
@@ -464,6 +590,22 @@ impl SolidMaterial {
                 0.15,
                 1.0,
                 973.15,
+            ),
+            SolidMaterialId::AbsPlastic => Self::new_solid(
+                id,
+                "ABS 플라스틱 외장 케이스",
+                "ABS Plastic Enclosure",
+                0.22,
+                0.0,
+                1.0,
+                1050.0,
+                1400.0,
+                0.92,
+                85.0e-6,
+                2.3,
+                0.38,
+                42.0,
+                363.15, // 90 °C continuous limit
             ),
             SolidMaterialId::Inconel718 => Self::new_solid(
                 id,

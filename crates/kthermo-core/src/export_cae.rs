@@ -344,7 +344,7 @@ pub fn export_pdf_report(
     // Header banner bar
     writeln!(&mut stream, "0.08 0.12 0.20 rg 36 766 523 48 re f").ok();
     writeln!(&mut stream, "0.95 0.45 0.12 rg 36 764 523 3 re f").ok();
-    writeln!(&mut stream, "1 1 1 rg BT /F2 17 Tf 48 790 Td (KThermo v1.0 - Engineering Thermal Approval Report) Tj ET").ok();
+    writeln!(&mut stream, "1 1 1 rg BT /F2 17 Tf 48 790 Td (KThermo v1.2 - Engineering Thermal Approval Report) Tj ET").ok();
     writeln!(
         &mut stream,
         "0.78 0.84 0.92 rg BT /F1 9 Tf 48 775 Td (Doc ID: {}  |  Engineer: {}  |  Model: {}) Tj ET",
@@ -387,10 +387,39 @@ pub fn export_pdf_report(
     )
     .ok();
 
+    // Executive Decision Summary (ASCII plain-language takeaways)
+    let plain = crate::report::build_plain_language_diagnosis(scene, sol, None);
+    let mut y = 644.0_f32;
+    writeln!(
+        &mut stream,
+        "0.10 0.16 0.26 rg BT /F2 10.5 Tf 36 {y:.1} Td (Executive Decision Summary [{}]) Tj ET",
+        esc(plain.level.label_en())
+    )
+    .ok();
+    y -= 13.0;
+    let mut exec_lines = vec![
+        format!("Touch Safety   : {}", plain.touch_safety_en),
+        format!("Cooling / Noise: {}", plain.cooling_noise_en),
+        format!("Power Headroom : {}", plain.headroom_en),
+    ];
+    for (i, act) in plain.actions_en.iter().take(2).enumerate() {
+        exec_lines.push(format!("Action #{}      : {}", i + 1, act));
+    }
+    for line in &exec_lines {
+        let trimmed: String = line.chars().take(102).collect();
+        writeln!(
+            &mut stream,
+            "0.22 0.27 0.34 rg BT /F1 8.5 Tf 44 {y:.1} Td ({}) Tj ET",
+            esc(&trimmed)
+        )
+        .ok();
+        y -= 11.5;
+    }
+
     // Section 1: Global Thermal & Solver KPIs
-    let mut y = 640.0_f32;
-    writeln!(&mut stream, "0.10 0.16 0.26 rg BT /F2 11 Tf 36 {y:.1} Td (1. Executive Thermal & Multiphysics Summary) Tj ET").ok();
-    y -= 16.0;
+    y -= 8.0;
+    writeln!(&mut stream, "0.10 0.16 0.26 rg BT /F2 10.5 Tf 36 {y:.1} Td (1. Executive Thermal & Multiphysics Summary) Tj ET").ok();
+    y -= 14.0;
     let kpi_lines = [
         format!(
             "Peak / Mean / Min Temperature : {:.2} C / {:.2} C / {:.2} C",
@@ -434,11 +463,11 @@ pub fn export_pdf_report(
     for line in &kpi_lines {
         writeln!(
             &mut stream,
-            "0.20 0.24 0.30 rg BT /F1 9 Tf 44 {y:.1} Td ({}) Tj ET",
+            "0.20 0.24 0.30 rg BT /F1 8.5 Tf 44 {y:.1} Td ({}) Tj ET",
             esc(line)
         )
         .ok();
-        y -= 14.0;
+        y -= 12.0;
     }
 
     // Section 2: Per-Body Component Safety Table

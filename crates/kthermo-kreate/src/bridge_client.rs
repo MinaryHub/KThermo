@@ -432,6 +432,13 @@ pub fn infer_material_from_name(name: &str) -> Option<SolidMaterialId> {
         Some(SolidMaterialId::Stainless304)
     } else if low.contains("insul") {
         Some(SolidMaterialId::MineralInsulation)
+    } else if low.contains("plastic")
+        || low.contains("case")
+        || low.contains("housing")
+        || low.contains("cover")
+        || low.contains("enclosure")
+    {
+        Some(SolidMaterialId::AbsPlastic)
     } else if low.contains("tim") || low.contains("paste") {
         Some(SolidMaterialId::ThermalPasteTim)
     } else {
@@ -515,6 +522,7 @@ pub fn build_kreate_heatsink_script(hp: &HeatsinkParams) -> String {
     let ft = hp.fin_thickness_m;
     let (r, g, b) = match hp.material {
         SolidMaterialId::CopperC10200 => (0.85, 0.46, 0.25),
+        SolidMaterialId::AbsPlastic => (0.26, 0.28, 0.32),
         _ => (0.76, 0.79, 0.83),
     };
 
