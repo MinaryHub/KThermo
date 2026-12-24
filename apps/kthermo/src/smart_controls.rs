@@ -9,7 +9,7 @@
 //! - 2-Stage `SmartChange` distinction: `preview_changed` (while dragging, for <15ms 60fps coarse preview)
 //!   vs `committed` (on release / button / preset / Enter, for full-resolution async solve & 1-step Undo).
 
-use egui::{Color32, Pos2, Rect, RichText, Sense, Slider, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Rect, RichText, Sense, Slider, SliderClamping, Stroke, Ui, Vec2};
 
 use crate::i18n::Lang;
 
@@ -76,6 +76,39 @@ impl<'a> PresetChip<'a> {
     }
 }
 
+/// Whole wheel notches turned this frame, consuming the scroll so the surrounding panel stays put.
+///
+/// Reads the raw wheel events: egui spreads one notch over several smoothed frames (each would commit a solve)
+/// and turns `Shift`+wheel into horizontal scrolling.
+fn take_wheel_notches(ui: &Ui) -> f64 {
+    const POINTS_PER_NOTCH: f32 = 50.0;
+    let id = egui::Id::new("smart_param_wheel_remainder");
+    let turned: f32 = ui.input_mut(|i| {
+        i.smooth_scroll_delta = Vec2::ZERO;
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let d = if delta.y.abs() >= delta.x.abs() {
+                        delta.y
+                    } else {
+                        delta.x
+                    };
+                    Some(match unit {
+                        egui::MouseWheelUnit::Point => d / POINTS_PER_NOTCH,
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => d,
+                    })
+                }
+                _ => None,
+            })
+            .sum()
+    });
+    let total = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0) + turned;
+    let whole = total.trunc();
+    ui.data_mut(|d| d.insert_temp(id, total - whole));
+    f64::from(whole)
+}
+
 /// Optional physical guidance zone rendered as a subtle tri-color bar under the slider:
 /// `[min .. green_max]` = emerald safe/typical, `[green_max .. amber_max]` = amber caution, `[amber_max .. max]` = coral limit.
 #[derive(Clone, Copy, Debug)]
@@ -95,34 +128,77 @@ impl SafeZoneBand {
 
 /// Parses an engineering numeric string with arithmetic (`+`, `-`, `*`, `/`, `(`, `)`) and physical unit suffixes,
 /// converting the result into the target [`UnitDomain`].
+///
+/// - A unit belongs to the number or group it follows: `10 mm + (1.2+0.3) in` is 48.1 mm.
+/// - A plain fraction followed by a unit is a fraction of that unit: `1/2in` is half an inch.
+/// - A bare number is read in the unit the control displays.
+/// - Temperatures are absolute; what is added to or subtracted from them is a difference (`20°C + 9°F` = 25 °C).
+/// - The result must be a plain number or carry the unit once; `2mm * 3mm` is rejected instead of misread.
 pub fn parse_engineering_expr(raw: &str, domain: UnitDomain) -> Option<f64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let src = normalize_input(raw);
+    let mut parser = ExprParser {
+        src: &src,
+        pos: 0,
+        domain,
+        depth: 0,
+    };
+    let q = parser.parse_expr()?;
+    parser.skip_ws();
+    if parser.pos != src.len() {
         return None;
     }
-
-    // Special top-level affine temperature suffix check (`350K`, `25 + 273.15 K`, `212F`, `75°C`)
-    if domain == UnitDomain::TempC {
-        if let Some((expr_part, temp_unit)) = split_trailing_temp_unit(trimmed) {
-            let v = eval_arith_with_units(expr_part, UnitDomain::Dimensionless)?;
-            let c = match temp_unit {
-                TempUnit::Celsius => v,
-                TempUnit::Kelvin => v - 273.15,
-                TempUnit::Fahrenheit => (v - 32.0) * (5.0 / 9.0),
-            };
-            return c.is_finite().then_some(c);
-        }
-    }
-
-    // Also allow a trailing unit after a parenthesized expression, e.g. `(65 * 1.5) W` or `(1.2 + 0.3) in`
-    if let Some((expr_part, mult)) = split_trailing_multiplicative_unit(trimmed, domain) {
-        let v = eval_arith_with_units(expr_part, domain)?;
-        let out = v * mult;
-        return out.is_finite().then_some(out);
-    }
-
-    let out = eval_arith_with_units(trimmed, domain)?;
+    let out = match q.unit {
+        Unit::None | Unit::Scaled(1) => q.v,
+        Unit::Scaled(_) => return None,
+        Unit::Temp(TempUnit::Celsius) => q.v,
+        Unit::Temp(TempUnit::Kelvin) => q.v - 273.15,
+        Unit::Temp(TempUnit::Fahrenheit) => (q.v - 32.0) * (5.0 / 9.0),
+    };
     out.is_finite().then_some(out)
+}
+
+/// Folds what Korean/CJK keyboards and pasted datasheets produce into the ASCII grammar:
+/// full-width digits, typographic operators, both micro signs, CJK unit glyphs and `1,200` grouping.
+fn normalize_input(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        let folded = match ch {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            '\u{00A0}' | '\u{202F}' | '\u{3000}' => ' ',
+            '\u{2212}' | '\u{2013}' => '-',
+            '\u{00D7}' | '\u{2715}' => '*',
+            '\u{00F7}' => '/',
+            '\u{22C5}' | '\u{2219}' => '\u{00B7}',
+            '\u{03BC}' | '\u{00B5}' => 'u',
+            '\u{00B2}' => '2',
+            '\u{212A}' => 'K',
+            other => {
+                let glyph = match other {
+                    '\u{2103}' => "\u{00B0}C",
+                    '\u{2109}' => "\u{00B0}F",
+                    '\u{339B}' => "um",
+                    '\u{339C}' => "mm",
+                    '\u{339D}' => "cm",
+                    '\u{33BD}' => "mW",
+                    '\u{33BE}' => "kW",
+                    '\u{33BF}' => "MW",
+                    '\u{33A9}' => "Pa",
+                    '\u{33AA}' => "kPa",
+                    '\u{33AB}' => "MPa",
+                    '\u{33A7}' => "m/s",
+                    _ => "",
+                };
+                if glyph.is_empty() {
+                    out.push(other);
+                } else {
+                    out.push_str(glyph);
+                }
+                continue;
+            }
+        };
+        out.push(folded);
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,305 +208,403 @@ enum TempUnit {
     Fahrenheit,
 }
 
-fn split_trailing_temp_unit(s: &str) -> Option<(&str, TempUnit)> {
-    for (suf, u) in [
-        ("°C", TempUnit::Celsius),
-        ("℃", TempUnit::Celsius),
-        ("degC", TempUnit::Celsius),
-        ("°F", TempUnit::Fahrenheit),
-        ("℉", TempUnit::Fahrenheit),
-        ("degF", TempUnit::Fahrenheit),
-        ("K", TempUnit::Kelvin),
-        ("k", TempUnit::Kelvin),
-        ("C", TempUnit::Celsius),
-        ("c", TempUnit::Celsius),
-        ("F", TempUnit::Fahrenheit),
-        ("f", TempUnit::Fahrenheit),
-    ] {
-        if let Some(rest) = s.strip_suffix(suf) {
-            let rest = rest.trim();
-            // Avoid stripping 'e'/'E' scientific notation; none of K/C/F conflict with 'e',
-            // and require rest to end with a digit, '.', or ')'.
-            if rest
-                .chars()
-                .last()
-                .is_some_and(|ch| ch.is_ascii_digit() || ch == '.' || ch == ')')
-            {
-                return Some((rest, u));
-            }
+impl TempUnit {
+    /// Kelvin per degree of this scale (for temperature differences).
+    fn kelvin_per_degree(self) -> f64 {
+        match self {
+            Self::Celsius | Self::Kelvin => 1.0,
+            Self::Fahrenheit => 5.0 / 9.0,
         }
     }
-    None
 }
 
-fn unit_scale_for_token(unit_raw: &str, domain: UnitDomain) -> Option<f64> {
-    let u = unit_raw.trim();
-    if u.is_empty() {
-        return Some(1.0);
+/// What a parsed value is measured in. `Scaled(n)`: the domain's unit to the power `n`, already converted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+    None,
+    Scaled(i32),
+    Temp(TempUnit),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Quantity {
+    v: f64,
+    unit: Unit,
+    /// Conversion factor of a unit written directly after a number literal, so `1/2in` can be read as `(1/2) in`.
+    literal_scale: Option<f64>,
+}
+
+impl Quantity {
+    fn plain(v: f64) -> Self {
+        Self {
+            v,
+            unit: Unit::None,
+            literal_scale: None,
+        }
     }
-    if u == "%" {
-        return match domain {
-            UnitDomain::Percent => Some(1.0),
-            _ => Some(0.01),
+
+    fn add(self, rhs: Self, sign: f64) -> Option<Self> {
+        let (v, unit) = match (self.unit, rhs.unit) {
+            (Unit::Temp(a), Unit::Temp(b)) => {
+                let delta = rhs.v * b.kelvin_per_degree() / a.kelvin_per_degree();
+                (self.v + sign * delta, self.unit)
+            }
+            // A bare number takes the unit of the other operand's domain.
+            (Unit::None, u) | (u, Unit::None) => (self.v + sign * rhs.v, u),
+            (Unit::Scaled(a), Unit::Scaled(b)) if a == b => (self.v + sign * rhs.v, self.unit),
+            _ => return None,
         };
+        Some(Self {
+            v,
+            unit,
+            literal_scale: None,
+        })
     }
 
-    match domain {
-        UnitDomain::PowerW => match u {
-            "mW" | "mw" => Some(1e-3),
-            "W" | "w" => Some(1.0),
-            "kW" | "kw" | "KW" => Some(1e3),
-            "MW" | "mw_mega" => Some(1e6),
-            _ => None,
-        },
-        UnitDomain::LengthMm => match u.to_ascii_lowercase().as_str() {
-            "um" | "µm" => Some(1e-3),
-            "mm" => Some(1.0),
-            "cm" => Some(10.0),
-            "m" => Some(1000.0),
-            "in" | "inch" | "inches" | "\"" => Some(25.4),
-            "mil" | "mils" => Some(0.0254),
-            "ft" => Some(304.8),
-            _ => None,
-        },
-        UnitDomain::LengthM => match u.to_ascii_lowercase().as_str() {
-            "um" | "µm" => Some(1e-6),
-            "mm" => Some(1e-3),
-            "cm" => Some(1e-2),
-            "m" => Some(1.0),
-            "in" | "inch" | "inches" | "\"" => Some(0.0254),
-            "mil" | "mils" => Some(2.54e-5),
-            "ft" => Some(0.3048),
-            _ => None,
-        },
-        UnitDomain::PressureBar => match u {
-            "Pa" | "pa" => Some(1e-5),
-            "kPa" | "kpa" | "KPA" => Some(1e-2),
-            "MPa" | "mpa" | "MPA" => Some(10.0),
-            "bar" | "Bar" | "BAR" => Some(1.0),
-            "mbar" => Some(1e-3),
-            "atm" | "ATM" => Some(1.01325),
-            "psi" | "PSI" => Some(0.068_947_57),
-            _ => None,
-        },
-        UnitDomain::PressureKpa => match u {
-            "Pa" | "pa" => Some(1e-3),
-            "kPa" | "kpa" | "KPA" => Some(1.0),
-            "MPa" | "mpa" | "MPA" => Some(1e3),
-            "bar" | "Bar" | "BAR" => Some(100.0),
-            "atm" | "ATM" => Some(101.325),
-            "psi" | "PSI" => Some(6.894_757),
-            _ => None,
-        },
-        UnitDomain::VelocityMs => match u.to_ascii_lowercase().as_str() {
-            "m/s" | "mps" => Some(1.0),
-            "cm/s" => Some(0.01),
-            "mm/s" => Some(0.001),
-            "km/h" | "kph" => Some(1.0 / 3.6),
-            "fpm" | "ft/min" => Some(0.00508),
-            _ => None,
-        },
-        UnitDomain::ConvectionH => match u.to_ascii_lowercase().as_str() {
-            "w/m2k" | "w/m²k" | "w/m²·k" | "w/(m²·k)" | "w/(m2k)" => Some(1.0),
-            _ => None,
-        },
-        UnitDomain::ContactResMm2 => match u.to_ascii_lowercase().as_str() {
-            "mm2k/w" | "mm²k/w" | "mm²·k/w" => Some(1.0),
-            _ => None,
-        },
-        UnitDomain::Dimensionless | UnitDomain::Percent | UnitDomain::TempC => None,
+    fn mul(self, rhs: Self) -> Option<Self> {
+        let unit = match (self.unit, rhs.unit) {
+            (Unit::None, u) | (u, Unit::None) => u,
+            (Unit::Scaled(a), Unit::Scaled(b)) => Unit::from_exponent(a + b),
+            _ => return None,
+        };
+        Some(Self {
+            v: self.v * rhs.v,
+            unit,
+            literal_scale: None,
+        })
+    }
+
+    fn div(self, rhs: Self) -> Option<Self> {
+        if rhs.v.abs() < 1e-30 {
+            return None;
+        }
+        let (v, unit) = match (self.unit, rhs.unit) {
+            (u, Unit::None) => (self.v / rhs.v, u),
+            (Unit::None, Unit::Temp(t)) => (self.v / rhs.v, Unit::Temp(t)),
+            (Unit::None, Unit::Scaled(1)) if rhs.literal_scale.is_some() => {
+                let scale = rhs.literal_scale?;
+                (self.v * scale * scale / rhs.v, Unit::Scaled(1))
+            }
+            (Unit::None, Unit::Scaled(b)) => (self.v / rhs.v, Unit::from_exponent(-b)),
+            (Unit::Scaled(a), Unit::Scaled(b)) => (self.v / rhs.v, Unit::from_exponent(a - b)),
+            _ => return None,
+        };
+        Some(Self {
+            v,
+            unit,
+            literal_scale: None,
+        })
     }
 }
 
-fn split_trailing_multiplicative_unit(s: &str, domain: UnitDomain) -> Option<(&str, f64)> {
-    // Only needed when the expression ends with `) <unit>` so token-level unit parsing wouldn't catch it
-    let idx = s.rfind(')')?;
-    let after = s[idx + 1..].trim();
-    if after.is_empty() {
-        return None;
+impl Unit {
+    fn from_exponent(n: i32) -> Self {
+        if n == 0 {
+            Self::None
+        } else {
+            Self::Scaled(n)
+        }
     }
-    let scale = unit_scale_for_token(after, domain)?;
-    Some((&s[..=idx], scale))
 }
+
+const LENGTH_UNITS_M: &[(&str, f64)] = &[
+    ("um", 1e-6),
+    ("mm", 1e-3),
+    ("cm", 1e-2),
+    ("m", 1.0),
+    ("in", 0.0254),
+    ("inch", 0.0254),
+    ("inches", 0.0254),
+    ("\"", 0.0254),
+    ("mil", 2.54e-5),
+    ("mils", 2.54e-5),
+    ("ft", 0.3048),
+];
+/// Letter case matters here: `mW`/`MW` and `mPa`/`MPa` differ by nine orders of magnitude.
+const POWER_UNITS_W: &[(&str, f64)] = &[
+    ("mW", 1e-3),
+    ("mw", 1e-3),
+    ("W", 1.0),
+    ("w", 1.0),
+    ("kW", 1e3),
+    ("kw", 1e3),
+    ("KW", 1e3),
+    ("MW", 1e6),
+];
+const PRESSURE_UNITS_PA: &[(&str, f64)] = &[
+    ("Pa", 1.0),
+    ("pa", 1.0),
+    ("kPa", 1e3),
+    ("kpa", 1e3),
+    ("KPA", 1e3),
+    ("MPa", 1e6),
+    ("mpa", 1e6),
+    ("MPA", 1e6),
+    ("bar", 1e5),
+    ("Bar", 1e5),
+    ("BAR", 1e5),
+    ("mbar", 1e2),
+    ("atm", 101_325.0),
+    ("ATM", 101_325.0),
+    ("psi", 6_894.757),
+    ("PSI", 6_894.757),
+];
+const VELOCITY_UNITS_M_S: &[(&str, f64)] = &[
+    ("m/s", 1.0),
+    ("mps", 1.0),
+    ("cm/s", 1e-2),
+    ("mm/s", 1e-3),
+    ("km/h", 1.0 / 3.6),
+    ("kph", 1.0 / 3.6),
+    ("fpm", 0.00508),
+    ("ft/min", 0.00508),
+];
+const CONVECTION_UNITS: &[(&str, f64)] = &[
+    ("w/m2k", 1.0),
+    ("w/m2 k", 1.0),
+    ("w/m2\u{00B7}k", 1.0),
+    ("w/m2/k", 1.0),
+    ("w/(m2k)", 1.0),
+    ("w/(m2 k)", 1.0),
+    ("w/(m2\u{00B7}k)", 1.0),
+    ("w/(m2*k)", 1.0),
+];
+const CONTACT_UNITS_MM2: &[(&str, f64)] = &[
+    ("mm2k/w", 1.0),
+    ("mm2 k/w", 1.0),
+    ("mm2\u{00B7}k/w", 1.0),
+    ("mm2*k/w", 1.0),
+    ("m2k/w", 1e6),
+    ("m2 k/w", 1e6),
+    ("m2\u{00B7}k/w", 1e6),
+    ("m2*k/w", 1e6),
+];
+const TEMP_UNITS: &[(&str, TempUnit)] = &[
+    ("\u{00B0}c", TempUnit::Celsius),
+    ("degc", TempUnit::Celsius),
+    ("c", TempUnit::Celsius),
+    ("\u{B3C4}", TempUnit::Celsius),
+    ("\u{00B0}f", TempUnit::Fahrenheit),
+    ("degf", TempUnit::Fahrenheit),
+    ("f", TempUnit::Fahrenheit),
+    ("k", TempUnit::Kelvin),
+];
+
+/// Longest entry of `table` that `s` starts with and that is not merely the beginning of a longer word.
+fn match_unit<T: Copy>(s: &str, table: &[(&str, T)], ignore_case: bool) -> Option<(usize, T)> {
+    table
+        .iter()
+        .filter(|(name, _)| {
+            s.get(..name.len()).is_some_and(|head| {
+                if ignore_case {
+                    head.eq_ignore_ascii_case(name)
+                } else {
+                    head == *name
+                }
+            }) && !s[name.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() && name.ends_with(char::is_alphanumeric))
+        })
+        .max_by_key(|(name, _)| name.len())
+        .map(|&(name, t)| (name.len(), t))
+}
+
+/// Nested parentheses/signs beyond this are not something a person types.
+const MAX_EXPR_DEPTH: usize = 64;
 
 struct ExprParser<'a> {
-    bytes: &'a [u8],
     src: &'a str,
     pos: usize,
     domain: UnitDomain,
+    depth: usize,
 }
 
-impl<'a> ExprParser<'a> {
-    fn new(src: &'a str, domain: UnitDomain) -> Self {
-        Self {
-            bytes: src.as_bytes(),
-            src,
-            pos: 0,
-            domain,
+impl ExprParser<'_> {
+    fn rest(&self) -> &str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn eat(&mut self, ch: char) -> bool {
+        let hit = self.peek() == Some(ch);
+        if hit {
+            self.pos += ch.len_utf8();
         }
+        hit
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
+        let trimmed = self.rest().trim_start().len();
+        self.pos = self.src.len() - trimmed;
     }
 
-    fn parse_expr(&mut self) -> Option<f64> {
+    fn parse_expr(&mut self) -> Option<Quantity> {
         let mut lhs = self.parse_term()?;
         loop {
             self.skip_ws();
-            if self.pos >= self.bytes.len() {
-                break;
-            }
-            let op = self.bytes[self.pos];
-            if op == b'+' || op == b'-' {
-                self.pos += 1;
-                let rhs = self.parse_term()?;
-                if op == b'+' {
-                    lhs += rhs;
-                } else {
-                    lhs -= rhs;
-                }
+            let sign = if self.eat('+') {
+                1.0
+            } else if self.eat('-') {
+                -1.0
             } else {
-                break;
-            }
+                return Some(lhs);
+            };
+            lhs = lhs.add(self.parse_term()?, sign)?;
         }
-        Some(lhs)
     }
 
-    fn parse_term(&mut self) -> Option<f64> {
+    fn parse_term(&mut self) -> Option<Quantity> {
         let mut lhs = self.parse_unary()?;
         loop {
             self.skip_ws();
-            if self.pos >= self.bytes.len() {
-                break;
-            }
-            let op = self.bytes[self.pos];
-            if op == b'*' || op == b'/' {
-                self.pos += 1;
-                let rhs = self.parse_unary()?;
-                if op == b'*' {
-                    lhs *= rhs;
-                } else {
-                    if rhs.abs() < 1e-30 {
-                        return None;
-                    }
-                    lhs /= rhs;
-                }
+            if self.eat('*') || self.eat('\u{00B7}') {
+                lhs = lhs.mul(self.parse_unary()?)?;
+            } else if self.eat('/') {
+                lhs = lhs.div(self.parse_unary()?)?;
             } else {
+                return Some(lhs);
+            }
+        }
+    }
+
+    fn parse_unary(&mut self) -> Option<Quantity> {
+        let mut negative = false;
+        loop {
+            self.skip_ws();
+            if self.eat('-') {
+                negative = !negative;
+            } else if !self.eat('+') {
                 break;
             }
         }
-        Some(lhs)
+        let mut q = self.parse_primary()?;
+        if negative {
+            q.v = -q.v;
+        }
+        Some(q)
     }
 
-    fn parse_unary(&mut self) -> Option<f64> {
-        self.skip_ws();
-        if self.pos < self.bytes.len() {
-            if self.bytes[self.pos] == b'+' {
-                self.pos += 1;
-                return self.parse_unary();
-            }
-            if self.bytes[self.pos] == b'-' {
-                self.pos += 1;
-                return self.parse_unary().map(|v| -v);
-            }
-        }
-        self.parse_primary()
-    }
-
-    fn parse_primary(&mut self) -> Option<f64> {
-        self.skip_ws();
-        if self.pos >= self.bytes.len() {
-            return None;
-        }
-        if self.bytes[self.pos] == b'(' {
-            self.pos += 1;
-            let val = self.parse_expr()?;
-            self.skip_ws();
-            if self.pos >= self.bytes.len() || self.bytes[self.pos] != b')' {
+    fn parse_primary(&mut self) -> Option<Quantity> {
+        if self.eat('(') {
+            self.depth += 1;
+            if self.depth > MAX_EXPR_DEPTH {
                 return None;
             }
-            self.pos += 1;
-            return Some(val);
+            let inner = self.parse_expr()?;
+            self.skip_ws();
+            if !self.eat(')') {
+                return None;
+            }
+            self.depth -= 1;
+            let mut q = self.apply_unit(Quantity {
+                literal_scale: None,
+                ..inner
+            })?;
+            q.literal_scale = None;
+            return Some(q);
         }
+        let num = self.parse_number()?;
+        self.apply_unit(Quantity::plain(num))
+    }
 
-        // Parse floating-point literal (supports `12`, `12.5`, `.5`, `1.2e-3`)
+    /// Applies the unit written right after a number or a closing parenthesis, if there is one.
+    fn apply_unit(&mut self, q: Quantity) -> Option<Quantity> {
         let start = self.pos;
-        let mut saw_digit = false;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            self.pos += 1;
-            saw_digit = true;
+        self.skip_ws();
+        if self.eat('%') {
+            let scale = if self.domain == UnitDomain::Percent {
+                1.0
+            } else {
+                0.01
+            };
+            return Some(Quantity {
+                v: q.v * scale,
+                ..q
+            });
         }
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
-            self.pos += 1;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
-                saw_digit = true;
+        if self.domain == UnitDomain::TempC {
+            let Some((len, t)) = match_unit(self.rest(), TEMP_UNITS, true) else {
+                self.pos = start;
+                return Some(q);
+            };
+            self.pos += len;
+            return (q.unit == Unit::None).then_some(Quantity {
+                unit: Unit::Temp(t),
+                ..q
+            });
+        }
+        let (table, ignore_case, per_target): (&[(&str, f64)], bool, f64) = match self.domain {
+            UnitDomain::PowerW => (POWER_UNITS_W, false, 1.0),
+            UnitDomain::LengthMm => (LENGTH_UNITS_M, true, 1e3),
+            UnitDomain::LengthM => (LENGTH_UNITS_M, true, 1.0),
+            UnitDomain::PressureBar => (PRESSURE_UNITS_PA, false, 1e-5),
+            UnitDomain::PressureKpa => (PRESSURE_UNITS_PA, false, 1e-3),
+            UnitDomain::VelocityMs => (VELOCITY_UNITS_M_S, true, 1.0),
+            UnitDomain::ConvectionH => (CONVECTION_UNITS, true, 1.0),
+            UnitDomain::ContactResMm2 => (CONTACT_UNITS_MM2, true, 1.0),
+            UnitDomain::Dimensionless | UnitDomain::Percent | UnitDomain::TempC => {
+                (&[], false, 1.0)
+            }
+        };
+        let Some((len, scale)) = match_unit(self.rest(), table, ignore_case) else {
+            self.pos = start;
+            return Some(q);
+        };
+        self.pos += len;
+        let scale = scale * per_target;
+        (q.unit == Unit::None).then_some(Quantity {
+            v: q.v * scale,
+            unit: Unit::Scaled(1),
+            literal_scale: Some(scale),
+        })
+    }
+
+    /// Floating-point literal: `12`, `12.5`, `.5`, `1.2e-3`, `1,200`.
+    fn parse_number(&mut self) -> Option<f64> {
+        let bytes = self.src.as_bytes();
+        let start = self.pos;
+        let mut i = start;
+        let digits = |mut k: usize| {
+            while bytes.get(k).is_some_and(u8::is_ascii_digit) {
+                k += 1;
+            }
+            k
+        };
+        i = digits(i);
+        let int_len = i - start;
+        // Thousands separators: every group after the first must have exactly three digits.
+        if (1..=3).contains(&int_len) {
+            while bytes.get(i) == Some(&b',') {
+                let group = digits(i + 1);
+                if group - (i + 1) != 3 {
+                    return None;
+                }
+                i = group;
             }
         }
-        if !saw_digit {
+        let mut n_digits = int_len;
+        if bytes.get(i) == Some(&b'.') {
+            let frac = digits(i + 1);
+            n_digits += frac - (i + 1);
+            i = frac;
+        }
+        if n_digits == 0 {
             return None;
         }
-        if self.pos < self.bytes.len()
-            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
-        {
-            let save = self.pos;
-            self.pos += 1;
-            if self.pos < self.bytes.len()
-                && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
-            {
-                self.pos += 1;
-            }
-            let exp_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
-            }
-            if self.pos == exp_start {
-                self.pos = save;
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(bytes.get(i + 1), Some(b'+' | b'-')));
+            let exp = digits(i + 1 + sign);
+            if exp > i + 1 + sign {
+                i = exp;
             }
         }
-
-        let mut num: f64 = self.src[start..self.pos].parse().ok()?;
-
-        // Check optional unit token immediately following the number (e.g., `35mm`, `1.5 in`, `2.5 m/s`, `68%`)
-        self.skip_ws();
-        let u_start = self.pos;
-        while self.pos < self.src.len() {
-            let ch = self.src[self.pos..].chars().next()?;
-            let is_unit_char = ch.is_alphabetic()
-                || matches!(ch, '%' | '°' | '℃' | '℉' | 'µ' | '²' | '·' | '"')
-                || (ch == '/'
-                    && self.pos > u_start
-                    && self.src[self.pos + 1..]
-                        .chars()
-                        .next()
-                        .is_some_and(|nx| nx.is_alphabetic()));
-            if is_unit_char {
-                self.pos += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if self.pos > u_start {
-            let unit_tok = &self.src[u_start..self.pos];
-            let scale = unit_scale_for_token(unit_tok, self.domain)?;
-            num *= scale;
-        }
-
-        Some(num)
+        self.pos = i;
+        self.src[start..i].replace(',', "").parse().ok()
     }
-}
-
-fn eval_arith_with_units(s: &str, domain: UnitDomain) -> Option<f64> {
-    let mut parser = ExprParser::new(s, domain);
-    let val = parser.parse_expr()?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return None;
-    }
-    Some(val)
 }
 
 /// High-ergonomics floating-point engineering control with `[-]`/`[+]` fine-stepping,
@@ -520,7 +694,11 @@ impl<'a> SmartParam<'a> {
         let min_v = *self.range.start();
         let max_v = *self.range.end();
         let eps = (self.step * 0.05).max(1e-6);
-        let is_non_default = (*self.val - self.default_val).abs() > eps;
+        // A NaN also counts as "not the default", so the reset button offers a way out of it.
+        let is_non_default = self.val.is_nan() || (*self.val - self.default_val).abs() > eps;
+        // A value loaded from a project or CAD file may lie outside the slider span: keep it until it is edited.
+        let lo = min_v.min(*self.val);
+        let hi = max_v.max(*self.val);
 
         ui.push_id(self.id_salt, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -612,7 +790,9 @@ impl<'a> SmartParam<'a> {
             let mut slider_rect_opt: Option<Rect> = None;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let btn_sz = Vec2::new(25.0, 24.0);
+                // Follows the style's interactive height, which mobile layouts raise for touch.
+                let btn_h = ui.spacing().interact_size.y.max(24.0);
+                let btn_sz = Vec2::new(btn_h.max(25.0), btn_h);
 
                 if ui
                     .add_enabled(
@@ -628,7 +808,7 @@ impl<'a> SmartParam<'a> {
                     ))
                     .clicked()
                 {
-                    *self.val = (*self.val - eff_step).clamp(min_v, max_v);
+                    *self.val = (*self.val - eff_step).clamp(lo, hi);
                     out.drag_started = true;
                     out.committed = true;
                 }
@@ -640,17 +820,33 @@ impl<'a> SmartParam<'a> {
                 ui.spacing_mut().slider_width = (avail_w - value_box_w).max(46.0);
 
                 let domain = self.domain;
+                let own_unit = self.suffix.trim().to_owned();
+                let decimals = match self.decimals {
+                    Some(d) => d,
+                    None if self.step >= 1.0 && !self.logarithmic => 1,
+                    None => 3,
+                };
+                let before = *self.val;
                 let mut slider = Slider::new(self.val, self.range.clone())
+                    .clamping(SliderClamping::Edits)
+                    .update_while_editing(false)
                     .logarithmic(self.logarithmic)
                     .smart_aim(!mods.shift)
                     .suffix(self.suffix)
-                    .custom_parser(move |s| parse_engineering_expr(s, domain));
-                if let Some(d) = self.decimals {
-                    slider = slider.fixed_decimals(d);
-                } else if self.step >= 1.0 && !self.logarithmic {
-                    slider = slider.max_decimals(1);
-                } else {
-                    slider = slider.max_decimals(3);
+                    .max_decimals(decimals)
+                    .custom_parser(move |s| {
+                        // Units outside the convertible domains (`kg/s`, `m²`) are accepted as displayed.
+                        let s = s.trim();
+                        let bare = match domain {
+                            UnitDomain::Dimensionless if !own_unit.is_empty() => {
+                                s.strip_suffix(own_unit.as_str()).unwrap_or(s)
+                            }
+                            _ => s,
+                        };
+                        parse_engineering_expr(bare, domain)
+                    });
+                if self.decimals.is_some() {
+                    slider = slider.fixed_decimals(decimals);
                 }
                 if mods.shift && !self.logarithmic {
                     slider = slider.step_by((self.step * 0.1).max(1e-5));
@@ -663,7 +859,13 @@ impl<'a> SmartParam<'a> {
                 if resp.drag_started() {
                     out.drag_started = true;
                 }
-                if resp.changed() {
+                // Leaving the text box without typing re-parses the rounded text; that is not an edit.
+                let only_reformatted = !resp.dragged()
+                    && before.is_finite()
+                    && format!("{before:.decimals$}").parse::<f64>() == Ok(*self.val);
+                if resp.changed() && only_reformatted {
+                    *self.val = before;
+                } else if resp.changed() {
                     if resp.dragged() {
                         out.preview_changed = true;
                     } else {
@@ -677,10 +879,9 @@ impl<'a> SmartParam<'a> {
 
                 // Mouse-wheel fine adjust when hovering with Shift or Alt held (prevents accidental scroll-area hijacking)
                 if resp.hovered() && (mods.shift || mods.alt) {
-                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll_y.abs() > 0.5 {
-                        let dir = if scroll_y > 0.0 { 1.0 } else { -1.0 };
-                        *self.val = (*self.val + dir * eff_step).clamp(min_v, max_v);
+                    let notches = take_wheel_notches(ui);
+                    if notches != 0.0 {
+                        *self.val = (*self.val + notches * eff_step).clamp(lo, hi);
                         out.drag_started = true;
                         out.committed = true;
                     }
@@ -700,7 +901,7 @@ impl<'a> SmartParam<'a> {
                     ))
                     .clicked()
                 {
-                    *self.val = (*self.val + eff_step).clamp(min_v, max_v);
+                    *self.val = (*self.val + eff_step).clamp(lo, hi);
                     out.drag_started = true;
                     out.committed = true;
                 }
@@ -946,5 +1147,113 @@ mod tests {
             None
         );
         assert_eq!(parse_engineering_expr("(10 + 5", UnitDomain::PowerW), None);
+    }
+
+    fn close(raw: &str, domain: UnitDomain, want: f64) {
+        let got = parse_engineering_expr(raw, domain);
+        assert!(
+            got.is_some_and(|v| (v - want).abs() <= 1e-9 * want.abs().max(1.0)),
+            "{raw:?} in {domain:?}: got {got:?}, want {want}"
+        );
+    }
+
+    #[test]
+    fn fraction_with_a_unit_is_a_fraction_of_that_unit() {
+        close("1/2in", UnitDomain::LengthMm, 12.7);
+        close("3/8 in", UnitDomain::LengthM, 0.009_525);
+        close("100/2 mW", UnitDomain::PowerW, 0.05);
+        close("10mm / 2mm", UnitDomain::LengthMm, 5.0);
+        // An inverse length or an area is not a length.
+        for bad in ["10 / (2 in)", "2mm * 3mm", "(10 mm) in"] {
+            assert_eq!(parse_engineering_expr(bad, UnitDomain::LengthMm), None);
+        }
+    }
+
+    #[test]
+    fn unit_after_a_group_applies_to_that_group_only() {
+        close("10 mm + (1.2+0.3) in", UnitDomain::LengthMm, 48.1);
+        close("5 + (60+40) mW", UnitDomain::PowerW, 5.1);
+        close("2*(60+40) mW", UnitDomain::PowerW, 0.2);
+        close("(1.2 + 0.3) in", UnitDomain::LengthMm, 38.1);
+    }
+
+    #[test]
+    fn micro_sign_variants_and_cjk_unit_glyphs_are_accepted() {
+        for raw in ["35 um", "35 \u{00B5}m", "35 \u{03BC}m", "35\u{339B}"] {
+            close(raw, UnitDomain::LengthMm, 0.035);
+        }
+        close("12\u{339C}", UnitDomain::LengthMm, 12.0);
+        close("1.5\u{339D}", UnitDomain::LengthMm, 15.0);
+        close("2\u{33BE}", UnitDomain::PowerW, 2000.0);
+        close("\u{FF11}\u{FF12}\u{FF0E}\u{FF15}", UnitDomain::PowerW, 12.5);
+        close("65 \u{00D7} 2 \u{00F7} 4", UnitDomain::PowerW, 32.5);
+        close("\u{2212}5", UnitDomain::TempC, -5.0);
+        close("1,200 W", UnitDomain::PowerW, 1200.0);
+        assert_eq!(parse_engineering_expr("1,5 W", UnitDomain::PowerW), None);
+    }
+
+    #[test]
+    fn compound_convection_and_contact_units_parse() {
+        for raw in [
+            "52 W/m2K",
+            "52 W/m\u{00B2}K",
+            "52 W/m\u{00B2}\u{00B7}K",
+            "52 W/(m\u{00B2}\u{00B7}K)",
+            "52 W/(m2K)",
+        ] {
+            close(raw, UnitDomain::ConvectionH, 52.0);
+        }
+        close("25 mm2K/W", UnitDomain::ContactResMm2, 25.0);
+        close("25 mm\u{00B2}\u{00B7}K/W", UnitDomain::ContactResMm2, 25.0);
+        close("5e-5 m2K/W", UnitDomain::ContactResMm2, 50.0);
+        close("90 km/h", UnitDomain::VelocityMs, 25.0);
+        close("100 ft/min", UnitDomain::VelocityMs, 0.508);
+    }
+
+    #[test]
+    fn temperature_offsets_are_added_as_differences() {
+        close("75\u{00B0}C + 10", UnitDomain::TempC, 85.0);
+        close("300K - 10", UnitDomain::TempC, 16.85);
+        close("20\u{00B0}C + 5\u{00B0}C", UnitDomain::TempC, 25.0);
+        close("20\u{00B0}C + 9\u{00B0}F", UnitDomain::TempC, 25.0);
+        close("25 + 273.15 K", UnitDomain::TempC, 25.0);
+        close("150/2 \u{2103}", UnitDomain::TempC, 75.0);
+        close("-40\u{00B0}F", UnitDomain::TempC, -40.0);
+        close("65\u{B3C4}", UnitDomain::TempC, 65.0);
+        assert_eq!(
+            parse_engineering_expr("100 / 5 K / 2 K", UnitDomain::TempC),
+            None
+        );
+    }
+
+    #[test]
+    fn hostile_input_is_rejected_without_overflowing_the_stack() {
+        let deep = "(".repeat(200_000);
+        assert_eq!(parse_engineering_expr(&deep, UnitDomain::PowerW), None);
+        let minus = "-".repeat(200_000);
+        assert_eq!(parse_engineering_expr(&minus, UnitDomain::PowerW), None);
+        for bad in [
+            "1e999", "1.2.3", "5 5", "3 +", "NaN", "inf", "\u{00B0}", "*5",
+        ] {
+            assert_eq!(parse_engineering_expr(bad, UnitDomain::PowerW), None);
+        }
+    }
+
+    #[test]
+    fn showing_an_out_of_range_value_does_not_change_it() {
+        // A 500 W body opened in a control whose slider spans 0..=300 W must stay 500 W.
+        for start in [500.0_f64, 0.05, 58.333_333] {
+            let mut v = start;
+            let mut change = SmartChange::default();
+            egui::__run_test_ui(|ui| {
+                change.merge(
+                    SmartParam::new("t", "Q", &mut v, 1.0..=300.0, 5.0, 65.0)
+                        .unit(" W", UnitDomain::PowerW)
+                        .show(ui, Lang::En),
+                );
+            });
+            assert_eq!(v, start);
+            assert!(!change.any(), "{start} reported {change:?}");
+        }
     }
 }
