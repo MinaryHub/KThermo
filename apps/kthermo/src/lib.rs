@@ -74,7 +74,10 @@ fn sync_gpu_scene_and_commercial(
     if state.cae.gpu_bench_requested {
         state.cae.gpu_bench_requested = false;
         let [nx, ny, nz] = state.cae.gpu_bench_dims;
-        let iters = state.cae.gpu_bench_iters;
+        let iters = state
+            .cae
+            .gpu_bench_iters
+            .max(crate::gpu_solver::sweeps_to_steady_state(nz));
         match crate::gpu_solver::run_gpu_thermal_compute(
             device,
             queue,
@@ -85,14 +88,22 @@ fn sync_gpu_scene_and_commercial(
             adapter_info.to_string(),
         ) {
             Ok(bench) => {
+                let [nx, ny, nz] = bench.dims;
                 state.status_toast = format!(
-                    "WGSL GPU Compute 완료: {}×{}×{} ({:.1} ms, {:.1} MCells/s)",
-                    nx, ny, nz, bench.elapsed_ms, bench.throughput_mcells_per_s
+                    "{}: {nx}×{ny}×{nz} ({:.1} ms, {:.1} MCells/s)",
+                    state
+                        .lang
+                        .pick("WGSL GPU Compute 완료", "WGSL GPU Compute finished"),
+                    bench.elapsed_ms,
+                    bench.throughput_mcells_per_s
                 );
                 state.cae.gpu_bench_result = Some(bench);
             }
             Err(e) => {
-                state.status_toast = format!("GPU Compute 오류: {e}");
+                state.status_toast = format!(
+                    "{}: {e}",
+                    state.lang.pick("GPU Compute 오류", "GPU Compute error")
+                );
             }
         }
     }
@@ -869,7 +880,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 32,
                 32,
                 16,
-                60,
+                crate::gpu_solver::sweeps_to_steady_state(16),
                 adapter_info.clone(),
             ) {
                 state.cae.gpu_bench_result = Some(bench);

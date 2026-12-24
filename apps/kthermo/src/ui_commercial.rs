@@ -1766,13 +1766,21 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
-                        "GPU: {} | {}셀 × {}회 = {:.1} ms ({:.1} Mcells/s) | Tmax {:.1}°C",
+                        "GPU: {} | {} {} × {} {} = {:.1} ms ({:.1} Mcells/s) | Tmax {:.1}°C ({} ±{:.2} K)",
                         gb.adapter_info,
                         gb.total_cells,
+                        lang.pick("셀", "cells"),
                         gb.iterations,
+                        lang.pick("회", "sweeps"),
                         gb.elapsed_ms,
                         gb.throughput_mcells_per_s,
-                        gb.t_max_c
+                        gb.t_max_c,
+                        if gb.is_converged() {
+                            lang.pick("정상상태 수렴", "steady state")
+                        } else {
+                            lang.pick("미수렴", "NOT converged")
+                        },
+                        gb.error_estimate_k
                     ))
                     .size(11.3)
                     .color(Color32::from_rgb(216, 180, 254)),
