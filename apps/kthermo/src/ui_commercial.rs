@@ -8,7 +8,7 @@
 
 use egui::{Color32, Pos2, Rect, RichText, ScrollArea, Stroke, Ui, Vec2};
 
-use kthermo_core::cfd3d::{solve_cfd_3d_navier_stokes, Cfd3DConfig, Cfd3DSolution};
+use kthermo_core::cfd3d::{Cfd3DConfig, Cfd3DSolution};
 use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::export_cae::{
     compare_flir_csv, export_fmi2_model, export_pdf_report, export_vtk_volume,
@@ -19,9 +19,10 @@ use kthermo_core::industry_physics::{
     solve_joule_heating, BatteryRunawayConfig, BatteryRunawayResult, DelphiCompactModel,
     JouleHeatingResult, JouleHeatingSpec, PcbEffectiveConductivity, PcbViaSpec,
 };
+use kthermo_core::mesh3d::{ThermalPreset3D, ThermalScene3D};
 use kthermo_core::optimize_uq::{
     pareto_to_heatsink_params, run_monte_carlo_uq, run_pareto_optimization, MonteCarloUqConfig,
-    MonteCarloUqResult, ParetoOptConfig, ParetoOptResult,
+    MonteCarloUqResult, ParetoDesignPoint, ParetoOptConfig, ParetoOptResult,
 };
 use kthermo_core::post3d::{compute_ab_diff, extract_cut_plane_2d, AbDiffSummary, CutPlaneSlice2D};
 use kthermo_core::radiation_s2s::{analyze_scene_s2s_radiation, S2SRadiationResult};
@@ -35,7 +36,7 @@ use crate::gpu_solver::GpuComputeBenchmark;
 use crate::i18n::{Lang, UxLevel, WorkspaceTab};
 use crate::renderer3d::{FieldMode3D, PickedBodyFace};
 use crate::smart_controls::{PresetChip, SmartParam, SmartUsizeParam, UnitDomain};
-use crate::ui::AppState;
+use crate::ui::{AppState, StudyKind};
 use crate::ui_guided::{draw_help_button, HelpTopic};
 #[cfg(not(target_os = "android"))]
 use kthermo_core::updater::open_path_in_os;
@@ -67,6 +68,8 @@ pub struct CommercialCaeState {
     pub cut_plane_axis: usize,
     pub cut_plane_frac: f32,
     pub flir_result: Option<FlirComparisonResult>,
+    /// Measured file the comparison belongs to; `None` for the built-in synthetic demo.
+    pub flir_file: Option<String>,
     pub pdf_doc_id: String,
     pub pdf_engineer: String,
     pub stretched_grid_info: Option<(usize, usize, usize, f32)>,
@@ -87,8 +90,12 @@ pub struct CommercialCaeState {
     // Phase 3: Pareto, Monte Carlo UQ, SIMP Topology Opt, WGSL GPU Compute
     pub pareto_cfg: ParetoOptConfig,
     pub pareto_result: Option<ParetoOptResult>,
+    /// Settings `pareto_result` was computed with; the sliders may have moved since.
+    pub pareto_run_cfg: ParetoOptConfig,
     pub uq_cfg: MonteCarloUqConfig,
     pub uq_result: Option<MonteCarloUqResult>,
+    /// Temperature limit `uq_result` was judged against.
+    pub uq_limit_c: f64,
     pub topo_cfg: TopologyOptConfig,
     pub topo_result: Option<TopologyOptResult>,
     pub topo_preview_active: bool,
@@ -122,6 +129,7 @@ impl Default for CommercialCaeState {
             cut_plane_axis: 2,
             cut_plane_frac: 0.25,
             flir_result: None,
+            flir_file: None,
             pdf_doc_id: "KT-2026-001".into(),
             pdf_engineer: "Thermal Lead".into(),
             stretched_grid_info: None,
@@ -138,8 +146,10 @@ impl Default for CommercialCaeState {
             delphi_ctm: None,
             pareto_cfg: ParetoOptConfig::default(),
             pareto_result: None,
+            pareto_run_cfg: ParetoOptConfig::default(),
             uq_cfg: MonteCarloUqConfig::default(),
             uq_result: None,
+            uq_limit_c: MonteCarloUqConfig::default().target_max_temp_c,
             topo_cfg: TopologyOptConfig::default(),
             topo_result: None,
             topo_preview_active: false,
@@ -151,6 +161,82 @@ impl Default for CommercialCaeState {
         }
     }
 }
+
+/// Runs the tolerance study around the solved model.
+///
+/// The study scales one junction-to-ambient resistance, so it only applies to models whose peak
+/// temperature really follows from heat load × resistance.
+fn uq_for_solution(
+    base: &MonteCarloUqConfig,
+    sol: &ThermalSolution3D,
+    t_ambient_k: f64,
+) -> Option<(MonteCarloUqConfig, MonteCarloUqResult)> {
+    let r = sol.r_theta_ja_k_w.filter(|r| r.is_finite() && *r > 0.0)?;
+    let typical = MonteCarloUqConfig::default();
+    let cfg = MonteCarloUqConfig {
+        nominal_power_w: sol.total_heat_in_w,
+        nominal_r_theta_k_w: r,
+        // The interface keeps its typical share of the total; a fixed value could exceed it.
+        nominal_r_tim_k_w: r * typical.nominal_r_tim_k_w / typical.nominal_r_theta_k_w,
+        nominal_t_amb_c: t_ambient_k - 273.15,
+        ..base.clone()
+    };
+    let res = run_monte_carlo_uq(&cfg);
+    ((res.nominal_temp_c - (sol.t_max_k - 273.15)).abs() < 1.0).then_some((cfg, res))
+}
+
+fn run_uq(state: &mut AppState) {
+    let Some(sol) = state.current_solution() else {
+        return;
+    };
+    match uq_for_solution(&state.cae.uq_cfg, &sol, state.scene_3d.t_ambient_k) {
+        Some((cfg, res)) => {
+            state.cae.uq_limit_c = cfg.target_max_temp_c;
+            state.cae.uq_cfg = cfg;
+            state.cae.uq_result = Some(res);
+        }
+        None => {
+            state.cae.uq_result = None;
+            state.status_toast = state
+                .lang
+                .pick(
+                    "이 모델은 단일 열저항(Rθ_ja)으로 표현되지 않아 공차 해석을 적용할 수 없습니다",
+                    "Cannot run the tolerance study: this model has no single Rθ_ja",
+                )
+                .into();
+        }
+    }
+}
+
+/// Searches with the current settings. Returns the balanced design.
+fn run_pareto(state: &mut AppState) -> ParetoDesignPoint {
+    let res = run_pareto_optimization(&state.cae.pareto_cfg);
+    let knee = res.knee_design.clone();
+    state.cae.pareto_run_cfg = state.cae.pareto_cfg.clone();
+    state.cae.pareto_result = Some(res);
+    knee
+}
+
+/// Replaces the model with a Pareto design (one undo step) and starts the 3D solve.
+pub fn apply_pareto_design(state: &mut AppState, design: &ParetoDesignPoint) {
+    if state.cae.baseline_solution.is_none() {
+        if let Some(ref sol) = state.solution_3d {
+            state.cae.baseline_solution = Some(sol.clone());
+            state.cae.baseline_label = format!("Base A ({:.1}°C)", sol.t_max_k - 273.15);
+        }
+    }
+    let hp = pareto_to_heatsink_params(&state.cae.pareto_run_cfg, design);
+    let mut scene = ThermalScene3D::from_heatsink(&hp);
+    scene.cfd.enabled = true;
+    scene.cfd.inlet_velocity_m_s = design.air_velocity_m_s;
+    // The history entry must hold the old parameters, so they change after it is taken.
+    state.replace_scene(scene, Some(ThermalPreset3D::CpuFinnedHeatsink));
+    state.heatsink_params = hp;
+    state.start_3d_solver_async();
+}
+
+/// Default value and drag speed for the quick face condition of each kind.
+const QUICK_BC: [(f64, f64); 3] = [(15_000.0, 100.0), (60.0, 0.5), (25.0, 0.5)];
 
 fn card_frame() -> egui::Frame {
     egui::Frame::NONE
@@ -333,22 +419,13 @@ fn draw_beginner_commercial_summary_cards(ui: &mut Ui, state: &mut AppState, lan
                     .small_button(lang.pick("3D 모델에 적용 →", "Apply to 3D →"))
                     .clicked()
                 {
-                    state.push_undo_snapshot();
-                    let new_hp = pareto_to_heatsink_params(&state.cae.pareto_cfg, k);
-                    state.heatsink_params = new_hp;
-                    state.active_preset_3d =
-                        kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
-                    state.scene_3d =
-                        kthermo_core::mesh3d::ThermalScene3D::from_heatsink(&state.heatsink_params);
-                    state.sync_hidden_bodies_len();
-                    state.mesh_dirty_gpu = true;
+                    apply_pareto_design(state, k);
                     state.tab = WorkspaceTab::Thermal3D;
-                    state.start_3d_solver_async();
                 }
             });
             ui.label(
-                RichText::new(format!(
-                    "{} · {} {}개 · {:.1}mm · {:.1}m/s  →  Tmax {:.1}°C · {:.0}g · ΔP {:.1}Pa",
+                RichText::new(if lang == Lang::Ko { format!(
+                    "{} · {} {}개 · {:.1}mm · {:.1}m/s  →  Tmax {:.1}°C (1D 모델) · {:.0}g · ΔP {:.1}Pa",
                     lang.pick("추천 균형안", "Balanced Knee"),
                     lang.pick("핀", "Fins"),
                     k.fin_count,
@@ -357,7 +434,17 @@ fn draw_beginner_commercial_summary_cards(ui: &mut Ui, state: &mut AppState, lan
                     k.t_max_c,
                     k.mass_g,
                     k.pressure_drop_pa
-                ))
+                ) } else { format!(
+                    "{} · {} {} · {:.1}mm · {:.1}m/s  →  Tmax {:.1}°C (1D model) · {:.0}g · ΔP {:.1}Pa",
+                    lang.pick("추천 균형안", "Balanced Knee"),
+                    lang.pick("핀", "Fins"),
+                    k.fin_count,
+                    k.fin_height_mm,
+                    k.air_velocity_m_s,
+                    k.t_max_c,
+                    k.mass_g,
+                    k.pressure_drop_pa
+                ) })
                 .size(11.6)
                 .color(Color32::from_rgb(226, 232, 240)),
             );
@@ -424,7 +511,7 @@ fn draw_beginner_commercial_summary_cards(ui: &mut Ui, state: &mut AppState, lan
                     .rect_filled(rect, 5.0, Color32::from_rgb(12, 18, 28));
                 let n = uq.histogram_bins.len() as f32;
                 let bw = (rect.width() - 8.0) / n.max(1.0);
-                let lim_c = state.cae.uq_cfg.target_max_temp_c;
+                let lim_c = state.cae.uq_limit_c;
                 for (i, (temp_c, cnt)) in uq.histogram_bins.iter().enumerate() {
                     let frac = (*cnt as f32 / max_cnt).clamp(0.04, 1.0);
                     let bh = frac * (rect.height() - 10.0);
@@ -469,7 +556,10 @@ fn draw_beginner_commercial_summary_cards(ui: &mut Ui, state: &mut AppState, lan
             ui.label(
                 RichText::new(format!(
                     "{}: {:.1}%  ·  {}: {:.0}%  ·  Tmax {:.1}°C",
-                    lang.pick("열저항 컴플라이언스 개선", "Thermal Compliance Reduction"),
+                    lang.pick(
+                        "초기 균일안 대비 컴플라이언스 저감",
+                        "Compliance reduction vs uniform start"
+                    ),
                     topo.compliance_reduction_pct,
                     lang.pick("재료 사용 비율", "Volume Fraction"),
                     topo.achieved_volume_fraction * 100.0,
@@ -510,7 +600,7 @@ fn draw_beginner_commercial_summary_cards(ui: &mut Ui, state: &mut AppState, lan
                     cfd.max_speed_m_s,
                     lang.pick("압력강하", "dP"),
                     cfd.pressure_drop_pa,
-                    lang.pick("출구 최고온도", "Outlet max"),
+                    lang.pick("최고 유체온도", "Hottest air"),
                     cfd.t_outlet_max_c
                 ))
                 .size(11.6)
@@ -630,44 +720,33 @@ fn draw_beginner_commercial_wizard(ui: &mut Ui, state: &mut AppState, lang: Lang
                         .clicked()
                     {
                         if let Some(ref sol) = state.solution_3d {
-                            if state.cae.baseline_solution.is_none() {
-                                state.cae.baseline_solution = Some(sol.clone());
-                                state.cae.baseline_label =
-                                    format!("Base A ({:.1}°C)", sol.t_max_k - 273.15);
-                            }
                             if sol.total_heat_in_w > 1.0 {
                                 state.cae.pareto_cfg.heat_load_w = sol.total_heat_in_w;
                             }
                         }
-                        state.push_undo_snapshot();
-                        let pr = run_pareto_optimization(&state.cae.pareto_cfg);
-                        let k = pr.knee_design.clone();
-                        state.heatsink_params =
-                            pareto_to_heatsink_params(&state.cae.pareto_cfg, &k);
-                        state.active_preset_3d =
-                            kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
-                        state.scene_3d = kthermo_core::mesh3d::ThermalScene3D::from_heatsink(
-                            &state.heatsink_params,
-                        );
-                        state.scene_3d.cfd.enabled = true;
-                        state.scene_3d.cfd.inlet_velocity_m_s = k.air_velocity_m_s;
-                        let (mn, mx) = state.scene_3d.bounds();
-                        state.camera.fit_bounds(mn, mx);
-                        state.cae.pareto_result = Some(pr);
+                        state.cae.pareto_cfg.t_ambient_c = state.scene_3d.t_ambient_k - 273.15;
+                        let knee = run_pareto(state);
+                        apply_pareto_design(state, &knee);
                         state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
-                        state.run_3d_solver();
                     }
                     if let Some(ref pr) = state.cae.pareto_result {
                         let k = &pr.knee_design;
                         ui.label(
-                            RichText::new(format!(
-                                "★ 핀 {}개 · 높이 {:.0}mm · 풍속 {:.1}m/s → {:.1}°C ({:.0}g)",
+                            RichText::new(if lang == Lang::Ko { format!(
+                                "★ 핀 {}개 · 높이 {:.0}mm · 풍속 {:.1}m/s → {:.1}°C (1D 모델, {:.0}g)",
                                 k.fin_count,
                                 k.fin_height_mm,
                                 k.air_velocity_m_s,
                                 k.t_max_c,
                                 k.mass_g
-                            ))
+                            ) } else { format!(
+                                "★ {} fins · {:.0} mm high · {:.1} m/s → {:.1}°C (1D model, {:.0} g)",
+                                k.fin_count,
+                                k.fin_height_mm,
+                                k.air_velocity_m_s,
+                                k.t_max_c,
+                                k.mass_g
+                            ) })
                             .size(10.8)
                             .color(Color32::from_rgb(167, 243, 208)),
                         );
@@ -713,26 +792,25 @@ fn draw_beginner_commercial_wizard(ui: &mut Ui, state: &mut AppState, lang: Lang
                         )
                         .clicked()
                     {
-                        if let Some(ref sol) = state.solution_3d {
-                            state.cae.uq_cfg.nominal_power_w = sol.total_heat_in_w.max(5.0);
-                            state.cae.uq_cfg.nominal_r_theta_k_w =
-                                sol.r_theta_ja_k_w.unwrap_or(0.58).max(0.08);
-                            state.cae.uq_cfg.nominal_t_amb_c =
-                                state.scene_3d.t_ambient_k - 273.15;
-                        }
-                        state.cae.uq_result = Some(run_monte_carlo_uq(&state.cae.uq_cfg));
+                        run_uq(state);
                         state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
                     }
                     if let Some(ref uq) = state.cae.uq_result {
                         let ok = uq.pass_probability_pct >= 99.0;
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(if lang == Lang::Ko { format!(
                                 "{} 합격률 {:.1}% · 3σ 상한 {:.1}°C (Cpk {:.2})",
-                                if ok { "● 양산 안전:" } else { "⚠ 여유 부족:" },
+                                if ok { lang.pick("● 양산 안전:", "● Production-safe:") } else { lang.pick("⚠ 여유 부족:", "⚠ Low margin:") },
                                 uq.pass_probability_pct,
                                 uq.p99_7_three_sigma_c,
                                 uq.cpk_index
-                            ))
+                            ) } else { format!(
+                                "{} yield {:.1}% · 3σ upper {:.1}°C (Cpk {:.2})",
+                                if ok { lang.pick("● 양산 안전:", "● Production-safe:") } else { lang.pick("⚠ 여유 부족:", "⚠ Low margin:") },
+                                uq.pass_probability_pct,
+                                uq.p99_7_three_sigma_c,
+                                uq.cpk_index
+                            ) })
                             .size(10.8)
                             .color(if ok {
                                 Color32::from_rgb(134, 239, 172)
@@ -776,18 +854,24 @@ fn draw_beginner_commercial_wizard(ui: &mut Ui, state: &mut AppState, lang: Lang
                         )
                         .clicked()
                     {
-                        if let Ok(res) = run_thermal_topology_opt(&state.cae.topo_cfg) {
-                            state.cae.topo_result = Some(res);
-                            state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
+                        match run_thermal_topology_opt(&state.cae.topo_cfg) {
+                            Ok(res) => {
+                                state.cae.topo_result = Some(res);
+                                state.cae.sub_tab = CommercialSubTab::OptimizeAndTopo;
+                            }
+                            Err(e) => state.status_toast = e,
                         }
                     }
                     if let Some(ref tr) = state.cae.topo_result {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "열저항 {:.0}% 개선 ({:.1}°C)",
+                                RichText::new(if lang == Lang::Ko { format!(
+                                    "초기 균일안 대비 컴플라이언스 −{:.0}% ({:.1}°C)",
                                     tr.compliance_reduction_pct, tr.t_max_c
-                                ))
+                                ) } else { format!(
+                                    "Compliance −{:.0}% vs uniform start ({:.1}°C)",
+                                    tr.compliance_reduction_pct, tr.t_max_c
+                                ) })
                                 .size(10.8)
                                 .color(Color32::from_rgb(254, 215, 170)),
                             );
@@ -899,25 +983,11 @@ fn draw_mp_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         .fill(Color32::from_rgb(14, 116, 144)),
                     )
                     .clicked()
-                {
-                    if let Some(ref sol) = state.solution_3d {
-                        match solve_cfd_3d_navier_stokes(sol, &state.cae.cfd3d_cfg) {
-                            Ok(res) => {
-                                state.cae.cfd3d_result = Some(res);
-                                state.cae.cfd3d_dirty_gpu = true;
-                                state.show_cfd_arrows = true;
-                                state.status_toast = lang
-                                    .pick(
-                                        "3D Navier-Stokes 유동 해석 완료 — 3D 뷰포트에서 유선·부력 플룸을 확인하세요!",
-                                        "3D Navier-Stokes CFD complete — inspect streamlines & plume in 3D tab!",
-                                    )
-                                    .into();
-                            }
-                            Err(e) => state.status_toast = e,
-                        }
-                    }
-                }
-                if state.cae.cfd3d_result.is_some()
+ && state.current_solution().is_some()
+ {
+ state.request_study(StudyKind::Airflow3d);
+ }
+if state.cae.cfd3d_result.is_some()
                     && ui
                         .button(lang.pick("3D 뷰포트에서 보기", "View in 3D"))
                         .clicked()
@@ -930,7 +1000,7 @@ fn draw_mp_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             if let Some(ref c3) = state.cae.cfd3d_result {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(if lang == Lang::Ko { format!(
                         "격자 {}×{}×{} | 최대속도 {:.2} m/s | 부력 상승 Wz {:.2} m/s | ΔP {:.2} Pa | 최고 유체온도 {:.1}°C | 유선 {}가닥",
                         c3.dims[0],
                         c3.dims[1],
@@ -940,7 +1010,17 @@ fn draw_mp_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         c3.pressure_drop_pa,
                         c3.t_outlet_max_c,
                         c3.streamlines.len()
-                    ))
+                    ) } else { format!(
+                        "Grid {}×{}×{} | max speed {:.2} m/s | buoyant Wz {:.2} m/s | ΔP {:.2} Pa | hottest air {:.1}°C | {} streamlines",
+                        c3.dims[0],
+                        c3.dims[1],
+                        c3.dims[2],
+                        c3.max_speed_m_s,
+                        c3.max_buoyancy_w_m_s,
+                        c3.pressure_drop_pa,
+                        c3.t_outlet_max_c,
+                        c3.streamlines.len()
+                    ) })
                     .size(11.5)
                     .color(Color32::from_rgb(186, 230, 253)),
                 );
@@ -967,19 +1047,24 @@ fn draw_mp_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             ))
             .clicked()
         {
-            if let Some(ref sol) = state.solution_3d {
-                state.cae.s2s_result = Some(analyze_scene_s2s_radiation(&state.scene_3d, sol));
+            if let Some(sol) = state.current_solution() {
+                state.cae.s2s_result = Some(analyze_scene_s2s_radiation(&state.scene_3d, &sol));
             }
         }
         if let Some(ref s2s) = state.cae.s2s_result {
             ui.add_space(4.0);
             ui.label(
-                RichText::new(format!(
+                RichText::new(if lang == Lang::Ko { format!(
                     "패치 {}면 | 부품 간 순 복사 교환: {:.2} W | 외기 복사 방열: {:.2} W",
                     s2s.patches.len(),
                     s2s.total_inter_surface_w,
                     s2s.total_ambient_rad_w
-                ))
+                ) } else { format!(
+                    "{} patches | net exchange between parts: {:.2} W | radiated to ambient: {:.2} W",
+                    s2s.patches.len(),
+                    s2s.total_inter_surface_w,
+                    s2s.total_ambient_rad_w
+                ) })
                 .size(11.5)
                 .color(Color32::from_rgb(253, 224, 71)),
             );
@@ -1029,13 +1114,19 @@ fn draw_mp_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             }
             if let Some(ref pr) = state.cae.pcb_result {
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(if lang == Lang::Ko { format!(
                         "PCB k_xy = {:.1} W/mK | k_z(비아 없음) = {:.2} -> k_z(비아 포함) = {:.2} W/mK ({:.1}× 향상)",
                         pr.k_xy_w_m_k,
                         pr.k_z_fr4_only_w_m_k,
                         pr.k_z_with_vias_w_m_k,
                         pr.k_z_enhancement_ratio
-                    ))
+                    ) } else { format!(
+                        "PCB k_xy = {:.1} W/mK | k_z (no vias) = {:.2} -> k_z (with vias) = {:.2} W/mK ({:.1}×)",
+                        pr.k_xy_w_m_k,
+                        pr.k_z_fr4_only_w_m_k,
+                        pr.k_z_with_vias_w_m_k,
+                        pr.k_z_enhancement_ratio
+                    ) })
                     .size(11.2)
                     .color(Color32::from_rgb(216, 180, 254)),
                 );
@@ -1057,14 +1148,21 @@ fn draw_mp_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             }
             if let Some(ref jr) = state.cae.joule_result {
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(if lang == Lang::Ko { format!(
                         "전류밀도 {:.1} A/mm² | 열간저항 {:.3} mΩ | 줄발열 {:.2} W | 정상온도 {:.1}°C {}",
                         jr.current_density_a_mm2,
                         jr.electrical_resistance_mohm,
                         jr.joule_power_w,
                         jr.steady_temp_c,
-                        if jr.thermal_runaway_warning { "[과열 경고!]" } else { "[안전]" }
-                    ))
+                        if jr.thermal_runaway_warning { lang.pick("[과열 경고!]", "[OVERHEATING]") } else { lang.pick("[안전]", "[OK]") }
+                    ) } else { format!(
+                        "Current density {:.1} A/mm² | hot resistance {:.3} mΩ | Joule heat {:.2} W | steady {:.1}°C {}",
+                        jr.current_density_a_mm2,
+                        jr.electrical_resistance_mohm,
+                        jr.joule_power_w,
+                        jr.steady_temp_c,
+                        if jr.thermal_runaway_warning { lang.pick("[과열 경고!]", "[OVERHEATING]") } else { lang.pick("[안전]", "[OK]") }
+                    ) })
                     .size(11.2)
                     .color(if jr.thermal_runaway_warning {
                         Color32::from_rgb(248, 113, 113)
@@ -1171,8 +1269,8 @@ fn draw_mp_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .button(lang.pick("▶ 현재 3D 모델에서 DELPHI CTM 추출", "▶ Extract DELPHI CTM"))
                 .clicked()
             {
-                if let Some(ref sol) = state.solution_3d {
-                    state.cae.delphi_ctm = Some(extract_delphi_ctm(&state.scene_3d, sol));
+                if let Some(sol) = state.current_solution() {
+                    state.cae.delphi_ctm = Some(extract_delphi_ctm(&state.scene_3d, &sol));
                 }
             }
             if let Some(ref dm) = state.cae.delphi_ctm {
@@ -1263,7 +1361,7 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 )
                 .clicked()
             {
-                state.cae.pareto_result = Some(run_pareto_optimization(&state.cae.pareto_cfg));
+                run_pareto(state);
             }
             if let Some(ref pr) = state.cae.pareto_result.clone() {
                 let k = &pr.knee_design;
@@ -1292,29 +1390,11 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         ))
                         .clicked()
                     {
-                        if let Some(ref sol) = state.solution_3d {
-                            if state.cae.baseline_solution.is_none() {
-                                state.cae.baseline_solution = Some(sol.clone());
-                                state.cae.baseline_label =
-                                    format!("Base A ({:.1}°C)", sol.t_max_k - 273.15);
-                            }
-                        }
-                        state.push_undo_snapshot();
-                        state.heatsink_params = pareto_to_heatsink_params(&state.cae.pareto_cfg, k);
-                        state.active_preset_3d =
-                            kthermo_core::mesh3d::ThermalPreset3D::CpuFinnedHeatsink;
-                        state.scene_3d = kthermo_core::mesh3d::ThermalScene3D::from_heatsink(
-                            &state.heatsink_params,
-                        );
-                        state.scene_3d.cfd.enabled = true;
-                        state.scene_3d.cfd.inlet_velocity_m_s = k.air_velocity_m_s;
-                        let (mn, mx) = state.scene_3d.bounds();
-                        state.camera.fit_bounds(mn, mx);
-                        state.run_3d_solver();
+                        apply_pareto_design(state, k);
                         state.status_toast = lang
                             .pick(
-                                "파레토 최적 방열판 설계안을 3D 모델에 적용하고 재해석했습니다!",
-                                "Applied Pareto knee design to 3D heatsink and solved!",
+                                "파레토 최적 방열판 설계안을 3D 모델에 적용했습니다 — 3D 해석 중...",
+                                "Applied the Pareto knee design to the 3D model — solving...",
                             )
                             .into();
                     }
@@ -1329,7 +1409,7 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                             state.kreate_endpoint = Some(ep.clone());
                             match kthermo_kreate::bridge_client::push_pareto_best_to_kreate(
                                 &ep,
-                                &state.cae.pareto_cfg,
+                                &state.cae.pareto_run_cfg,
                                 k,
                             ) {
                                 Ok(_) => {
@@ -1422,7 +1502,7 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             if let Some(ref tr) = state.cae.topo_result {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(if lang == Lang::Ko { format!(
                         "열 컴플라이언스 {:.1}% 저감 ({:.1} -> {:.1}) | 달성 체적률 {:.1}% | 최고온도 {:.1}°C | 추출 삼각형 {}개",
                         tr.compliance_reduction_pct,
                         tr.initial_compliance,
@@ -1430,7 +1510,15 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         tr.achieved_volume_fraction * 100.0,
                         tr.t_max_c,
                         tr.extracted_mesh.indices.len()
-                    ))
+                    ) } else { format!(
+                        "Thermal compliance −{:.1}% ({:.1} -> {:.1}) | volume fraction {:.1}% | peak {:.1}°C | {} triangles",
+                        tr.compliance_reduction_pct,
+                        tr.initial_compliance,
+                        tr.final_compliance,
+                        tr.achieved_volume_fraction * 100.0,
+                        tr.t_max_c,
+                        tr.extracted_mesh.indices.len()
+                    ) })
                     .size(11.2)
                     .color(Color32::from_rgb(254, 215, 170)),
                 );
@@ -1456,7 +1544,11 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                             ) {
                                 Ok((p, _)) => {
                                     state.status_toast = format!(
-                                        "3D SIMP 유기 형상을 Kreate에 임포트했습니다! ({})",
+                                        "{} ({})",
+                                        lang.pick(
+                                            "3D SIMP 유기 형상을 Kreate에 임포트했습니다!",
+                                            "Imported the 3D SIMP shape into Kreate",
+                                        ),
                                         p.display()
                                     );
                                 }
@@ -1475,13 +1567,30 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         .button(lang.pick("STL 파일로 저장", "Export STL"))
                         .clicked()
                     {
-                        let out_p = std::env::temp_dir().join("kthermo_topology_opt.stl");
-                        match write_ascii_stl(&tr.extracted_mesh, &out_p) {
-                            Ok(()) => {
-                                state.status_toast =
-                                    format!("위상최적화 3D STL 저장 완료: {}", out_p.display());
+                        #[cfg(not(target_os = "android"))]
+                        let target = rfd::FileDialog::new()
+                            .set_file_name("kthermo_topology_opt.stl")
+                            .add_filter("STL", &["stl"])
+                            .save_file();
+                        #[cfg(target_os = "android")]
+                        let target = Some(std::env::temp_dir().join("kthermo_topology_opt.stl"));
+                        if let Some(out_p) = target {
+                            match std::fs::write(&out_p, ascii_stl_mm(&tr.extracted_mesh)) {
+                                Ok(()) => {
+                                    state.status_toast = format!(
+                                        "{}: {}",
+                                        lang.pick("위상최적화 STL(mm) 저장 완료", "Topology STL (mm) saved"),
+                                        out_p.display()
+                                    );
+                                    state.last_exported_path = Some(out_p);
+                                }
+                                Err(e) => {
+                                    state.status_toast = format!(
+                                        "{}: {e}",
+                                        lang.pick("STL 저장 실패", "Cannot save the STL file")
+                                    );
+                                }
                             }
-                            Err(e) => state.status_toast = e,
                         }
                     }
                 });
@@ -1543,18 +1652,12 @@ fn draw_opt_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 )
                 .clicked()
             {
-                if let Some(ref sol) = state.solution_3d {
-                    state.cae.uq_cfg.nominal_power_w = sol.total_heat_in_w.max(5.0);
-                    state.cae.uq_cfg.nominal_r_theta_k_w =
-                        sol.r_theta_ja_k_w.unwrap_or(0.58).max(0.08);
-                    state.cae.uq_cfg.nominal_t_amb_c = state.scene_3d.t_ambient_k - 273.15;
-                }
-                state.cae.uq_result = Some(run_monte_carlo_uq(&state.cae.uq_cfg));
+                run_uq(state);
             }
             if let Some(ref uq) = state.cae.uq_result {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(if lang == Lang::Ko { format!(
                         "평균 {:.1}°C ± {:.2}°C | 95% 분위 {:.1}°C | 3σ 상한 {:.1}°C | 합격 확률 {:.1}% | Cpk = {:.2}",
                         uq.mean_temp_c,
                         uq.std_dev_c,
@@ -1562,7 +1665,15 @@ fn draw_opt_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         uq.p99_7_three_sigma_c,
                         uq.pass_probability_pct,
                         uq.cpk_index
-                    ))
+                    ) } else { format!(
+                        "Mean {:.1}°C ± {:.2}°C | 95th pct {:.1}°C | 3σ upper {:.1}°C | Pass {:.1}% | Cpk = {:.2}",
+                        uq.mean_temp_c,
+                        uq.std_dev_c,
+                        uq.p95_temp_c,
+                        uq.p99_7_three_sigma_c,
+                        uq.pass_probability_pct,
+                        uq.cpk_index
+                    ) })
                     .size(11.5)
                     .color(if uq.pass_probability_pct >= 99.0 {
                         Color32::from_rgb(74, 222, 128)
@@ -1578,7 +1689,7 @@ fn draw_opt_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         .size(11.0)
                         .color(Color32::from_rgb(148, 163, 184)),
                 );
-                draw_uq_histogram(ui, uq, state.cae.uq_cfg.target_max_temp_c);
+                draw_uq_histogram(ui, uq, state.cae.uq_limit_c);
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(lang.pick("토네이도 민감도 순위 (±2σ 영향도)", "Tornado Sensitivity Ranking (±2σ Swing)"))
@@ -1622,7 +1733,7 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .button(lang.pick("ParaView .vtk 3D 볼륨 저장", "Export ParaView .vtk"))
                 .clicked()
             {
-                if let Some(ref sol) = state.solution_3d {
+                if let Some(ref sol) = state.current_solution() {
                     #[cfg(not(target_os = "android"))]
                     let target = rfd::FileDialog::new()
                         .set_file_name("kthermo_volume_field.vtk")
@@ -1634,8 +1745,11 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         match export_vtk_volume(sol, &p) {
                             Ok(()) => {
                                 state.last_exported_path = Some(p.clone());
-                                state.status_toast =
-                                    format!("ParaView VTK 저장 완료: {}", p.display());
+                                state.status_toast = format!(
+                                    "{}: {}",
+                                    lang.pick("ParaView VTK 저장 완료", "ParaView VTK saved"),
+                                    p.display()
+                                );
                             }
                             Err(e) => state.status_toast = e,
                         }
@@ -1646,8 +1760,15 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .button(lang.pick("FMI 2.0 FMU (Simulink/Modelica)", "Export FMI 2.0 FMU"))
                 .clicked()
             {
-                if let Some(ref sol) = state.solution_3d {
-                    if let Ok(rc) = extract_rc_thermal_network(&state.scene_3d, Some(sol), 3) {
+                if let Some(ref sol) = state.current_solution() {
+                    let rc = extract_rc_thermal_network(&state.scene_3d, Some(sol.as_ref()), 3)
+                        .map_err(|e| {
+                            state.status_toast = format!(
+                                "{}: {e}",
+                                lang.pick("RC 추출 오류", "RC extraction failed")
+                            );
+                        });
+                    if let Ok(rc) = rc {
                         #[cfg(not(target_os = "android"))]
                         let target_dir = rfd::FileDialog::new().pick_folder();
                         #[cfg(target_os = "android")]
@@ -1656,8 +1777,13 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                             match export_fmi2_model(&state.scene_3d.title, &rc, &dir) {
                                 Ok((xml, c)) => {
                                     state.last_exported_path = Some(dir);
-                                    state.status_toast =
-                                        format!("FMI 2.0 FMU 생성 완료: {xml} & {c}");
+                                    state.status_toast = format!(
+                                        "{}: {xml} & {c}",
+                                        lang.pick(
+                                            "FMI 2.0 모델 생성 완료",
+                                            "FMI 2.0 model written"
+                                        )
+                                    );
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -1675,7 +1801,7 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 )
                 .clicked()
             {
-                if let Some(ref sol) = state.solution_3d {
+                if let Some(ref sol) = state.current_solution() {
                     #[cfg(not(target_os = "android"))]
                     let target = rfd::FileDialog::new()
                         .set_file_name("kthermo_approval_report.pdf")
@@ -1693,8 +1819,11 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         ) {
                             Ok(()) => {
                                 state.last_exported_path = Some(p.clone());
-                                state.status_toast =
-                                    format!("결재용 PDF 저장 완료: {}", p.display());
+                                state.status_toast = format!(
+                                    "{}: {}",
+                                    lang.pick("결재용 PDF 저장 완료", "Approval PDF saved"),
+                                    p.display()
+                                );
                             }
                             Err(e) => state.status_toast = e,
                         }
@@ -1712,7 +1841,10 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     .clicked()
                 {
                     if let Err(e) = open_path_in_os(saved_p) {
-                        state.status_toast = format!("파일 열기 오류: {e}");
+                        state.status_toast = format!(
+                            "{}: {e}",
+                            lang.pick("파일 열기 오류", "Cannot open the file")
+                        );
                     }
                 }
                 ui.label(
@@ -1800,15 +1932,38 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
             }
             if let Some((nx, ny, nz, ratio)) = state.cae.stretched_grid_info {
                 ui.label(
-                    RichText::new(format!(
-                        "경계 스냅 격자: {nx}×{ny}×{nz} ({}셀) | 최대 인접 신장률: {ratio:.2}× (SSOR-PCG 활성)",
+                    RichText::new(if lang == Lang::Ko { format!(
+                        "경계 스냅 격자: {nx}×{ny}×{nz} ({}셀) | 최대 인접 신장률: {ratio:.2}× (진단 전용 — 실제 해석은 균일 격자)",
                         nx * ny * nz
-                    ))
+                    ) } else { format!(
+                        "Boundary-snapped grid: {nx}×{ny}×{nz} ({} cells) | max stretch ratio {ratio:.2}× (diagnostic only — solves use the uniform grid)",
+                        nx * ny * nz
+                    ) })
                     .size(11.2)
                     .color(Color32::from_rgb(134, 239, 172)),
                 );
             }
         });
+}
+
+fn compare_with_flir(
+    state: &mut AppState,
+    sol: &ThermalSolution3D,
+    csv: &str,
+    file: Option<String>,
+) {
+    let (axis, frac) = (state.cae.cut_plane_axis, state.cae.cut_plane_frac);
+    match compare_flir_csv(sol, csv, axis, frac) {
+        Ok(cmp) => {
+            state.cae.flir_result = Some(cmp);
+            state.cae.flir_file = file;
+            state.cae.cut_plane_2d = Some(extract_cut_plane_2d(sol, axis, frac));
+        }
+        Err(e) => {
+            state.cae.flir_result = None;
+            state.status_toast = e;
+        }
+    }
 }
 
 fn draw_interop_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
@@ -1833,7 +1988,7 @@ fn draw_interop_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     .button(lang.pick("2D 단면 갱신", "Extract 2D Slice"))
                     .clicked()
                 {
-                    if let Some(ref sol) = state.solution_3d {
+                    if let Some(ref sol) = state.current_solution() {
                         state.cae.cut_plane_2d = Some(extract_cut_plane_2d(
                             sol,
                             state.cae.cut_plane_axis,
@@ -1841,43 +1996,85 @@ fn draw_interop_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         ));
                     }
                 }
+                #[cfg(not(target_os = "android"))]
                 if ui
-                    .button(lang.pick("FLIR 실측 데모 비교", "Run FLIR CSV Compare"))
+                    .button(lang.pick("📂 실측 CSV 불러와 비교", "📂 Compare Measured CSV"))
+                    .on_hover_text(lang.pick(
+                        "열화상 카메라에서 내보낸 °C 온도 행렬(CSV)을 선택한 단면과 비교합니다",
+                        "Compares a °C matrix exported from a thermal camera with the selected slice",
+                    ))
                     .clicked()
                 {
-                    if let Some(ref sol) = state.solution_3d {
+                    if let Some(sol) = state.current_solution() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("CSV", &["csv", "txt", "tsv"])
+                            .pick_file()
+                        {
+                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                            match std::fs::read(&p) {
+                                Ok(bytes) => {
+                                    let csv = String::from_utf8_lossy(&bytes);
+                                    compare_with_flir(state, &sol, &csv, name);
+                                }
+                                Err(e) => {
+                                    state.status_toast = format!(
+                                        "{}: {e}",
+                                        lang.pick("파일 열기 오류", "Cannot open the file")
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .button(lang.pick("합성 데이터 데모", "Synthetic Demo"))
+                    .on_hover_text(lang.pick(
+                        "해석 결과에 가상의 센서 잡음을 더한 예시 데이터로 기능만 시연합니다 (실측 검증 아님)",
+                        "Shows the tool with the simulated field plus artificial sensor noise (not a validation)",
+                    ))
+                    .clicked()
+                {
+                    if let Some(sol) = state.current_solution() {
                         let csv = generate_demo_flir_csv(
-                            sol,
+                            &sol,
                             state.cae.cut_plane_axis,
                             state.cae.cut_plane_frac,
                         );
-                        if let Ok(cmp) = compare_flir_csv(
-                            sol,
-                            &csv,
-                            state.cae.cut_plane_axis,
-                            state.cae.cut_plane_frac,
-                        ) {
-                            state.cae.flir_result = Some(cmp);
-                        }
-                        state.cae.cut_plane_2d = Some(extract_cut_plane_2d(
-                            sol,
-                            state.cae.cut_plane_axis,
-                            state.cae.cut_plane_frac,
-                        ));
+                        compare_with_flir(state, &sol, &csv, None);
                     }
                 }
             });
             if let Some(ref fl) = state.cae.flir_result {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!(
-                        "FLIR 실측 대비 RMSE = {:.2}°C | MAE = {:.2}°C | 최대 오차 {:.2}°C | 실측 Tmax {:.1}°C vs 해석 {:.1}°C",
+                    RichText::new(match state.cae.flir_file {
+                        Some(ref f) => format!("{}: {f}", lang.pick("실측 파일", "Measured file")),
+                        None => lang
+                            .pick(
+                                "⚠ 합성 데모 데이터(해석값 + 가상 잡음)와의 비교이며 실측 검증이 아닙니다",
+                                "⚠ Synthetic demo data (simulation + artificial noise), not a measurement",
+                            )
+                            .into(),
+                    })
+                    .size(11.3)
+                    .color(Color32::from_rgb(251, 146, 60)),
+                );
+                ui.label(
+                    RichText::new(if lang == Lang::Ko { format!(
+                        "RMSE = {:.2}°C | MAE = {:.2}°C | 최대 오차 {:.2}°C | 비교 데이터 Tmax {:.1}°C vs 해석 {:.1}°C",
                         fl.rmse_c,
                         fl.mae_c,
                         fl.max_abs_err_c,
                         fl.measured_max_c,
                         fl.simulated_max_c
-                    ))
+                    ) } else { format!(
+                        "RMSE = {:.2}°C | MAE = {:.2}°C | max error {:.2}°C | reference Tmax {:.1}°C vs simulated {:.1}°C",
+                        fl.rmse_c,
+                        fl.mae_c,
+                        fl.max_abs_err_c,
+                        fl.measured_max_c,
+                        fl.simulated_max_c
+                    ) })
                     .size(11.3)
                     .color(Color32::from_rgb(253, 224, 71)),
                 );
@@ -2247,47 +2444,23 @@ fn draw_cut_plane_heatmap(ui: &mut Ui, slice: &CutPlaneSlice2D, cmap: ColormapKi
     );
 }
 
-fn write_ascii_stl(
-    mesh: &kthermo_core::mesh3d::TriMesh,
-    path: &std::path::Path,
-) -> Result<(), String> {
+/// ASCII STL in millimetres, the unit slicers and CAD importers assume for the unitless format.
+fn ascii_stl_mm(mesh: &kthermo_core::mesh3d::TriMesh) -> String {
     use std::fmt::Write;
-    let mut s = String::with_capacity(mesh.indices.len() * 140);
-    writeln!(&mut s, "solid kthermo_topology").ok();
-    for &[i0, i1, i2] in &mesh.indices {
-        let p0 = mesh.positions[i0 as usize];
-        let p1 = mesh.positions[i1 as usize];
-        let p2 = mesh.positions[i2 as usize];
-        let n = mesh
-            .normals
-            .get(i0 as usize)
-            .copied()
-            .unwrap_or([0.0, 0.0, 1.0]);
-        writeln!(&mut s, "  facet normal {:.6} {:.6} {:.6}", n[0], n[1], n[2]).ok();
-        writeln!(&mut s, "    outer loop").ok();
-        writeln!(
-            &mut s,
-            "      vertex {:.6} {:.6} {:.6}",
-            p0[0], p0[1], p0[2]
-        )
-        .ok();
-        writeln!(
-            &mut s,
-            "      vertex {:.6} {:.6} {:.6}",
-            p1[0], p1[1], p1[2]
-        )
-        .ok();
-        writeln!(
-            &mut s,
-            "      vertex {:.6} {:.6} {:.6}",
-            p2[0], p2[1], p2[2]
-        )
-        .ok();
-        writeln!(&mut s, "    endloop").ok();
-        writeln!(&mut s, "  endfacet").ok();
+    let mut s = String::with_capacity(mesh.indices.len() * 200);
+    s.push_str("solid kthermo_topology\n");
+    for tri in &mesh.indices {
+        let [a, b, c] = tri.map(|i| glam::Vec3::from_array(mesh.positions[i as usize]) * 1000.0);
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        let _ = writeln!(s, "  facet normal {:.6} {:.6} {:.6}", n.x, n.y, n.z);
+        s.push_str("    outer loop\n");
+        for p in [a, b, c] {
+            let _ = writeln!(s, "      vertex {:.6} {:.6} {:.6}", p.x, p.y, p.z);
+        }
+        s.push_str("    endloop\n  endfacet\n");
     }
-    writeln!(&mut s, "endsolid kthermo_topology").ok();
-    std::fs::write(path, s).map_err(|e| format!("STL 저장 실패: {e}"))
+    s.push_str("endsolid kthermo_topology\n");
+    s
 }
 
 /// Renders compact A/B Diff, 3D Isosurface, and 3D Direct Face-Click BC controls in the 3D viewport toolbar.
@@ -2343,6 +2516,8 @@ pub fn draw_3d_commercial_toolbar_extras(ui: &mut Ui, state: &mut AppState, lang
         .changed()
     {
         if state.cae.show_isosurface {
+            // The shell lies inside the opaque parts; without see-through mode nothing appears.
+            state.xray_mode = true;
             if let Some(ref sol) = state.solution_3d {
                 let mid = 0.5 * ((sol.t_min_k + sol.t_max_k) as f32 - 546.30);
                 if state.cae.iso_temp_c < (sol.t_min_k as f32 - 273.15)
@@ -2426,10 +2601,18 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                     (2, lang.pick("대류 h [W/m²K]", "Conv h")),
                     (3, lang.pick("단열", "Adiabatic")),
                 ] {
-                    ui.selectable_value(&mut state.cae.quick_bc_kind_idx, ki, lbl);
+                    if ui
+                        .selectable_value(&mut state.cae.quick_bc_kind_idx, ki, lbl)
+                        .changed()
+                    {
+                        // 15 000 W/m² must not turn into 15 000 °C.
+                        if let Some(&(value, _)) = QUICK_BC.get(ki) {
+                            state.cae.quick_bc_val = value;
+                        }
+                    }
                 }
-                if state.cae.quick_bc_kind_idx < 3 {
-                    ui.add(egui::DragValue::new(&mut state.cae.quick_bc_val).speed(10.0));
+                if let Some(&(_, speed)) = QUICK_BC.get(state.cae.quick_bc_kind_idx) {
+                    ui.add(egui::DragValue::new(&mut state.cae.quick_bc_val).speed(speed));
                 }
                 if ui
                     .add(
@@ -2447,7 +2630,7 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                             q_w_m2: state.cae.quick_bc_val,
                         },
                         1 => kthermo_core::mesh3d::FaceBoundaryKind::FixedTemp {
-                            t_k: state.cae.quick_bc_val + 273.15,
+                            t_k: (state.cae.quick_bc_val + 273.15).max(1.0),
                         },
                         2 => kthermo_core::mesh3d::FaceBoundaryKind::Convection {
                             h_w_m2_k: state.cae.quick_bc_val.max(0.5),
@@ -2455,6 +2638,7 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         },
                         _ => kthermo_core::mesh3d::FaceBoundaryKind::Adiabatic,
                     };
+                    state.push_undo_snapshot();
                     state.scene_3d.face_bcs.retain(|bc| {
                         !(bc.side == face.face_side
                             && bc.body_name.as_deref() == Some(face.body_name.as_str()))
@@ -2468,11 +2652,76 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                             kind,
                         });
                     state.cae.picked_face = None;
-                    state.run_3d_solver();
+                    state.start_3d_solver_async();
                 }
                 if ui.small_button("×").clicked() {
                     state.cae.picked_face = None;
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kthermo_core::solver3d::solve_thermal_3d;
+
+    #[test]
+    fn applying_a_pareto_design_uses_the_searched_settings_and_is_one_undo_step() {
+        let mut st = AppState::default();
+        let before = st.scene_3d.clone();
+        let hp_before = st.heatsink_params.clone();
+        st.cae.pareto_cfg.heat_load_w = 120.0;
+        let knee = run_pareto(&mut st);
+        st.cae.pareto_cfg.heat_load_w = 35.0;
+        apply_pareto_design(&mut st, &knee);
+        assert_eq!(st.scene_3d.bodies[0].heat_power_w, 120.0);
+        assert_eq!(st.heatsink_params.fin_count, knee.fin_count);
+        assert!(st.cae.pareto_result.is_some());
+        st.undo_3d();
+        assert_eq!(st.scene_3d.bodies.len(), before.bodies.len());
+        assert_eq!(
+            st.scene_3d.bodies[0].heat_power_w,
+            before.bodies[0].heat_power_w
+        );
+        assert_eq!(st.heatsink_params.fin_count, hp_before.fin_count);
+        assert!(st.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn tolerance_study_starts_from_the_solved_temperature_or_is_refused() {
+        let base = MonteCarloUqConfig::default();
+        let mut applied = 0;
+        for preset in ThermalPreset3D::ALL {
+            let sc = ThermalScene3D::from_preset(preset);
+            let sol = solve_thermal_3d(&sc).unwrap();
+            if let Some((cfg, res)) = uq_for_solution(&base, &sol, sc.t_ambient_k) {
+                applied += 1;
+                assert!((res.nominal_temp_c - (sol.t_max_k - 273.15)).abs() < 1.0);
+                assert_eq!(cfg.nominal_power_w, sol.total_heat_in_w);
+            }
+        }
+        assert!(applied >= 4, "only {applied} presets");
+    }
+
+    #[test]
+    fn tolerance_study_without_a_solution_reports_instead_of_inventing() {
+        let mut st = AppState::default();
+        st.solution_3d = None;
+        run_uq(&mut st);
+        assert!(st.cae.uq_result.is_none());
+        assert!(!st.status_toast.is_empty());
+    }
+
+    #[test]
+    fn stl_is_written_in_millimetres_with_facet_normals() {
+        let mesh = kthermo_core::mesh3d::TriMesh {
+            positions: vec![[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.01, 0.0]],
+            normals: vec![[1.0, 0.0, 0.0]; 3],
+            indices: vec![[0, 1, 2]],
+        };
+        let stl = ascii_stl_mm(&mesh);
+        assert!(stl.contains("facet normal 0.000000 0.000000 1.000000"));
+        assert!(stl.contains("vertex 20.000000 0.000000 0.000000"));
+    }
 }

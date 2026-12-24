@@ -13,6 +13,7 @@ use glam::Vec3;
 #[cfg(not(target_os = "android"))]
 use kthermo_core::benchmarks::export_vv_certificate_html;
 use kthermo_core::benchmarks::{run_vv_benchmarks, BenchmarkSuiteResult};
+use kthermo_core::cfd3d::{solve_cfd_3d_navier_stokes, Cfd3DSolution};
 use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::cycles::{
     solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleResult, CycleSweepParam,
@@ -139,9 +140,15 @@ pub enum AsyncJobOutput {
     DoeMatrix(Result<DoeMatrixResult, String>),
     RcNetwork(Result<ThermalRcNetwork, String>),
     VvBenchmarks(Result<BenchmarkSuiteResult, String>),
+    Airflow3d(Result<Box<Cfd3DSolution>, String>),
     AutoTune(Result<Box<AutoTuneOutcome>, String>),
     ClosedLoop(Result<Box<ClosedLoopOptResult>, String>),
 }
+
+/// Model files the app can open.
+pub const CAD_EXTENSIONS: &[&str] = &[
+    "kreate", "glb", "gltf", "3mf", "ply", "fbx", "step", "stp", "iges", "igs", "stl", "obj",
+];
 
 /// Background studies started by the user on top of the plain 3D solve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,11 +157,12 @@ pub enum StudyKind {
     DoeMatrix,
     RcNetwork,
     VvBenchmarks,
+    Airflow3d,
 }
 
 /// Everything Undo / Redo has to restore together: the scene alone is not enough, because the
 /// heatsink wizard and auto-tune rebuild geometry from the parameters next to it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SceneSnapshot {
     pub scene: ThermalScene3D,
     pub heatsink_params: HeatsinkParams,
@@ -278,6 +286,33 @@ struct JobSpec {
     label: (&'static str, &'static str),
     stage: (&'static str, &'static str),
     start_pct: u8,
+}
+
+/// Whether a status message reports a problem, in either language.
+fn is_warning_text(msg: &str) -> bool {
+    const KO: [&str; 8] = [
+        "경고",
+        "주의",
+        "오류",
+        "실패",
+        "위험",
+        "초과",
+        "없습니다",
+        "않습니다",
+    ];
+    const EN: [&str; 9] = [
+        "warning",
+        "error",
+        "failed",
+        "cannot",
+        "exceed",
+        "danger",
+        "caution",
+        "not running",
+        "no running",
+    ];
+    let lower = msg.to_lowercase();
+    KO.iter().any(|w| msg.contains(w)) || EN.iter().any(|w| lower.contains(w))
 }
 
 /// The core solver reports its stage in Korean only; give the English UI an equivalent.
@@ -515,7 +550,6 @@ pub struct AppState {
     pub restart_requested: bool,
 
     // --- Adaptive White-Box UX, 2-Stage Live Drag Preview & 3D Direct Manipulation (v1.2.0) ---
-    pub surface_finish_preset: SurfaceFinishPreset,
     pub last_committed: SceneSnapshot,
     pub drag_undo_captured: bool,
     preview: Option<LivePreview>,
@@ -719,7 +753,6 @@ impl Default for AppState {
             update_progress: None,
             update_rx: None,
             restart_requested: false,
-            surface_finish_preset: SurfaceFinishPreset::BlackAnodizedHeatsink,
             last_committed,
             drag_undo_captured: false,
             preview: None,
@@ -1017,6 +1050,36 @@ impl AppState {
         ))
     }
 
+    /// The solution if it belongs to the inputs on screen; otherwise tells the user why reports,
+    /// exports and follow-up analyses have to wait.
+    pub fn current_solution(&mut self) -> Option<Arc<ThermalSolution3D>> {
+        let lang = self.lang;
+        let solving = self.active_job.as_ref().is_some_and(|j| j.is_solve);
+        let reason = if solving {
+            lang.pick(
+                "3D 해석이 진행 중입니다 — 끝난 뒤 다시 시도해 주세요",
+                "Cannot continue yet — the 3D solve is still running",
+            )
+        } else if self.solution_3d.is_none() {
+            lang.pick(
+                "3D 해석 결과가 없습니다 — 먼저 [▶ 해석]을 실행하세요",
+                "Cannot continue without a 3D result — press Solve first",
+            )
+        } else if self.solution_stale
+            || self.is_preview_solution
+            || self.solution_fp != Some(scene_fingerprint(&self.scene_3d))
+        {
+            lang.pick(
+                "입력이 바뀌어 화면의 결과와 맞지 않습니다 — [▶ 해석]을 다시 실행하세요",
+                "Cannot continue: the inputs changed since the last result — press Solve again",
+            )
+        } else {
+            return self.solution_3d.clone();
+        };
+        self.status_toast = reason.into();
+        None
+    }
+
     /// Drops every result and selection that belongs to the previous model.
     fn forget_model_state(&mut self) {
         self.preview = None;
@@ -1182,7 +1245,7 @@ impl AppState {
         self.hidden_bodies.resize(self.scene_3d.bodies.len(), false);
     }
 
-    fn scene_snapshot(&self) -> SceneSnapshot {
+    pub(crate) fn scene_snapshot(&self) -> SceneSnapshot {
         SceneSnapshot {
             scene: self.scene_3d.clone(),
             heatsink_params: self.heatsink_params.clone(),
@@ -1218,7 +1281,7 @@ impl AppState {
         self.push_history(snap);
     }
 
-    fn restore_snapshot(&mut self, snap: SceneSnapshot) {
+    pub(crate) fn restore_snapshot(&mut self, snap: SceneSnapshot) {
         let other_model = snap.preset != self.active_preset_3d
             || snap.from_preset != self.scene_from_preset
             || snap.scene.title != self.scene_3d.title;
@@ -1914,6 +1977,27 @@ impl AppState {
                 ),
                 |_| AsyncJobOutput::VvBenchmarks(run_vv_benchmarks().map_err(|e| e.to_string())),
             ),
+            StudyKind::Airflow3d => {
+                let Some(sol) = self.solution_3d.clone() else {
+                    return;
+                };
+                let cfg = self.cae.cfd3d_cfg.clone();
+                self.spawn_job(
+                    spec(
+                        ("3D 공기 유동 해석 중", "Solving 3D Airflow"),
+                        (
+                            "3D Navier-Stokes 유동 해석 중...",
+                            "Solving 3D Navier-Stokes airflow...",
+                        ),
+                        15,
+                    ),
+                    move |_| {
+                        AsyncJobOutput::Airflow3d(
+                            solve_cfd_3d_navier_stokes(&sol, &cfg).map(Box::new),
+                        )
+                    },
+                )
+            }
         }
     }
 
@@ -2012,6 +2096,20 @@ impl AppState {
             }
             AsyncJobOutput::VvBenchmarks(Err(e)) => {
                 self.status_toast = failed("V&V 오류", "V&V failed", e);
+            }
+            AsyncJobOutput::Airflow3d(Ok(flow)) => {
+                self.cae.cfd3d_result = Some(*flow);
+                self.cae.cfd3d_dirty_gpu = true;
+                self.show_cfd_arrows = true;
+                self.status_toast = lang
+                    .pick(
+                        "3D Navier-Stokes 유동 해석 완료 — 3D 뷰포트에서 유선·부력 플룸을 확인하세요!",
+                        "3D Navier-Stokes CFD complete — inspect streamlines & plume in 3D tab!",
+                    )
+                    .into();
+            }
+            AsyncJobOutput::Airflow3d(Err(e)) => {
+                self.status_toast = failed("3D 유동 해석 오류", "3D airflow failed", e);
             }
             AsyncJobOutput::AutoTune(Ok(out)) => self.finish_autotune(*out),
             AsyncJobOutput::ClosedLoop(Ok(out)) => self.finish_closed_loop(*out),
@@ -2206,8 +2304,7 @@ impl AppState {
             .unwrap_or("")
             .to_ascii_lowercase();
         match ext.as_str() {
-            "kreate" | "glb" | "gltf" | "3mf" | "ply" | "fbx" | "step" | "stp" | "iges" | "igs"
-            | "stl" | "obj" => {
+            e if CAD_EXTENSIONS.contains(&e) => {
                 self.load_mesh_file(path);
                 self.sidebar_3d_tab = Sidebar3DTab::Geometry;
             }
@@ -2780,9 +2877,14 @@ pub fn draw_app_ui(
                     || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
             )
         });
-        if undo {
+        // The history holds 3D scenes; on other tabs it would change something off screen.
+        let scene_visible = matches!(
+            state.tab,
+            WorkspaceTab::Thermal3D | WorkspaceTab::CommercialCae
+        );
+        if undo && scene_visible {
             state.undo_3d();
-        } else if redo {
+        } else if redo && scene_visible {
             state.redo_3d();
         } else if state.tab == WorkspaceTab::Thermal3D {
             if f5 {
@@ -3342,9 +3444,7 @@ pub fn draw_app_ui(
             .exact_size(28.0)
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
-                    let warn = state.status_toast.contains("경고")
-                        || state.status_toast.contains("주의")
-                        || state.status_toast.contains("오류");
+                    let warn = is_warning_text(&state.status_toast);
                     let col = if warn {
                         Color32::from_rgb(251, 146, 60)
                     } else {
@@ -3359,7 +3459,7 @@ pub fn draw_app_ui(
                             .clicked()
                         {
                             if let Err(e) = open_path_in_os(p) {
-                                state.status_toast = format!("파일 열기 오류: {e}");
+                                state.status_toast = format!("{}: {e}", state.lang.pick("파일 열기 오류", "Cannot open the file"));
                             }
                         }
                     }
@@ -3997,9 +4097,9 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
 
                 if let Some(ref asset) = rel.asset {
                     let sha_badge = if rel.checksum_asset.is_some() {
-                        lang.pick("● SHA-256 검증 지원", "● SHA-256 verified")
+                        lang.pick("● SHA-256 검증 지원", "● SHA-256 checked on install")
                     } else {
-                        lang.pick("● 파일 크기 검증", "● Size verified")
+                        lang.pick("● 파일 크기만 검증", "● Size check only")
                     };
                     ui.label(
                         RichText::new(format!(
@@ -4146,7 +4246,12 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
             }
             if let Some(url) = open_release_url {
                 if let Err(e) = open_url_in_browser(&url) {
-                    state.status_toast = format!("브라우저 열기 실패: {e}");
+                    state.status_toast = format!(
+                        "{}: {e}",
+                        state
+                            .lang
+                            .pick("브라우저 열기 실패", "Cannot open the browser")
+                    );
                 }
             }
 
@@ -4967,10 +5072,7 @@ fn draw_thermal_3d_tab(
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter(
                                     "Kreate / CAD / 3D Mesh",
-                                    &[
-                                        "kreate", "glb", "gltf", "3mf", "ply", "fbx", "step",
-                                        "stp", "iges", "igs", "stl", "obj",
-                                    ],
+                                    CAD_EXTENSIONS,
                                 )
                                 .pick_file()
                             {
@@ -4988,7 +5090,7 @@ fn draw_thermal_3d_tab(
                         {
                             if !crate::android_bridge::request_open_mesh_file() {
                                 state.status_toast =
-                                    "Android 파일 피커를 열 수 없습니다.".into();
+                                    state.lang.pick("Android 파일 피커를 열 수 없습니다.", "Cannot open the Android file picker.").into();
                             }
                         }
 
@@ -5034,7 +5136,7 @@ fn draw_thermal_3d_tab(
                                     match export_thermal_glb(&path, &sol.combined_mesh, &cols) {
                                         Ok(()) => {
                                             state.status_toast =
-                                                format!("GLB 내보내기 완료: {}", path.display());
+                                                format!("{}: {}", state.lang.pick("GLB 내보내기 완료", "GLB exported"), path.display());
                                         }
                                         Err(e) => state.status_toast = format!("{e}"),
                                     }
@@ -5050,7 +5152,7 @@ fn draw_thermal_3d_tab(
                                 "Exports self-contained HTML engineering report with 3D snapshot & SVG charts",
                             ))
                             .clicked()
-                            && state.solution_3d.is_some()
+                            && state.current_solution().is_some()
                         {
                             if let Some(path) = rfd::FileDialog::new()
                                 .set_file_name("kthermo_report.html")
@@ -5070,7 +5172,7 @@ fn draw_thermal_3d_tab(
                             ))
                             .clicked()
                         {
-                            if let Some(ref sol) = state.solution_3d {
+                            if let Some(ref sol) = state.current_solution() {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .set_file_name("kthermo_results.csv")
                                     .add_filter("CSV", &["csv"])
@@ -5080,7 +5182,7 @@ fn draw_thermal_3d_tab(
                                         Ok(()) => {
                                             state.last_exported_path = Some(path.clone());
                                             state.status_toast =
-                                                format!("CSV 보고서 저장 완료: {}", path.display());
+                                                format!("{}: {}", state.lang.pick("CSV 보고서 저장 완료", "CSV report saved"), path.display());
                                         }
                                         Err(e) => state.status_toast = format!("{e}"),
                                     }
@@ -5440,7 +5542,8 @@ fn draw_thermal_3d_tab(
                                 ui.label(
                                     RichText::new(format!(
                                         "= {}",
-                                        state.surface_finish_preset.whitebox_badge()
+                                        SurfaceFinishPreset::of_scene(&state.scene_3d)
+                                            .map_or("ε(material) · T⁴ ON", |f| f.whitebox_badge())
                                     ))
                                     .size(10.2)
                                     .monospace()
@@ -5453,9 +5556,13 @@ fn draw_thermal_3d_tab(
                                     lang,
                                 );
                             });
+                            let finish = SurfaceFinishPreset::of_scene(&state.scene_3d);
                             egui::ComboBox::from_id_salt("beginner_surf_finish")
                                 .width(ui.available_width() - 6.0)
-                                .selected_text(state.surface_finish_preset.label(lang))
+                                .selected_text(finish.map_or(
+                                    lang.pick("재질별 기본 방사율", "Material defaults"),
+                                    |f| f.label(lang),
+                                ))
                                 .show_ui(ui, |ui| {
                                     for sf in SurfaceFinishPreset::ALL {
                                         let row_lbl = format!(
@@ -5464,23 +5571,10 @@ fn draw_thermal_3d_tab(
                                             sf.whitebox_badge()
                                         );
                                         if ui
-                                            .selectable_value(
-                                                &mut state.surface_finish_preset,
-                                                sf,
-                                                row_lbl,
-                                            )
-                                            .changed()
+                                            .selectable_label(finish == Some(sf), row_lbl)
+                                            .clicked()
                                         {
-                                            if let Some(eps) = sf.emissivity() {
-                                                state.scene_3d.enable_radiation = true;
-                                                for b in &mut state.scene_3d.bodies {
-                                                    if let Some(ref mut cm) = b.custom_material {
-                                                        cm.emissivity = eps;
-                                                    }
-                                                }
-                                            } else {
-                                                state.scene_3d.enable_radiation = false;
-                                            }
+                                            sf.apply_to(&mut state.scene_3d);
                                             need_solve = true;
                                         }
                                     }
@@ -5842,7 +5936,8 @@ fn draw_thermal_3d_tab(
                                     if (eff.anisotropy_z_ratio - 1.0).abs() > 0.02 {
                                         ui.label(
                                             RichText::new(format!(
-                                                "이방성 k_xy={:.1} / k_z={:.1} W/(m·K)",
+                                                "{} k_xy={:.1} / k_z={:.1} W/(m·K)",
+                                                lang.pick("이방성", "Anisotropic"),
                                                 eff.k_300_w_m_k,
                                                 eff.k_300_w_m_k * eff.anisotropy_z_ratio
                                             ))
@@ -6179,7 +6274,7 @@ fn draw_thermal_3d_tab(
                                     FaceBoundaryKind::Convection { h_w_m2_k, .. } => {
                                         format!("h={h_w_m2_k:.0}")
                                     }
-                                    FaceBoundaryKind::Adiabatic => "단열".into(),
+                                    FaceBoundaryKind::Adiabatic => lang.pick("단열", "Adiabatic").into(),
                                 };
                                 ui.monospace(format!(
                                     "{} · {}",
@@ -6686,10 +6781,7 @@ fn draw_thermal_3d_tab(
                                     {
                                         match export_jedec_csv(&path, &state.scene_3d, jm) {
                                             Ok(_) => {
-                                                state.status_toast = format!(
-                                                    "JEDEC JESD51 CSV 저장 완료: {}",
-                                                    path.display()
-                                                );
+                                                state.status_toast = format!("{}: {}", state.lang.pick("JEDEC JESD51 CSV 저장 완료", "JEDEC JESD51 CSV saved"), path.display());
                                             }
                                             Err(e) => state.status_toast = format!("{e}"),
                                         }
@@ -6801,10 +6893,7 @@ fn draw_thermal_3d_tab(
                                         {
                                             match export_doe_html(&path, doe) {
                                                 Ok(_) => {
-                                                    state.status_toast = format!(
-                                                        "DOE HTML 보고서 저장: {}",
-                                                        path.display()
-                                                    );
+                                                    state.status_toast = format!("{}: {}", state.lang.pick("DOE HTML 보고서 저장", "DOE HTML report saved"), path.display());
                                                 }
                                                 Err(e) => state.status_toast = format!("{e}"),
                                             }
@@ -6821,10 +6910,7 @@ fn draw_thermal_3d_tab(
                                         {
                                             match export_doe_csv(&path, doe) {
                                                 Ok(_) => {
-                                                    state.status_toast = format!(
-                                                        "DOE CSV 저장: {}",
-                                                        path.display()
-                                                    );
+                                                    state.status_toast = format!("{}: {}", state.lang.pick("DOE CSV 저장", "DOE CSV saved"), path.display());
                                                 }
                                                 Err(e) => state.status_toast = format!("{e}"),
                                             }
@@ -6864,10 +6950,7 @@ fn draw_thermal_3d_tab(
                                         {
                                             match export_spice_netlist(&path, rc) {
                                                 Ok(_) => {
-                                                    state.status_toast = format!(
-                                                        "SPICE 넷리스트 저장: {}",
-                                                        path.display()
-                                                    );
+                                                    state.status_toast = format!("{}: {}", state.lang.pick("SPICE 넷리스트 저장", "SPICE netlist saved"), path.display());
                                                 }
                                                 Err(e) => state.status_toast = format!("{e}"),
                                             }
@@ -7028,10 +7111,7 @@ fn draw_thermal_3d_tab(
                                         {
                                             match export_vv_certificate_html(&path, vv) {
                                                 Ok(_) => {
-                                                    state.status_toast = format!(
-                                                        "V&V 검증 인증서 저장: {}",
-                                                        path.display()
-                                                    );
+                                                    state.status_toast = format!("{}: {}", state.lang.pick("V&V 검증 인증서 저장", "V&V certificate saved"), path.display());
                                                 }
                                                 Err(e) => state.status_toast = format!("{e}"),
                                             }
@@ -7457,16 +7537,13 @@ fn draw_thermal_3d_tab(
                                             state.warpage_scale,
                                         ) {
                                             Ok((_, um, _)) => {
-                                                state.status_toast = format!(
-                                                    "열변형 GLB(최대변위 {um:.1} µm, ×{:.0})를 Kreate에 전송했습니다!",
-                                                    state.warpage_scale
-                                                );
+                                                state.status_toast = if state.lang == Lang::Ko { format!("열변형 GLB(최대변위 {um:.1} µm, ×{:.0})를 Kreate에 전송했습니다!", state.warpage_scale) } else { format!("Sent the warped GLB to Kreate (max. displacement {um:.1} µm, ×{:.0})", state.warpage_scale) };
                                             }
                                             Err(e) => state.status_toast = e,
                                         }
                                     } else {
                                         state.status_toast =
-                                            "실행 중인 Kreate를 찾을 수 없습니다.".into();
+                                            state.lang.pick("실행 중인 Kreate를 찾을 수 없습니다.", "No running Kreate found.").into();
                                     }
                                 }
                             }
@@ -7800,10 +7877,7 @@ fn draw_thermal_3d_tab(
                         if state.cae.face_pick_mode {
                             state.cae.picked_face = hit_face;
                             if let Some(ref pf) = state.cae.picked_face {
-                                state.status_toast = format!(
-                                    "면 선택 완료: {} ({:?})",
-                                    pf.body_name, pf.face_side
-                                );
+                                state.status_toast = if state.lang == Lang::Ko { format!("면 선택 완료: {} ({:?})", pf.body_name, pf.face_side) } else { format!("Face selected: {} ({:?})", pf.body_name, pf.face_side) };
                             }
                         } else {
                             state.selected_body_3d = hit_face;
@@ -7869,10 +7943,16 @@ fn draw_thermal_3d_tab(
                 FieldMode3D::ThermalStress => "MPa",
                 FieldMode3D::DeltaT => "ΔT°C",
             };
+            // The difference view always uses the diverging map.
+            let bar_map = if state.field_mode == FieldMode3D::DeltaT {
+                ColormapKind::Coolwarm
+            } else {
+                state.colormap
+            };
             draw_colorbar_overlay(
                 ui.painter(),
                 rect,
-                state.colormap,
+                bar_map,
                 scalar_range.0,
                 scalar_range.1,
                 unit,
@@ -8661,9 +8741,9 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         // Slice Axis Cycle (Off -> X -> Y -> Z)
                         let sl_lbl = match state.slice_axis {
                             SliceAxis::None => lang.pick("단면", "Slice"),
-                            SliceAxis::X => "단면 X",
-                            SliceAxis::Y => "단면 Y",
-                            SliceAxis::Z => "단면 Z",
+                            SliceAxis::X => lang.pick("단면 X", "Slice X"),
+                            SliceAxis::Y => lang.pick("단면 Y", "Slice Y"),
+                            SliceAxis::Z => lang.pick("단면 Z", "Slice Z"),
                         };
                         let sl_on = state.slice_axis != SliceAxis::None;
                         if ui
@@ -9804,13 +9884,13 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                                 st.exergy_j_kg * 1e-3
                             ));
                             ui.end_row();
-                            ui.label("cp / Z / 음속 a");
+                            ui.label(lang.pick("cp / Z / 음속 a", "cp / Z / sound speed a"));
                             ui.monospace(format!(
                                 "{:.1} J/kg·K / Z={:.3} / {:.1} m/s",
                                 st.cp_j_kg_k, st.z_factor, st.sound_speed_m_s
                             ));
                             ui.end_row();
-                            ui.label("점성계수 μ / 열전도도 k / Pr");
+                            ui.label(lang.pick("점성계수 μ / 열전도도 k / Pr", "Viscosity μ / conductivity k / Pr"));
                             ui.monospace(format!(
                                 "{:.2e} Pa·s / {:.4} W/m·K / Pr={:.2}",
                                 st.mu_pa_s, st.k_w_m_k, st.prandtl
@@ -10108,10 +10188,10 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                         )
                         .unit(" m²", UnitDomain::Dimensionless)
                         .presets(&[
-                            PresetChip::new("20m²(6평)", 20.0),
-                            PresetChip::new("33m²(10평)", 33.0),
-                            PresetChip::new("66m²(20평)", 66.0),
-                            PresetChip::new("130m²(40평)", 130.0),
+                            PresetChip::new(lang.pick("20m²(6평)", "20 m²"), 20.0),
+                            PresetChip::new(lang.pick("33m²(10평)", "33 m²"), 33.0),
+                            PresetChip::new(lang.pick("66m²(20평)", "66 m²"), 66.0),
+                            PresetChip::new(lang.pick("130m²(40평)", "130 m²"), 130.0),
                         ])
                         .show(ui, lang)
                         .any();
@@ -10375,8 +10455,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         .clicked()
                     {
                         match kreate_undo(&ep) {
-                            Ok(_) => state.status_toast = "Kreate 실행취소(Undo) 완료".into(),
-                            Err(e) => state.status_toast = format!("Kreate Undo 실패: {e}"),
+                            Ok(_) => state.status_toast = state.lang.pick("Kreate 실행취소 완료", "Kreate undo done").into(),
+                            Err(e) => state.status_toast = format!("{}: {e}", state.lang.pick("Kreate 실행취소 실패", "Kreate undo failed")),
                         }
                     }
                     if ui
@@ -10384,8 +10464,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         .clicked()
                     {
                         match kreate_redo(&ep) {
-                            Ok(_) => state.status_toast = "Kreate 다시실행(Redo) 완료".into(),
-                            Err(e) => state.status_toast = format!("Kreate Redo 실패: {e}"),
+                            Ok(_) => state.status_toast = state.lang.pick("Kreate 다시실행 완료", "Kreate redo done").into(),
+                            Err(e) => state.status_toast = format!("{}: {e}", state.lang.pick("Kreate 다시실행 실패", "Kreate redo failed")),
                         }
                     }
                 }
@@ -10394,12 +10474,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
             if let Some(ep) = state.kreate_endpoint.clone() {
                 ui.colored_label(
                     Color32::from_rgb(74, 222, 128),
-                    format!(
-                        "● Kreate 실행 중 — 127.0.0.1:{} (PID: {:?}, {})",
-                        ep.port,
-                        ep.pid,
-                        ep.source_file.display()
-                    ),
+                    if state.lang == Lang::Ko { format!("● Kreate 실행 중 — 127.0.0.1:{} (PID: {:?}, {})", ep.port, ep.pid, ep.source_file.display()) } else { format!("● Kreate running — 127.0.0.1:{} (PID: {:?}, {})", ep.port, ep.pid, ep.source_file.display()) },
                 );
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -10453,10 +10528,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         if let Some(ref sol) = state.solution_3d {
                             match push_thermal_glb_to_kreate(&ep, sol, state.colormap) {
                                 Ok((p, _)) => {
-                                    state.status_toast = format!(
-                                        "Kreate에 고해상도 열화상 GLB를 임포트했습니다! ({})",
-                                        p.display()
-                                    );
+                                    state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 고해상도 열화상 GLB를 임포트했습니다! ({})", p.display()) } else { format!("Imported the thermal GLB into Kreate ({})", p.display()) };
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -10476,10 +10548,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         if let Some(ref sol) = state.solution_3d {
                             match push_hotspot_markers_to_kreate(&ep, sol) {
                                 Ok(_) => {
-                                    state.status_toast = format!(
-                                        "Kreate에 핫스팟({:.1}°C) 3D 마커 핀을 생성했습니다!",
-                                        sol.t_max_k - 273.15
-                                    );
+                                    state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 핫스팟({:.1}°C) 3D 마커 핀을 생성했습니다!", sol.t_max_k - 273.15) } else { format!("Placed a hotspot marker ({:.1}°C) in Kreate", sol.t_max_k - 273.15) };
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -10507,7 +10576,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                             ) {
                                 Ok(_) => {
                                     state.status_toast =
-                                        "Kreate 오브젝트 재질에 열분포 색상을 적용했습니다!".into();
+                                        state.lang.pick("Kreate 오브젝트 재질에 열분포 색상을 적용했습니다!", "Applied the temperature colours to the Kreate objects").into();
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -10527,10 +10596,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         if let Some(ref sol) = state.solution_3d {
                             match push_flow_overlay_to_kreate(&ep, sol, true, true) {
                                 Ok((p, n_lines, _)) => {
-                                    state.status_toast = format!(
-                                        "Kreate에 3D 유선 오버레이({n_lines}가닥)를 임포트했습니다! ({})",
-                                        p.display()
-                                    );
+                                    state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 3D 유선 오버레이({n_lines}가닥)를 임포트했습니다! ({})", p.display()) } else { format!("Imported {n_lines} streamlines into Kreate ({})", p.display()) };
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -10550,17 +10616,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         if let Some(ref tr) = state.cae.topo_result {
                             match push_topology_to_kreate(&ep, tr, state.colormap) {
                                 Ok((p, _)) => {
-                                    state.status_toast = format!(
-                                        "3D SIMP 위상최적화 유기 형상을 Kreate에 임포트했습니다! ({})",
-                                        p.display()
-                                    );
+                                    state.status_toast = if state.lang == Lang::Ko { format!("3D SIMP 위상최적화 유기 형상을 Kreate에 임포트했습니다! ({})", p.display()) } else { format!("Imported the 3D SIMP shape into Kreate ({})", p.display()) };
                                 }
                                 Err(e) => state.status_toast = e,
                             }
                         } else {
                             state.status_toast =
-                                "먼저 [상용 CAE · 최적화] 탭에서 3D SIMP 위상최적화를 실행해 주세요."
-                                    .into();
+                                state.lang.pick("먼저 [상용 CAE · 최적화] 탭에서 3D SIMP 위상최적화를 실행해 주세요.", "Run the 3D SIMP topology optimisation in the [Commercial CAE] tab first.").into();
                         }
                     }
                 });
@@ -10691,10 +10753,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter(
                             "Kreate & 3D CAD",
-                            &[
-                                "kreate", "glb", "gltf", "3mf", "ply", "fbx", "step", "stp",
-                                "stl", "obj",
-                            ],
+                            CAD_EXTENSIONS,
                         )
                         .pick_file()
                     {
@@ -10710,7 +10769,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     .clicked()
                 {
                     if !crate::android_bridge::request_open_mesh_file() {
-                        state.status_toast = "Android 파일 피커를 열 수 없습니다.".into();
+                        state.status_toast = state.lang.pick("Android 파일 피커를 열 수 없습니다.", "Cannot open the Android file picker.").into();
                     }
                 }
             });
@@ -10730,17 +10789,12 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     let (col, txt) = if link.is_live() {
                         (
                             Color32::from_rgb(74, 222, 128),
-                            format!(
-                                "● LIVE ({} · {}명 · 편집 #{})",
-                                link.address(),
-                                link.peers(),
-                                link.edits()
-                            ),
+                            if state.lang == Lang::Ko { format!("● LIVE ({} · {}명 · 편집 #{})", link.address(), link.peers(), link.edits()) } else { format!("● LIVE ({} · {} peers · edit #{})", link.address(), link.peers(), link.edits()) },
                         )
                     } else {
                         (
                             Color32::from_rgb(250, 204, 21),
-                            format!("⏳ 연결 중 ({})", link.address()),
+                            format!("⏳ {} ({})", state.lang.pick("연결 중", "Connecting"), link.address()),
                         )
                     };
                     ui.colored_label(col, txt);
@@ -10802,7 +10856,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                             &state.kreate_collab_key,
                         );
                         state.kreate_collab_status =
-                            format!("⏳ {} 연결 시도 중...", link.address());
+                            format!("⏳ {}: {}", state.lang.pick("연결 시도 중", "Connecting to"), link.address());
                         state.kreate_collab_link = Some(link);
                     }
                 } else {
@@ -10817,7 +10871,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         .clicked()
                     {
                         state.kreate_collab_link = None;
-                        state.kreate_collab_status = "연결 해제됨".into();
+                        state.kreate_collab_status = state.lang.pick("연결 해제됨", "Disconnected").into();
                     }
                     if ui
                         .button(lang.pick(
@@ -10885,13 +10939,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                                 match push_heatsink_to_kreate(&ep, &state.heatsink_params) {
                                     Ok(_) => {
                                         state.status_toast =
-                                            "Kreate에 파라메트릭 방열판을 생성했습니다!".into();
+                                            state.lang.pick("Kreate에 파라메트릭 방열판을 생성했습니다!", "Created the parametric heatsink in Kreate").into();
                                     }
                                     Err(e) => state.status_toast = e,
                                 }
                             } else {
                                 state.status_toast =
-                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                                    state.lang.pick("실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.", "Kreate is not running. Start Kreate first.").into();
                             }
                         }
                     });
@@ -10909,17 +10963,17 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         ui.add(
                             egui::DragValue::new(&mut state.battery_spec.rows)
                                 .range(1..=6)
-                                .prefix("행="),
+                                .prefix(lang.pick("행=", "rows=")),
                         );
                         ui.add(
                             egui::DragValue::new(&mut state.battery_spec.cols)
                                 .range(1..=6)
-                                .prefix("열="),
+                                .prefix(lang.pick("열=", "cols=")),
                         );
                         ui.add(
                             egui::DragValue::new(&mut state.battery_spec.heat_per_cell_w)
                                 .range(1.0..=50.0)
-                                .suffix("W/셀"),
+                                .suffix(lang.pick(" W/셀", " W/cell")),
                         );
                     });
                     let mut cool_c = state.battery_spec.coolant_temp_k - 273.15;
@@ -10951,16 +11005,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                                 state.kreate_endpoint = Some(ep.clone());
                                 match push_battery_coldplate_to_kreate(&ep, &state.battery_spec) {
                                     Ok(_) => {
-                                        state.status_toast = format!(
-                                            "Kreate에 {}×{} 배터리 팩 + 수냉 콜드플레이트·매니폴드를 생성했습니다!",
-                                            state.battery_spec.rows, state.battery_spec.cols
-                                        );
+                                        state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 {}×{} 배터리 팩 + 수냉 콜드플레이트·매니폴드를 생성했습니다!", state.battery_spec.rows, state.battery_spec.cols) } else { format!("Created a {}×{} battery pack with cold plate and manifold in Kreate", state.battery_spec.rows, state.battery_spec.cols) };
                                     }
                                     Err(e) => state.status_toast = e,
                                 }
                             } else {
                                 state.status_toast =
-                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                                    state.lang.pick("실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.", "Kreate is not running. Start Kreate first.").into();
                             }
                         }
                     });
@@ -11018,16 +11069,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                                     &state.hx_result,
                                 ) {
                                     Ok(_) => {
-                                        state.status_toast = format!(
-                                            "Kreate에 {:.1} kW 다관식 열교환기(쉘+7튜브+4노즐)를 생성했습니다!",
-                                            state.hx_result.q_dot_w * 1e-3
-                                        );
+                                        state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 {:.1} kW 다관식 열교환기(쉘+7튜브+4노즐)를 생성했습니다!", state.hx_result.q_dot_w * 1e-3) } else { format!("Created a {:.1} kW shell-and-tube heat exchanger in Kreate", state.hx_result.q_dot_w * 1e-3) };
                                     }
                                     Err(e) => state.status_toast = e,
                                 }
                             } else {
                                 state.status_toast =
-                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                                    state.lang.pick("실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.", "Kreate is not running. Start Kreate first.").into();
                             }
                         }
                     });
@@ -11150,6 +11198,28 @@ mod tests {
             st.poll_preview();
             std::thread::yield_now();
             assert!(t0.elapsed().as_secs() < 120, "job never finished");
+        }
+    }
+
+    #[test]
+    fn problems_are_highlighted_in_both_languages() {
+        for (msg, warn) in [
+            ("파일 열기 오류: x", true),
+            ("Cannot open the file: x", true),
+            ("실행 중인 Kreate가 없습니다.", true),
+            ("GLB exported: a.glb", false),
+            (
+                "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.",
+                false,
+            ),
+        ] {
+            assert_eq!(is_warning_text(msg), warn, "{msg}");
+        }
+        for lang in [Lang::Ko, Lang::En] {
+            let mut st = english();
+            st.lang = lang;
+            st.run_3d_solver();
+            assert!(!is_warning_text(&st.status_toast), "{}", st.status_toast);
         }
     }
 

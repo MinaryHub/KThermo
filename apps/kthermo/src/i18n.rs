@@ -1,5 +1,6 @@
 //! Bilingual Korean / English strings and beginner-friendly engineering tooltips.
 
+use kthermo_core::mesh3d::ThermalScene3D;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +245,36 @@ impl SurfaceFinishPreset {
             Self::IgnoreRadiation => "T⁴ OFF",
         }
     }
+
+    /// Gives every part this finish and leaves its other properties alone.
+    pub fn apply_to(self, scene: &mut ThermalScene3D) {
+        scene.enable_radiation = self.emissivity().is_some();
+        let Some(eps) = self.emissivity() else {
+            return;
+        };
+        for b in &mut scene.bodies {
+            let mut m = b.effective_material();
+            if m.emissivity != eps {
+                m.emissivity = eps;
+                b.custom_material = Some(m);
+            }
+        }
+    }
+
+    /// The finish the scene really has, or `None` if the parts use their own emissivities.
+    pub fn of_scene(scene: &ThermalScene3D) -> Option<Self> {
+        if !scene.enable_radiation {
+            return Some(Self::IgnoreRadiation);
+        }
+        let first = scene.bodies.first()?.effective_material().emissivity;
+        let uniform = scene
+            .bodies
+            .iter()
+            .all(|b| b.effective_material().emissivity == first);
+        Self::ALL
+            .into_iter()
+            .find(|f| uniform && f.emissivity() == Some(first))
+    }
 }
 
 /// Beginner 1-tap solver accuracy vs speed presets mapped 1:1 to `scene_3d.grid_resolution`.
@@ -279,9 +310,9 @@ impl SolverAccuracyPreset {
 
     pub fn whitebox_badge(self) -> &'static str {
         match self {
-            Self::FastExplore => "22³ FVM (~0.1s)",
-            Self::StandardDesign => "32³ FVM (권장)",
-            Self::HighPrecisionVerify => "46³ FVM (고정밀)",
+            Self::FastExplore => "22³ FVM",
+            Self::StandardDesign => "32³ FVM",
+            Self::HighPrecisionVerify => "46³ FVM",
         }
     }
 
@@ -345,5 +376,30 @@ impl CycleMachineGradePreset {
         } else {
             Self::CompactStandard
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kthermo_core::hx::HeatsinkParams;
+    use kthermo_core::solver3d::solve_thermal_3d;
+
+    #[test]
+    fn surface_finish_reaches_the_solver_and_is_shown_as_it_is() {
+        let mut sc = ThermalScene3D::from_heatsink(&HeatsinkParams::default());
+        let k_before = sc.bodies[2].effective_material().k_300_w_m_k;
+        assert_eq!(SurfaceFinishPreset::of_scene(&sc), None);
+        let mut peak = |f: SurfaceFinishPreset| {
+            f.apply_to(&mut sc);
+            assert_eq!(SurfaceFinishPreset::of_scene(&sc), Some(f));
+            solve_thermal_3d(&sc).unwrap().t_max_k
+        };
+        let black = peak(SurfaceFinishPreset::BlackAnodizedHeatsink);
+        let polished = peak(SurfaceFinishPreset::PolishedMachinedMetal);
+        let none = peak(SurfaceFinishPreset::IgnoreRadiation);
+        assert!(polished > black + 2.0, "black {black}, polished {polished}");
+        assert!(none > polished);
+        assert_eq!(sc.bodies[2].effective_material().k_300_w_m_k, k_before);
     }
 }
