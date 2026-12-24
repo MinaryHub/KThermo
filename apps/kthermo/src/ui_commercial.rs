@@ -1254,12 +1254,12 @@ fn draw_mp_right(ui: &mut Ui, state: &mut AppState, lang: Lang) {
 
     ui.add_space(10.0);
 
-    // JEDEC JESD15-14 2-Resistor & DELPHI CTM Card
+    // JEDEC JESD15-3 2-Resistor & JESD15-4 DELPHI CTM Card
     card_frame().show(ui, |ui| {
             ui.label(
                 RichText::new(lang.pick(
-                    "JEDEC JESD15-14 2-저항 & DELPHI 콤팩트 열모델(CTM)",
-                    "JEDEC JESD15-14 2-Resistor & DELPHI Compact Thermal Model",
+                    "JEDEC JESD15-3 2-저항 & JESD15-4 DELPHI 콤팩트 열모델(CTM)",
+                    "JEDEC JESD15-3 2-Resistor & JESD15-4 DELPHI Compact Thermal Model",
                 ))
                 .strong()
                 .size(13.5)

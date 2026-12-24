@@ -550,7 +550,10 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         let scaled = in.scalar_norm * bands;
         let dist = abs(fract(scaled + 0.5) - 0.5);
         let fw = max(fwidth(scaled), 0.002);
-        let line_alpha = 1.0 - smoothstep(0.0, fw * 1.35, dist);
+        // No line at the ends of the scale: whole surfaces lie there when values are clamped to
+        // the range, and would be painted over.
+        let inside = step(0.5, scaled) * step(scaled, bands - 0.5);
+        let line_alpha = inside * (1.0 - smoothstep(0.0, fw * 1.35, dist));
         lit = mix(lit, lit * 0.16 + vec3<f32>(0.02), line_alpha * 0.72);
     }
 
@@ -3146,6 +3149,16 @@ mod tests {
         queue: &wgpu::Queue,
         cam: &OrbitCamera,
     ) -> image::RgbaImage {
+        shot_with(r, device, queue, cam, true)
+    }
+
+    fn shot_with(
+        r: &ThermalRenderer3D,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cam: &OrbitCamera,
+        isotherms: bool,
+    ) -> image::RgbaImage {
         let vp = OffscreenViewport::new(device, None, 320, 200);
         let mut enc = device.create_command_encoder(&Default::default());
         r.render_ex(
@@ -3155,7 +3168,7 @@ mod tests {
             cam,
             SliceAxis::None,
             1.0,
-            true,
+            isotherms,
             false,
             false,
             false,
@@ -3322,6 +3335,34 @@ mod tests {
         let mid = grey.get_pixel(160, 110);
         let spread = mid.0[..3].iter().max().unwrap() - mid.0[..3].iter().min().unwrap();
         assert!(spread < 40, "neutral colour expected, got {mid:?}");
+    }
+
+    #[test]
+    fn values_beyond_a_locked_range_keep_their_colour() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("skipped: no wgpu adapter");
+            return;
+        };
+        let (_, sol) = small_solution();
+        let mut cam = OrbitCamera::default();
+        cam.fit_bounds(sol.grid_min, sol.grid_max);
+        let mut r = ThermalRenderer3D::new(&device);
+        for range in [(-20.0, 0.0), (900.0, 1000.0)] {
+            r.upload_solution_with_mesh_ex(
+                &device,
+                &sol,
+                None,
+                ColormapKind::Ironbow,
+                FieldMode3D::Temperature,
+                None,
+                Some(range),
+            );
+            assert!(
+                shot_with(&r, &device, &queue, &cam, true)
+                    == shot_with(&r, &device, &queue, &cam, false),
+                "contour lines on a surface that is entirely outside {range:?}"
+            );
+        }
     }
 
     /// `cargo test --release -- --ignored --nocapture playback_cost` prints the cost per frame.

@@ -93,8 +93,8 @@ use crate::design_advice::{
     AutoTuneCandidate, AutoTuneOutcome, AutoTuneRequest, CoolingFix,
 };
 use crate::i18n::{
-    ContactConditionPreset, CoolingEnvironmentPreset, CycleMachineGradePreset, Lang,
-    SolverAccuracyPreset, SurfaceFinishPreset, UxLevel, WorkspaceTab,
+    colormap_label, ContactConditionPreset, CoolingEnvironmentPreset, CycleMachineGradePreset,
+    Lang, SolverAccuracyPreset, SurfaceFinishPreset, UxLevel, WorkspaceTab,
 };
 use crate::plots::{
     draw_colorbar_overlay, draw_cycle_diagram, draw_doe_comparison_chart, draw_exergy_bars,
@@ -744,7 +744,7 @@ impl Default for AppState {
             kreate_collab_link: None,
             kreate_collab_status: String::new(),
             local_bridge_port: None,
-            status_toast: "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.".into(),
+            status_toast: ready_text(Lang::Ko).into(),
             update_settings: load_settings(),
             update_modal_open: false,
             update_status: UpdateUiStatus::Idle,
@@ -1048,6 +1048,20 @@ impl AppState {
                 ),
             },
         ))
+    }
+
+    /// Switches Korean/English. The status line is a finished sentence, so it is written anew.
+    pub fn switch_language(&mut self) {
+        self.lang = match self.lang {
+            Lang::Ko => Lang::En,
+            Lang::En => Lang::Ko,
+        };
+        self.status_toast = match self.solution_3d {
+            Some(ref sol) if !self.solution_stale && !self.is_preview_solution => {
+                diagnosis(self.lang, sol)
+            }
+            _ => ready_text(self.lang).into(),
+        };
     }
 
     /// The solution if it belongs to the inputs on screen; otherwise tells the user why reports,
@@ -1765,11 +1779,7 @@ impl AppState {
             self.manual_color_min = (sol.t_min_k - 273.15) as f32;
             self.manual_color_max = (sol.t_max_k - 273.15) as f32;
         }
-        self.status_toast = if self.lang == Lang::Ko {
-            sol.diagnosis_ko.clone()
-        } else {
-            sol.diagnosis_en.clone()
-        };
+        self.status_toast = diagnosis(self.lang, &sol);
         self.is_preview_solution = false;
         self.cooling_preset = CoolingEnvironmentPreset::from_h(self.scene_3d.h_conv_w_m2_k);
         if let Some(ep) = self.kreate_colors_for.take() {
@@ -1962,9 +1972,9 @@ impl AppState {
             ),
             StudyKind::VvBenchmarks => self.spawn_job(
                 spec(
-                    ("NAFEMS V&V 4종 검증 중", "Running NAFEMS V&V Suite"),
+                    ("NAFEMS V&V 검증 중", "Running NAFEMS V&V Suite"),
                     (
-                        "NAFEMS / 해석해 V&V 4종 벤치마크 검증 중...",
+                        "NAFEMS / 해석해 V&V 벤치마크 검증 중...",
                         "NAFEMS / analytic V&V benchmarks...",
                     ),
                     15,
@@ -2809,6 +2819,63 @@ pub fn install_korean_fonts_and_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
 }
 
+/// Global keyboard shortcuts, inactive while a text field is edited.
+fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
+    // Sliders and buttons keep the focus after a click; only text entry needs the keys.
+    if !ctx.text_edit_focused() {
+        let focused = ctx.egui_wants_keyboard_input();
+        let (f5, key_r, k1, k2, k3, k4, space, undo, redo) = ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            (
+                i.key_pressed(egui::Key::F5),
+                !cmd && i.key_pressed(egui::Key::R),
+                !cmd && i.key_pressed(egui::Key::Num1),
+                !cmd && i.key_pressed(egui::Key::Num2),
+                !cmd && i.key_pressed(egui::Key::Num3),
+                !cmd && i.key_pressed(egui::Key::Num4),
+                // Space presses the focused button.
+                !cmd && !focused && i.key_pressed(egui::Key::Space),
+                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                (cmd && i.key_pressed(egui::Key::Y))
+                    || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
+            )
+        });
+        // The history holds 3D scenes; on other tabs it would change something off screen.
+        let scene_visible = matches!(
+            state.tab,
+            WorkspaceTab::Thermal3D | WorkspaceTab::CommercialCae
+        );
+        if undo && scene_visible {
+            state.undo_3d();
+        } else if redo && scene_visible {
+            state.redo_3d();
+        } else if state.tab == WorkspaceTab::Thermal3D {
+            if f5 {
+                state.start_3d_solver_async();
+            } else if key_r {
+                let (mn, mx) = state.scene_3d.bounds();
+                state.camera.fit_bounds(mn, mx);
+                state.camera.set_preset(CameraViewPreset::Iso);
+            } else if k1 {
+                state.camera.set_preset(CameraViewPreset::Iso);
+            } else if k2 {
+                state.camera.set_preset(CameraViewPreset::Top);
+            } else if k3 {
+                state.camera.set_preset(CameraViewPreset::Front);
+            } else if k4 {
+                state.camera.set_preset(CameraViewPreset::Right);
+            } else if space
+                && state
+                    .solution_3d
+                    .as_ref()
+                    .is_some_and(|s| s.transient_frames.len() >= 2)
+            {
+                state.transient_playing = !state.transient_playing;
+            }
+        }
+    }
+}
+
 pub fn draw_app_ui(
     root_ui: &mut egui::Ui,
     state: &mut AppState,
@@ -2856,57 +2923,7 @@ pub fn draw_app_ui(
         state.handle_dropped_file(&path);
     }
 
-    // v0.8.0: Global Keyboard Shortcuts (when not typing in a text field)
-    if !ctx.egui_wants_keyboard_input() {
-        let (f5, key_r, k1, k2, k3, k4, space, undo, redo) = ctx.input(|i| {
-            let cmd = i.modifiers.command || i.modifiers.ctrl;
-            (
-                i.key_pressed(egui::Key::F5),
-                !cmd && i.key_pressed(egui::Key::R),
-                !cmd && i.key_pressed(egui::Key::Num1),
-                !cmd && i.key_pressed(egui::Key::Num2),
-                !cmd && i.key_pressed(egui::Key::Num3),
-                !cmd && i.key_pressed(egui::Key::Num4),
-                !cmd && i.key_pressed(egui::Key::Space),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
-                (cmd && i.key_pressed(egui::Key::Y))
-                    || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
-            )
-        });
-        // The history holds 3D scenes; on other tabs it would change something off screen.
-        let scene_visible = matches!(
-            state.tab,
-            WorkspaceTab::Thermal3D | WorkspaceTab::CommercialCae
-        );
-        if undo && scene_visible {
-            state.undo_3d();
-        } else if redo && scene_visible {
-            state.redo_3d();
-        } else if state.tab == WorkspaceTab::Thermal3D {
-            if f5 {
-                state.start_3d_solver_async();
-            } else if key_r {
-                let (mn, mx) = state.scene_3d.bounds();
-                state.camera.fit_bounds(mn, mx);
-                state.camera.set_preset(CameraViewPreset::Iso);
-            } else if k1 {
-                state.camera.set_preset(CameraViewPreset::Iso);
-            } else if k2 {
-                state.camera.set_preset(CameraViewPreset::Top);
-            } else if k3 {
-                state.camera.set_preset(CameraViewPreset::Front);
-            } else if k4 {
-                state.camera.set_preset(CameraViewPreset::Right);
-            } else if space
-                && state
-                    .solution_3d
-                    .as_ref()
-                    .is_some_and(|s| s.transient_frames.len() >= 2)
-            {
-                state.transient_playing = !state.transient_playing;
-            }
-        }
-    }
+    handle_shortcuts(&ctx, state);
 
     // Helper closure for the Auto-Update pill label & colors (shared by Mobile & Desktop top bars)
     let update_pill_spec = |state: &AppState| -> (String, Color32, Color32) {
@@ -3203,10 +3220,7 @@ pub fn draw_app_ui(
                             })
                             .clicked()
                         {
-                            state.lang = match state.lang {
-                                Lang::Ko => Lang::En,
-                                Lang::En => Lang::Ko,
-                            };
+                            state.switch_language();
                         }
                         if ui
                             .small_button(state.lang.pick("모바일", "Mobile"))
@@ -3713,10 +3727,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                             })
                             .clicked()
                         {
-                            state.lang = match state.lang {
-                                Lang::Ko => Lang::En,
-                                Lang::En => Lang::Ko,
-                            };
+                            state.switch_language();
                         }
                         ui.separator();
                         if ui.button("A-").clicked() {
@@ -7089,7 +7100,7 @@ fn draw_thermal_3d_tab(
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .button(lang.pick("▶ 4종 V&V 검증 실행", "▶ Run 4 V&V Cases"))
+                                    .button(lang.pick("▶ V&V 검증 실행", "▶ Run V&V Cases"))
                                     .clicked()
                                 {
                                     state.start_vv_benchmarks_async();
@@ -7395,11 +7406,11 @@ fn draw_thermal_3d_tab(
                         ui.separator();
                         egui::ComboBox::from_id_salt("cmap_combo")
                             .width(130.0)
-                            .selected_text(state.colormap.label())
+                            .selected_text(colormap_label(lang, state.colormap))
                             .show_ui(ui, |ui| {
                                 for cm in ColormapKind::ALL {
                                     if ui
-                                        .selectable_value(&mut state.colormap, cm, cm.label())
+                                        .selectable_value(&mut state.colormap, cm, colormap_label(lang, cm))
                                         .changed()
                                     {
                                         state.mesh_dirty_gpu = true;
@@ -7938,7 +7949,7 @@ fn draw_thermal_3d_tab(
 
             let unit = match state.field_mode {
                 FieldMode3D::Temperature => "°C",
-                FieldMode3D::HeatFlux => "",
+                FieldMode3D::HeatFlux => "W/m²",
                 FieldMode3D::ThermalStress => "MPa",
                 FieldMode3D::DeltaT => "ΔT°C",
             };
@@ -7948,15 +7959,21 @@ fn draw_thermal_3d_tab(
             } else {
                 state.colormap
             };
+            // On phones the buttons at the bottom right must not cover the minimum of the scale.
+            let mut bar_rect = rect;
+            if is_mobile {
+                let free = rect.height() - MOBILE_FAB_H - 78.0;
+                bar_rect.set_height(rect.height().min(free / 0.48));
+            }
             draw_colorbar_overlay(
                 ui.painter(),
-                rect,
+                bar_rect,
                 bar_map,
                 scalar_range.0,
                 scalar_range.1,
                 unit,
             );
-            draw_interactive_colorbar_hud(&ctx, rect, scalar_range, state);
+            draw_interactive_colorbar_hud(&ctx, bar_rect, scalar_range, state);
 
             // Live Hover Cursor Temperature Tooltip (Desktop)
             if let (Some(hp), Some(ptr)) = (&state.hover_point, resp.hover_pos()) {
@@ -8533,11 +8550,40 @@ fn draw_selected_3d_part_popover(
     }
 }
 
+/// Summary of a solve for the status line. The English text of the solver does not mention parts
+/// above their temperature limit, the Korean one does.
+fn diagnosis(lang: Lang, sol: &ThermalSolution3D) -> String {
+    let hot = sol
+        .body_summaries
+        .iter()
+        .find(|b| b.t_max_k > b.max_service_t_k);
+    match (lang, hot) {
+        (Lang::Ko, _) => sol.diagnosis_ko.clone(),
+        (Lang::En, None) => sol.diagnosis_en.clone(),
+        (Lang::En, Some(b)) => format!(
+            "Warning: '{}' exceeds its limit of {:.1}°C | {}",
+            b.name,
+            b.max_service_t_k - 273.15,
+            sol.diagnosis_en
+        ),
+    }
+}
+
+fn ready_text(lang: Lang) -> &'static str {
+    lang.pick(
+        "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.",
+        "Ready — choose a preset or connect to Kreate.",
+    )
+}
+
+/// Height of the floating button column on phones.
+const MOBILE_FAB_H: f32 = 144.0;
+
 fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut AppState) {
     let lang = state.lang;
 
     // 1. Top-Left Floating Live Thermal Verdict + Live ΔT Badge or Async Progress Pill
-    egui::Area::new(egui::Id::new("mobile_vp_verdict"))
+    let verdict = egui::Area::new(egui::Id::new("mobile_vp_verdict"))
         .fixed_pos(egui::pos2(rect.left() + 8.0, rect.top() + 8.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
@@ -8612,7 +8658,11 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
 
     // 2. Top-Left Floating Quick View & Field Pill Strip (leaves space for colorbar on far right)
     egui::Area::new(egui::Id::new("mobile_vp_quickbar"))
-        .fixed_pos(egui::pos2(rect.left() + 8.0, rect.top() + 44.0))
+        .fixed_pos(egui::pos2(
+            rect.left() + 8.0,
+            // The chip above grows when it carries the ΔT badge.
+            (rect.top() + 44.0).max(verdict.response.rect.bottom() + 4.0),
+        ))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
@@ -8909,7 +8959,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
 
     // 3. Bottom-Right Thumb-Zone FAB Stack (Solve, Orbit/Probe Toggle, Inspector Sheet Toggle)
     let fab_x = (rect.right() - 96.0).max(rect.left() + 10.0);
-    let fab_y = (rect.bottom() - 144.0).max(rect.top() + 86.0);
+    let fab_y = (rect.bottom() - MOBILE_FAB_H).max(rect.top() + 86.0);
     egui::Area::new(egui::Id::new("mobile_vp_fabs"))
         .fixed_pos(egui::pos2(fab_x, fab_y))
         .order(egui::Order::Foreground)
@@ -11271,6 +11321,68 @@ mod tests {
             st.lang = lang;
             st.run_3d_solver();
             assert!(!is_warning_text(&st.status_toast), "{}", st.status_toast);
+        }
+    }
+
+    #[test]
+    fn switching_the_language_translates_the_status_line() {
+        let mut st = AppState::default();
+        st.run_3d_solver();
+        st.switch_language();
+        assert_eq!(
+            st.status_toast,
+            st.solution_3d.as_ref().unwrap().diagnosis_en
+        );
+        st.solution_stale = true;
+        st.switch_language();
+        st.switch_language();
+        assert_eq!(st.status_toast, ready_text(Lang::En));
+    }
+
+    #[test]
+    fn undo_works_right_after_using_a_slider_but_not_while_typing() {
+        for (typing, undone) in [(false, true), (true, false)] {
+            let mut st = AppState::default();
+            st.push_undo_snapshot();
+            st.scene_3d.h_conv_w_m2_k += 5.0;
+            let before = st.undo_stack.len();
+            let ctx = egui::Context::default();
+            let (mut x, mut text) = (1.0, String::new());
+            for press in [false, true] {
+                let mut input = egui::RawInput::default();
+                if press {
+                    input.modifiers = egui::Modifiers::COMMAND;
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    });
+                }
+                let _ = ctx.run_ui(input, |ui| {
+                    let slider = ui.add(egui::Slider::new(&mut x, 0.0..=9.0).show_value(false));
+                    let edit = ui.text_edit_singleline(&mut text);
+                    if typing { edit } else { slider }.request_focus();
+                    if press {
+                        handle_shortcuts(ui.ctx(), &mut st);
+                    }
+                });
+            }
+            assert_eq!(st.undo_stack.len() < before, undone, "typing: {typing}");
+        }
+    }
+
+    #[test]
+    fn overheating_is_a_warning_in_both_languages() {
+        for lang in [Lang::Ko, Lang::En] {
+            let mut st = AppState {
+                lang,
+                ..Default::default()
+            };
+            st.scene_3d.bodies[0].heat_power_w = 300.0;
+            st.run_3d_solver();
+            assert!(is_warning_text(&st.status_toast), "{}", st.status_toast);
         }
     }
 

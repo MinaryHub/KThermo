@@ -19,6 +19,15 @@ impl Lang {
     }
 }
 
+/// Colour map name; the Korean remark in brackets is left out in English.
+pub fn colormap_label(lang: Lang, map: kthermo_core::ColormapKind) -> &'static str {
+    let label = map.label();
+    match lang {
+        Lang::Ko => label,
+        Lang::En => label.split(" (").next().unwrap_or(label),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UxLevel {
     Beginner,

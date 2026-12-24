@@ -466,6 +466,12 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
     );
 }
 
+/// Colour scale label; decimals only while they fit in front of the bar.
+fn colorbar_tick(val: f32, max_val: f32, unit: &str) -> String {
+    let digits = if max_val.abs() >= 1e4 { 0 } else { 1 };
+    format!("{val:.digits$}{unit}")
+}
+
 /// Draws a vertical scientific colorbar legend on top of the 3D viewport.
 pub fn draw_colorbar_overlay(
     painter: &egui::Painter,
@@ -479,9 +485,12 @@ pub fn draw_colorbar_overlay(
     let bar_h = (viewport_rect.height() * 0.48).clamp(110.0, 240.0);
     let right = viewport_rect.right() - 18.0;
     let top = viewport_rect.top() + 48.0;
+    // A long unit does not fit behind every tick and is written once below the bar.
+    let long_unit = unit.chars().count() > 3;
+    let foot = if long_unit { 26.0 } else { 14.0 };
     let panel = Rect::from_min_max(
         Pos2::new(right - 78.0, top - 14.0),
-        Pos2::new(right + 6.0, top + bar_h + 14.0),
+        Pos2::new(right + 6.0, top + bar_h + foot),
     );
     painter.rect_filled(panel, 7.0, Color32::from_rgba_unmultiplied(12, 16, 24, 210));
 
@@ -515,9 +524,18 @@ pub fn draw_colorbar_overlay(
         painter.text(
             Pos2::new(bar.left() - 6.0, y),
             Align2::RIGHT_CENTER,
-            format!("{val:.1}{unit}"),
+            colorbar_tick(val, max_val, if long_unit { "" } else { unit }),
             FontId::monospace(10.8),
             Color32::from_rgb(232, 238, 248),
+        );
+    }
+    if long_unit {
+        painter.text(
+            Pos2::new(panel.right() - 8.0, panel.bottom() - 4.0),
+            Align2::RIGHT_BOTTOM,
+            unit,
+            FontId::monospace(10.0),
+            Color32::from_rgb(160, 172, 192),
         );
     }
 }
@@ -1105,6 +1123,13 @@ pub fn draw_doe_comparison_chart(ui: &mut Ui, doe: &DoeMatrixResult, lang: Lang)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colorbar_ticks_fit_in_front_of_the_bar() {
+        assert_eq!(colorbar_tick(83.94, 83.94, "°C"), "83.9°C");
+        assert_eq!(colorbar_tick(2010.4, 2010.4, ""), "2010.4");
+        assert_eq!(colorbar_tick(1234567.8, 1234567.8, ""), "1234568");
+    }
 
     #[test]
     fn pressure_ticks_match_the_axis_unit() {
