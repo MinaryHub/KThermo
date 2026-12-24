@@ -14,6 +14,7 @@ pub mod industry_physics;
 pub mod jedec;
 pub mod materials;
 pub mod mesh3d;
+pub mod multigrid;
 pub mod optimize_uq;
 pub mod post3d;
 pub mod project;
@@ -23,6 +24,7 @@ pub mod reliability;
 pub mod report;
 pub mod solver3d;
 pub mod solver_accel;
+mod thermal_fvm;
 pub mod topology_opt;
 pub mod updater;
 

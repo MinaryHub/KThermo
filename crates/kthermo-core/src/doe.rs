@@ -8,8 +8,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::materials::SolidMaterialId;
-use crate::mesh3d::ThermalScene3D;
+use crate::mesh3d::{BodyPart, FaceBoundaryKind, ThermalScene3D};
 use crate::solver3d::{solve_thermal_3d, AuditVerdict};
+use crate::thermal_fvm::body_volume_m3;
 
 /// Built-in industrial DOE study templates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +67,9 @@ pub struct DoeScenarioOverride {
     pub h_conv_w_m2_k: Option<f64>,
     pub cfd_velocity_m_s: Option<f64>,
     pub contact_r_mm2_k_w: Option<f64>,
-    /// Replaces material on the primary structural/heatsink body (non-heat-generating body if present).
+    /// Replaces the material of the heatsink/spreader: the largest metallic body that generates no
+    /// heat, together with the passive bodies of the same material (its fins). Interface layers,
+    /// boards and insulation keep theirs.
     pub structural_material: Option<SolidMaterialId>,
 }
 
@@ -177,6 +180,38 @@ pub fn build_doe_template_scenarios(
     }
 }
 
+/// Indices of the bodies that `structural_material` applies to.
+fn structural_bodies(scene: &ThermalScene3D) -> Vec<usize> {
+    /// Conductivity above which a material counts as a heat-spreading metal [W/(m K)].
+    const METAL_K: f64 = 50.0;
+    let largest = |keep: &dyn Fn(&BodyPart) -> bool| {
+        (0..scene.bodies.len())
+            .filter(|&i| keep(&scene.bodies[i]))
+            .max_by(|&a, &b| {
+                body_volume_m3(&scene.bodies[a]).total_cmp(&body_volume_m3(&scene.bodies[b]))
+            })
+    };
+    let passive = |b: &BodyPart| b.heat_power_w <= 1e-6;
+    let primary = largest(&|b| passive(b) && b.effective_material().k_300_w_m_k >= METAL_K)
+        .or_else(|| largest(&passive))
+        .or_else(|| largest(&|_| true));
+    let Some(primary) = primary else {
+        return Vec::new();
+    };
+    let main = &scene.bodies[primary];
+    let k_main = main.effective_material().k_300_w_m_k;
+    (0..scene.bodies.len())
+        .filter(|&i| {
+            let b = &scene.bodies[i];
+            i == primary
+                || (passive(b)
+                    && passive(main)
+                    && b.material == main.material
+                    && b.effective_material().k_300_w_m_k == k_main)
+        })
+        .collect()
+}
+
 /// Runs all DOE scenarios in parallel using Rayon and ranks them with Pareto-front tagging.
 pub fn run_doe_matrix(
     base_scene: &ThermalScene3D,
@@ -189,8 +224,7 @@ pub fn run_doe_matrix(
     }
     let res = grid_resolution.clamp(16, 48);
 
-    // Find structural/spreader/heatsink bodies (non-heat-generating, or largest body if all generate heat)
-    let has_passive_body = base_scene.bodies.iter().any(|b| b.heat_power_w <= 1e-6);
+    let structural = structural_bodies(base_scene);
 
     let raw_rows: anyhow::Result<Vec<DoeRowResult>> = scenarios
         .par_iter()
@@ -206,7 +240,16 @@ pub fn run_doe_matrix(
                 }
             }
             if let Some(ta_c) = ov.t_ambient_c {
+                let old_ambient_k = sc.t_ambient_k;
                 sc.t_ambient_k = ta_c + 273.15;
+                // Face patches that were exposed to the same ambient follow it.
+                for bc in &mut sc.face_bcs {
+                    if let FaceBoundaryKind::Convection { t_amb_k, .. } = &mut bc.kind {
+                        if (*t_amb_k - old_ambient_k).abs() < 1e-6 {
+                            *t_amb_k = sc.t_ambient_k;
+                        }
+                    }
+                }
                 sc.cfd.t_inlet_k = sc.t_ambient_k;
             }
             if let Some(h) = ov.h_conv_w_m2_k {
@@ -221,11 +264,9 @@ pub fn run_doe_matrix(
                 sc.default_contact_resistance_m2_k_w = (rc_mm2 * 1e-6).max(0.0);
             }
             if let Some(mat) = ov.structural_material {
-                for b in &mut sc.bodies {
-                    if !has_passive_body || b.heat_power_w <= 1e-6 {
-                        b.material = mat;
-                        b.custom_material = None;
-                    }
+                for &i in &structural {
+                    sc.bodies[i].material = mat;
+                    sc.bodies[i].custom_material = None;
                 }
             }
 
@@ -256,23 +297,19 @@ pub fn run_doe_matrix(
 
     // Flag Pareto-optimal points: non-dominated in (T_max [°C] ↓, secondary objective ↓)
     // Secondary objective is pressure_drop_pa if CFD enabled, else max_stress_mpa.
-    let n = rows.len();
-    for i in 0..n {
-        let mut dominated = false;
-        let a_t = rows[i].t_max_c;
-        let a_s = rows[i].pressure_drop_pa.unwrap_or(rows[i].max_stress_mpa);
-        for (j, other) in rows.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            let b_t = other.t_max_c;
-            let b_s = other.pressure_drop_pa.unwrap_or(other.max_stress_mpa);
-            if b_t <= a_t + 1e-6 && b_s <= a_s + 1e-6 && (b_t < a_t - 0.05 || b_s < a_s - 0.05) {
-                dominated = true;
-                break;
-            }
-        }
-        rows[i].is_pareto_optimal = !dominated;
+    // Pascals and megapascals are never compared: every row needs a pressure drop to use it.
+    let use_pressure = rows.iter().all(|r| r.pressure_drop_pa.is_some());
+    let objectives: Vec<(f64, f64)> = rows
+        .iter()
+        .map(|r| {
+            let second = r.pressure_drop_pa.filter(|_| use_pressure);
+            (r.t_max_c, second.unwrap_or(r.max_stress_mpa))
+        })
+        .collect();
+    for (row, &(a_t, a_s)) in rows.iter_mut().zip(&objectives) {
+        row.is_pareto_optimal = !objectives.iter().any(|&(b_t, b_s)| {
+            b_t <= a_t + 1e-6 && b_s <= a_s + 1e-6 && (b_t < a_t - 0.05 || b_s < a_s - 0.05)
+        });
     }
 
     let pass_count = rows
@@ -433,7 +470,7 @@ pub fn generate_doe_html(doe: &DoeMatrixResult) -> String {
             r.index,
             r.name.replace('&', "&amp;").replace('<', "&lt;"),
             if r.is_pareto_optimal { " ★" } else { "" },
-            r.param_summary,
+            r.param_summary.replace('&', "&amp;").replace('<', "&lt;"),
             r.t_max_c,
             r.r_theta_ja_k_w
                 .map(|v| format!("{v:.3} K/W"))
@@ -517,5 +554,23 @@ mod tests {
         assert!(csv.contains("Psi_JT_K_W"));
         let html = generate_doe_html(&res);
         assert!(html.contains("<svg"));
+    }
+
+    #[test]
+    fn material_sweep_leaves_interface_layers_and_boards_alone() {
+        let names = |preset| {
+            let scene = ThermalScene3D::from_preset(preset);
+            structural_bodies(&scene)
+                .into_iter()
+                .map(|i| scene.bodies[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        let sink = names(ThermalPreset3D::CpuFinnedHeatsink);
+        assert_eq!(sink.len(), 12, "base and 11 fins: {sink:?}");
+        assert!(sink.iter().all(|n| n != "TIM_Layer"), "{sink:?}");
+        assert_eq!(
+            names(ThermalPreset3D::MultiChipPcb),
+            ["Copper_Heat_Spreader"]
+        );
     }
 }
