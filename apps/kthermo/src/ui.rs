@@ -107,8 +107,8 @@ use crate::renderer3d::{
 };
 use crate::smart_controls::{PresetChip, SmartChange, SmartParam, SmartUsizeParam, UnitDomain};
 use crate::ui_commercial::{
-    draw_3d_commercial_toolbar_extras, draw_commercial_cae_tab, draw_picked_face_bc_bar,
-    CommercialCaeState,
+    cfd_state_text, draw_3d_commercial_toolbar_extras, draw_commercial_cae_tab,
+    draw_picked_face_bc_bar, CommercialCaeState,
 };
 use crate::ui_guided::{
     capture_design_snapshot, draw_assistant_bar, draw_cad_import_wizard_modal,
@@ -1134,6 +1134,7 @@ impl AppState {
         self.cae.s2s_result = None;
         self.cae.delphi_ctm = None;
         self.cae.uq_result = None;
+        self.cae.stretched_grid_info = None;
     }
 
     /// Writes the crash-recovery slot on a worker thread, at most once per 15 s.
@@ -2102,15 +2103,17 @@ impl AppState {
                 self.status_toast = failed("V&V 오류", "V&V failed", e);
             }
             AsyncJobOutput::Airflow3d(Ok(flow)) => {
+                self.status_toast = format!(
+                    "{} | {}",
+                    lang.pick(
+                        "3D 유동 해석 완료 — 3D 뷰포트에서 유선·부력 플룸을 확인하세요",
+                        "3D airflow done — inspect streamlines & plume in the 3D tab",
+                    ),
+                    cfd_state_text(&flow, lang)
+                );
                 self.cae.cfd3d_result = Some(*flow);
                 self.cae.cfd3d_dirty_gpu = true;
                 self.show_cfd_arrows = true;
-                self.status_toast = lang
-                    .pick(
-                        "3D Navier-Stokes 유동 해석 완료 — 3D 뷰포트에서 유선·부력 플룸을 확인하세요!",
-                        "3D Navier-Stokes CFD complete — inspect streamlines & plume in 3D tab!",
-                    )
-                    .into();
             }
             AsyncJobOutput::Airflow3d(Err(e)) => {
                 self.status_toast = failed("3D 유동 해석 오류", "3D airflow failed", e);
@@ -7169,10 +7172,11 @@ fn draw_thermal_3d_tab(
                         ui.add_space(6.0);
                         ui.separator();
                         ui.monospace(format!(
-                            "Grid: {}×{}×{} | PCG: {} iters (NR {})",
-                            sol.dims[0],
-                            sol.dims[1],
-                            sol.dims[2],
+                            "Grid: {}×{}×{} ({} DOF) | AMG: {} iters (NR {})",
+                            sol.solver_dims[0],
+                            sol.solver_dims[1],
+                            sol.solver_dims[2],
+                            sol.solver_cells,
                             sol.linear_iterations,
                             sol.nonlinear_iterations
                         ));

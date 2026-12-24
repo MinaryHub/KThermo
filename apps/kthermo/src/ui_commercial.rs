@@ -600,14 +600,45 @@ fn draw_beginner_commercial_summary_cards(ui: &mut Ui, state: &mut AppState, lan
                     cfd.max_speed_m_s,
                     lang.pick("압력강하", "dP"),
                     cfd.pressure_drop_pa,
-                    lang.pick("최고 유체온도", "Hottest air"),
+                    lang.pick("출구 최고온도", "Hottest outlet air"),
                     cfd.t_outlet_max_c
                 ))
                 .size(11.6)
                 .color(Color32::from_rgb(226, 232, 240)),
             );
+            draw_cfd_state(ui, cfd, lang);
         });
     }
+}
+
+/// Whether the airflow result is a steady state or the time average of an unsteady flow.
+pub fn cfd_state_text(cfd: &Cfd3DSolution, lang: Lang) -> String {
+    let steady = if cfd.converged {
+        lang.pick("● 정상상태 도달", "● Steady state reached")
+    } else {
+        lang.pick(
+            "⚠ 정상상태 미도달 — 비정상 유동의 시간 평균값",
+            "⚠ Not steady — time average of an unsteady flow",
+        )
+    };
+    format!(
+        "{steady} ({} {:.2} s)",
+        lang.pick("모사 시간", "simulated"),
+        cfd.simulated_time_s
+    )
+}
+
+fn draw_cfd_state(ui: &mut Ui, cfd: &Cfd3DSolution, lang: Lang) {
+    let color = if cfd.converged {
+        Color32::from_rgb(134, 239, 172)
+    } else {
+        Color32::from_rgb(251, 191, 36)
+    };
+    ui.label(
+        RichText::new(cfd_state_text(cfd, lang))
+            .size(11.5)
+            .color(color),
+    );
 }
 
 fn draw_beginner_commercial_wizard(ui: &mut Ui, state: &mut AppState, lang: Lang, is_narrow: bool) {
@@ -1001,7 +1032,7 @@ if state.cae.cfd3d_result.is_some()
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(if lang == Lang::Ko { format!(
-                        "격자 {}×{}×{} | 최대속도 {:.2} m/s | 부력 상승 Wz {:.2} m/s | ΔP {:.2} Pa | 최고 유체온도 {:.1}°C | 유선 {}가닥",
+                        "격자 {}×{}×{} | 최대속도 {:.2} m/s | 부력 상승 Wz {:.2} m/s | ΔP {:.2} Pa | 출구 최고온도 {:.1}°C | 유선 {}가닥",
                         c3.dims[0],
                         c3.dims[1],
                         c3.dims[2],
@@ -1011,7 +1042,7 @@ if state.cae.cfd3d_result.is_some()
                         c3.t_outlet_max_c,
                         c3.streamlines.len()
                     ) } else { format!(
-                        "Grid {}×{}×{} | max speed {:.2} m/s | buoyant Wz {:.2} m/s | ΔP {:.2} Pa | hottest air {:.1}°C | {} streamlines",
+                        "Grid {}×{}×{} | max speed {:.2} m/s | buoyant Wz {:.2} m/s | ΔP {:.2} Pa | hottest outlet air {:.1}°C | {} streamlines",
                         c3.dims[0],
                         c3.dims[1],
                         c3.dims[2],
@@ -1024,6 +1055,7 @@ if state.cae.cfd3d_result.is_some()
                     .size(11.5)
                     .color(Color32::from_rgb(186, 230, 253)),
                 );
+                draw_cfd_state(ui, c3, lang);
             }
         });
 
@@ -1920,20 +1952,17 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .button(lang.pick("▶ 비균일 경계 스냅 격자 품질 계산", "▶ Audit Stretched Cartesian Grid"))
                 .clicked()
             {
-                let (dmin, dmax) = state.scene_3d.bounds();
-                let aabbs: Vec<([f32; 3], [f32; 3])> =
-                    state.scene_3d.bodies.iter().map(|b| b.mesh.bounds()).collect();
-                let g = StretchedGrid3D::from_body_bounds(dmin, dmax, &aabbs, [36, 36, 28]);
+                let g = StretchedGrid3D::for_scene(&state.scene_3d);
                 state.cae.stretched_grid_info =
                     Some((g.x.len(), g.y.len(), g.z.len(), g.max_stretch_ratio()));
             }
             if let Some((nx, ny, nz, ratio)) = state.cae.stretched_grid_info {
                 ui.label(
                     RichText::new(if lang == Lang::Ko { format!(
-                        "경계 스냅 격자: {nx}×{ny}×{nz} ({}셀) | 최대 인접 신장률: {ratio:.2}× (진단 전용 — 실제 해석은 균일 격자)",
+                        "경계 스냅 격자: {nx}×{ny}×{nz} ({}셀) | 최대 인접 신장률: {ratio:.2}× (해석에 쓰는 격자)",
                         nx * ny * nz
                     ) } else { format!(
-                        "Boundary-snapped grid: {nx}×{ny}×{nz} ({} cells) | max stretch ratio {ratio:.2}× (diagnostic only — solves use the uniform grid)",
+                        "Boundary-snapped grid: {nx}×{ny}×{nz} ({} cells) | max stretch ratio {ratio:.2}× (the grid the solver uses)",
                         nx * ny * nz
                     ) })
                     .size(11.2)
@@ -2662,6 +2691,33 @@ pub fn draw_picked_face_bc_bar(ui: &mut Ui, state: &mut AppState, lang: Lang) {
 mod tests {
     use super::*;
     use kthermo_core::solver3d::solve_thermal_3d;
+
+    #[test]
+    fn an_unsteady_airflow_is_labelled_as_a_time_average() {
+        let st = AppState::default();
+        let cfg = Cfd3DConfig {
+            n_steps: 2,
+            ..Default::default()
+        };
+        let sol = st.solution_3d.as_ref().unwrap();
+        let mut cfd = kthermo_core::cfd3d::solve_cfd_3d_navier_stokes(sol, &cfg).unwrap();
+        assert!(!cfd.converged, "two steps cannot reach a steady state");
+        assert!(cfd_state_text(&cfd, Lang::Ko).contains("시간 평균값"));
+        assert!(cfd_state_text(&cfd, Lang::En).contains("time average"));
+        cfd.converged = true;
+        assert!(!cfd_state_text(&cfd, Lang::En).contains("average"));
+    }
+
+    #[test]
+    fn the_audited_grid_is_the_one_the_solver_uses() {
+        let mut st = AppState::default();
+        let g = StretchedGrid3D::for_scene(&st.scene_3d);
+        assert_eq!(g.dims(), st.solution_3d.as_ref().unwrap().solver_dims);
+        st.cae.stretched_grid_info = Some((1, 1, 1, 1.0));
+        let scene = st.scene_3d.clone();
+        st.replace_scene(scene, None);
+        assert_eq!(st.cae.stretched_grid_info, None);
+    }
 
     #[test]
     fn applying_a_pareto_design_uses_the_searched_settings_and_is_one_undo_step() {
