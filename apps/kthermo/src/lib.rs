@@ -828,7 +828,7 @@ impl ApplicationHandler for KThermoApp {
     ) {
         if let Some(ref mut g) = self.gpu {
             let resp = g.egui_state.on_window_event(&g.window, &event);
-            if resp.repaint {
+            if needs_redraw(&event, resp.repaint) {
                 g.window.request_redraw();
             }
         }
@@ -852,6 +852,12 @@ impl ApplicationHandler for KThermoApp {
             _ => {}
         }
     }
+}
+
+/// egui asks for a repaint after every event it does not handle itself, `RedrawRequested` included.
+/// Obeying that would make every frame request the next one and never let the window idle.
+fn needs_redraw(event: &WindowEvent, egui_wants_repaint: bool) -> bool {
+    egui_wants_repaint && !matches!(event, WindowEvent::RedrawRequested)
 }
 
 pub fn run_event_loop(event_loop: EventLoop<()>) -> anyhow::Result<()> {
@@ -1453,4 +1459,16 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawing_a_frame_does_not_request_the_next_one() {
+        assert!(!needs_redraw(&WindowEvent::RedrawRequested, true));
+        assert!(needs_redraw(&WindowEvent::Focused(true), true));
+        assert!(!needs_redraw(&WindowEvent::Focused(true), false));
+    }
 }
