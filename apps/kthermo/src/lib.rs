@@ -380,7 +380,7 @@ impl KThermoApp {
     /// window is hidden and nothing is being drawn. Returns `true` when the screen is out of date.
     fn tick_background(&mut self) -> bool {
         self.serve_mcp_bridge();
-        let mut changed = false;
+        let mut changed = crate::android_bridge::take_insets_changed();
         if let Some(picked) = crate::android_bridge::take_picked_file() {
             self.state.load_mesh_file(&picked);
             changed = true;
@@ -409,10 +409,6 @@ impl KThermoApp {
             within(Duration::from_millis(15));
         }
         if self.state.kreate_auto_watch {
-            within(Duration::from_millis(500));
-        }
-        // Files picked on Android arrive without an event.
-        if cfg!(target_os = "android") {
             within(Duration::from_millis(500));
         }
         self.next_tick = next.map(|d| Instant::now() + d);
@@ -737,8 +733,12 @@ impl KThermoApp {
         let (Some(info_path), Some(wake)) = (kthermo_bridge_info_path(), self.wake.clone()) else {
             return;
         };
+        // Not every platform's proxy can be shared between threads as it is.
+        let wake = std::sync::Mutex::new(wake);
         if let Ok(b) = start_local_bridge(&info_path, move || {
-            let _ = wake.send_event(());
+            if let Ok(w) = wake.lock() {
+                let _ = w.send_event(());
+            }
         }) {
             self.state.local_bridge_port = Some(b.port);
             self.bridge = Some(b);
@@ -857,6 +857,10 @@ impl ApplicationHandler for KThermoApp {
 pub fn run_event_loop(event_loop: EventLoop<()>) -> anyhow::Result<()> {
     let mut app = KThermoApp::new();
     app.wake = Some(event_loop.create_proxy());
+    let java_wake = event_loop.create_proxy();
+    crate::android_bridge::set_waker(move || {
+        let _ = java_wake.send_event(());
+    });
     event_loop.run_app(&mut app)?;
     match app.fatal {
         Some(e) => Err(anyhow::anyhow!(e)),
