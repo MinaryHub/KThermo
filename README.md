@@ -24,15 +24,15 @@
 ## 주요 기능 / Key Features
 
 ### 1. 3D 열전달·유동 FVM/FEA 솔버 (`kthermo-core::solver3d`, `cfd_channel`, `report`)
-- **정상 상태(Steady-state) & 과도 상태(Transient, Crank-Nicolson $\theta = 0.65$)** 3D 복셀 유한체적(FVM) 솔버 + **시간 변화 발열 프로파일(일정/스텝 펄스/주기 PWM)** + **과도 승온 실시간 애니메이션 재생(▶/⏸, 배속, $T(t)$ 곡선)**
+- **정상 상태(Steady-state) & 과도 상태(Transient, 엔탈피 기반 2차 정확도 SDIRK2)** 3D 유한체적(FVM) 솔버: 격자면이 부품 경계와 정확히 일치하는 **형상 맞춤 비균일 격자**, 곡면·임포트 형상의 실제 접촉 면적 반영, 결과가 시간 간격에 좌우되지 않는 과도 해석 + **시간 변화 발열 프로파일(일정/스텝 펄스/주기 PWM)** + **과도 승온 실시간 애니메이션 재생(▶/⏸, 배속, $T(t)$ 곡선)**
 - **이방성·다중물리·외장/항공우주 실무 소재 22종(카테고리·전도 별점·상대 단가) & 사용자 정의 물성 에디터**: $k_{xy}$ vs $k_z$ 이방성 전도(흑연 시트 `GraphiteSpreader`, SiC, 4층 PCB, 리튬이온 셀), **외장 케이스 ABS 플라스틱(`AbsPlastic`, 접촉 화상 점검)**, **상변화 잠열재 PCM(`ParaffinPcm55`, $T_m=55^\circ\text{C}$, $L=210\ \text{kJ/kg}$ 엔탈피법 과도 잠열 흡수)**, **히트파이프(`CopperHeatPipe`) & 베이퍼챔버(`VaporChamberCu`)** 초고전도 등가 모델 + 드라이아웃 한계 자동 판정, **항공우주 초내열합금(`Inconel718`, $T_{\lim}=980^\circ\text{C}$) & 세라믹 열차폐 코팅(`YszTbc`, $T_{\lim}=1400^\circ\text{C}$)** + **실생활·산업·항공 9종 3D 시나리오 프리셋(밀폐형 GaN 충전기·고출력 LED·노트북 히트파이프·모터 드라이버 제어함·CPU 방열판·EV 배터리·다중칩 PCB·증기배관·가스터빈 블레이드)**
 - **신뢰성·역해석 툴킷 (`kthermo-core::reliability`, `flow_network`)**: 과도 응답에서 **Foster / Cauer 다단 RC 동적 열회로망** 자동 추출 및 **SPICE(`.cir`/LTspice/PSpice) `.subckt` 넷리스트** 내보내기, 실험 열전대 CSV 기반 대류계수($h$)·TIM 접촉열저항($R''_c$) **역보정(Inverse Calibration)**, **팬 P-Q 곡선 운전점 자동 매칭**, **병렬 냉각수 매니폴드 유량 분배 네트워크(Darcy-Weisbach)** 해석
-- **NAFEMS / 해석해 V&V 표준 벤치마크 검증 (`kthermo-core::benchmarks`)**: 1D 평판 Biot, 균일 체적발열 Poisson, NAFEMS T1 원통 반경 전도, 과도 집중용량 냉각 4종 해석해 대비 오차 자동 검증 및 QA HTML 인증서 출력
+- **NAFEMS / 해석해 V&V 벤치마크 검증 (`kthermo-core::benchmarks`)**: 평판 전도·대류, 균일 체적발열, 중공 원통, 집중용량 냉각, **NAFEMS T4 2차원 열전도**, 0.2 mm 박막(TIM) 적층, 원통 대류 면적, 핀 이론, 비선형 표면 복사, 반무한 고체 과도 전도(erfc), 상변화 잠열 보존을 해석해·공인값과 자동 비교하고 QA HTML 인증서 출력. 오차는 섭씨 눈금값이 아니라 **문제를 구동하는 온도차 기준(%)** 으로 계산
 - **실시간 3D GPU 뷰포트 UX & 섬세한 흐름 시각화 (v0.9.2 업그레이드)**: 5종 컬러맵 + **수동 컬러바 범위 잠금(Min/Max Lock)**, **1클릭 카메라 뷰 스냅(`Iso / Top / Front / Right / Fit`)**, **와이어프레임 & 프레넬 반투명 X-Ray 모드**, **다중 부품 분해도(Exploded View 0~100%) & 부품별 표시/숨김(Show/Hide)**, **RK2 곡선 유선 + Chaikin 스무딩 + Bishop 프레임 8각 3D 유선관(Streamtube) · 조각 에어로다이나믹 화살촉 · 실시간 3D 발광 입자 트레일(Particle Advection & 곡선 혜성 꼬리) · 황금비 위상차 발광 펄스 + UI 실시간 밀도(35~150%)·두께(45~220%)·속도(0.25~2.5×) 조절 바(데스크톱 & 모바일)**, 단면 슬라이스 반영 **3D 표면 호버 실시간 온도 툴팁 & 클릭 Ray-Picking 프로브 고정**, **3D 열변형(Thermal Warpage) 과장 시각화 및 변형 `.glb` Kreate 내보내기**
 - **적응형 3단/4단 워크플로 사이드바 & 작업 생산성**: 초보자 3단계(`1. 모델 / 2. 열·냉각 / 3. 결과·해결`) 및 전문가 4단계(`1. 형상 / 2. 경계 / 3. 해석 / 4. 검증`) + 상시 고정 PASS/진행률 바, **자동저장 복원 & 최근 프로젝트 8개**, **비동기 백그라운드 솔버(60 FPS 무중단 UI + 실시간 진행률 + 중단 버튼)**, **OS 파일 드래그앤드롭(`STEP/IGES/STL/OBJ/.kthermo`)**, **씬 Undo/Redo(`Ctrl+Z`/`Ctrl+Y`)**, **단축키(`F5`, `1~4`, `R`, `Space`)** 지원
 - **자동 설계 기준 판정(`PASS`/`MARGINAL`/`FAIL`)**: 부품별 허용온도·안전 마진, 열응력 안전율(FoS), 히트파이프 드라이아웃/PCM 용융률, CFD 압력강하 한계, FVM 에너지 보존 오차를 자동 검수하여 UI 배너·HTML/CSV 보고서·MCP JSON에 출력
 - **가상 열전대(Virtual Thermocouple) 프로브 & 1D 중심선 온도 분포 $T(x/y/z)$**: 3차원 삼선형 보간 기반 프로브 온도 계측 및 X/Y/Z 축 1D 온도 프로파일 차트
-- **ASME V&V 20 격자 수렴성 검증(GCI)**: Coarse → Medium → Fine 다중 해상도 자동 검증, Richardson 외삽 점근 온도 $T_{\max,\infty}$ 및 `GCI_fine %` 산출
+- **ASME V&V 20 격자 수렴성 검증(GCI)**: Coarse → Medium → Fine 다중 해상도 자동 검증, **관측 수렴 차수(observed order)** 기반 Richardson 외삽 점근 온도 $T_{\max,\infty}$ 및 `GCI_fine %` 산출
 - **접촉열저항(TIM, $R''_c$) & 면별 경계조건**: 부품 접합면 열접촉저항, 방향별 면 경계조건(열유속 $q''$, 고정온도 $T$, 대류 $h$, 단열)
 - **CAD 직접 임포트 & 고속 Z-스캔라인 복셀화(`STEP/IGES/STL/OBJ` · `Auto/mm/m/inch`)**: 순수 Rust **ISO 10303-21 STEP(`.step`/`.stp`)** B-Rep 멀티바디 파서 및 **IGES(`.iges`/`.igs`)** NURBS/서피스 파서 탑재, **XY 2D 공간 빈(Bin) + Z-스캔라인 병렬 복셀화**로 대용량 CAD 고속 격자화 지원
 - **다중 시나리오 DOE 비교 매트릭스 (`kthermo-core::doe`)**: 재질×풍속 2D 매트릭스, TIM 민감도, 발열량 부하 스윕(50~150%), 주변온도 마진 검증을 Rayon 병렬 해석으로 비교하고 파레토 최적(★) 후보 식별 + SVG 차트 포함 DOE HTML/CSV 내보내기
@@ -40,7 +40,7 @@
 - **간이 CFD 채널 유동·압력강하 연동**: 실제유체 물성 기반 유로 단면적·수력직경 $D_h$, 층류(Shah-London)/난류(Gnielinski) 마찰계수·압력강하 $\Delta P$·팬/펌프 동력, 발달 대류계수 $h(x)$, 유동 방향 유체 온도 상승 $T_{\text{fluid}}(x)$ 연성 해석 및 **3D CFD 속도 벡터 오버레이**
 - **다중 물리(Multiphysics)**: 온도 의존 열전도도 $k(T)$, 비선형 복사($\varepsilon \sigma (T^4 - T_\infty^4)$ 뉴턴 반복), 열응력(von Mises), 3D 열유속 벡터($\vec{q} = -k \nabla T$), 에너지 보존 오차 검증
 - **엔지니어링 & 의사결정 보고서 내보내기**: **1페이지 평문 핵심 요약(접촉 화상 안전성 · 팬/소음 적합성 · 발열 수용 여유 · Top 3 권장 조치)** + 3D 스냅샷 + SVG 과도/CFD/JEDEC 디레이팅 그래프 + 설계 기준 판정표 + 가상 열전대 계측표 + JEDEC JESD51 규격표가 포함된 **HTML 보고서**, **결재용 PDF 1.4 보고서**, Excel 호환 UTF-8 **CSV**, 그리고 저장 직후 **OS 기본 앱 바로 열기** 지원
-- **고속 병렬 선형 솔버 (v1.0.0 업그레이드)**: CSR 희소 행렬 + **SSOR-PCG (`ω=1.25`) + 2-레벨 AMG-SSOR V-Cycle 프리컨디셔너** (3×~6× 수렴 가속), **경계 스냅 비균일 Stretched Grid**, 협력 취소·진행률 콜백, **원자적 저장 + 자동 크래시 복구(`.kthermo` 스키마 v2)**
+- **고속 병렬 선형 솔버**: CSR 희소 행렬 + **다단계 집합(aggregation) 대수 멀티그리드(K-cycle) 전처리 켤레기울기법**(열전도·CFD 압력·위상최적화 공용), 협력 취소·진행률 콜백, **원자적 저장 + 자동 크래시 복구(`.kthermo` 스키마 v2)**
 
 ### 1-B. 상용 CAE 멀티피직스 · 최적화 스튜디오 (`v1.0.0` Enterprise CAE)
 - **실제 3D Navier-Stokes + Boussinesq 자연대류 CFD (`kthermo-core::cfd3d`)**: 3D 비압축성 Chorin 투영법(Upwind 이류, 혼합길이 난류점성, `+Z` 열부력 플룸, 3D 압력 포아송 SSOR-PCG `∇·u=0`), 3D 유체 에너지 수송, RK2 3D 유선 오버레이
@@ -130,7 +130,7 @@ Claude Desktop, Cursor, VS Code 등의 MCP 설정 파일에 아래 항목을 추
 - `extract_rc_thermal_network` — Foster/Cauer 동적 RC 열회로망 추출 및 LTspice/PSpice `.subckt` SPICE 넷리스트 생성
 - `calibrate_thermal_model` — 실험 열전대 측정값으로부터 대류계수 $h$ 및 TIM 접촉열저항 $R''_c$ 자동 역보정
 - `solve_fan_and_flow_network` — 팬 P-Q 곡선 운전점 매칭 및 병렬 냉각수 매니폴드 유량 분배 해석
-- `run_vv_benchmarks` — NAFEMS / 해석해 4종 표준 V&V 벤치마크 실행 및 HTML QA 인증서 생성
+- `run_vv_benchmarks` — NAFEMS / 해석해 V&V 벤치마크 실행 및 HTML QA 인증서 생성
 - `pull_kreate_and_solve` — 실행 중인 Kreate 씬에서 메쉬 + 접촉면(TIM)을 불러와 3D 열해석 수행
 - `detect_kreate_thermal_contacts` — Kreate `overlaps` 엔진으로 어셈블리 접촉면(TIM) 및 간섭 자동 감지
 - `push_heatsink_to_kreate` — 최적화된 방열판 3D 모델을 Kreate에 생성
@@ -215,7 +215,7 @@ kthermo-cli rc Cpu --spice cpu_thermal.cir
 kthermo-cli fan-pq Cpu 80mm
 kthermo-cli flow-net 0.08
 
-# NAFEMS / 해석해 4종 V&V 표준 벤치마크 검증 인증서
+# NAFEMS / 해석해 V&V 벤치마크 검증 인증서
 kthermo-cli benchmark --html vv_certificate.html
 
 # STEP/IGES/STL/OBJ CAD 어셈블리 단위·솔리드 검사
