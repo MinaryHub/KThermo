@@ -11,13 +11,27 @@ fn escape_html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
+/// Quotes a CSV field and defuses spreadsheet formulas: part names come from imported CAD files,
+/// and Excel executes cells that start with `=`, `@`, `+` or `-`.
 fn escape_csv(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let formula = match s.chars().next() {
+        Some('=' | '@' | '\t' | '\r') => true,
+        // Signed measurements ("-5.0 °C") are harmless and stay untouched
+        Some('+' | '-') => s[1..].contains(['=', '@', '+', '-', '*', '(', '|', '!']),
+        _ => false,
+    };
+    let s = if formula {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
     }
 }
 
@@ -114,9 +128,49 @@ pub fn build_plain_language_diagnosis(
 
     let hottest_name = hottest.map(|b| b.name.as_str()).unwrap_or("핵심 부품");
     let hottest_name_en = hottest.map(|b| b.name.as_str()).unwrap_or("Hotspot body");
-    let limit_c = worst_margin_body
-        .map(|b| b.max_service_t_k - 273.15)
-        .unwrap_or(100.0);
+
+    // The part to talk about is the one closest to (or beyond) *its own* limit, which need not be
+    // the hottest one; the user's target applies to the hottest part.
+    let mut critical = worst_margin_body.map(|b| {
+        (
+            b.name.as_str(),
+            b.t_max_k - 273.15,
+            b.max_service_t_k - 273.15,
+        )
+    });
+    if let Some(tgt) = scene.criteria.target_max_temp_c {
+        if critical.is_none_or(|(_, t, lim)| tgt - t_max_c < lim - t) {
+            critical = Some((hottest_name, t_max_c, tgt));
+        }
+    }
+    let (crit_name, crit_t_c, limit_c) = critical.unwrap_or((hottest_name, t_max_c, 100.0));
+    let overstressed = sol
+        .body_summaries
+        .iter()
+        .filter(|b| b.max_thermal_stress_mpa > b.yield_mpa)
+        .max_by(|a, b| {
+            let ratio = |s: &crate::solver3d::BodyThermalSummary| {
+                s.max_thermal_stress_mpa / s.yield_mpa.max(1e-9)
+            };
+            ratio(a).total_cmp(&ratio(b))
+        })
+        .filter(|_| !has_overtemp);
+    let (excess_ko, excess_en) = match overstressed {
+        Some(b) => (
+            format!(
+                "'{}'(열응력 {:.0} MPa, 항복강도 {:.0} MPa)",
+                b.name, b.max_thermal_stress_mpa, b.yield_mpa
+            ),
+            format!(
+                "'{}' ({:.0} MPa vs {:.0} MPa yield)",
+                b.name, b.max_thermal_stress_mpa, b.yield_mpa
+            ),
+        ),
+        None => (
+            format!("'{crit_name}'({crit_t_c:.1}°C, 허용 {limit_c:.0}°C)"),
+            format!("'{crit_name}' ({crit_t_c:.1} C vs {limit_c:.0} C limit)"),
+        ),
+    };
 
     let (headline_ko, headline_en) = match level {
         PlainVerdictLevel::Safe => (
@@ -129,18 +183,18 @@ pub fn build_plain_language_diagnosis(
         ),
         PlainVerdictLevel::Caution => (
             format!(
-                "사용 가능하나 여유가 빠듯합니다. '{hottest_name}'({t_max_c:.1}°C)가 한계에 가까워 여름철·고부하 조건 확인을 권장합니다."
+                "사용 가능하나 여유가 빠듯합니다. '{crit_name}'({crit_t_c:.1}°C)가 한계에 가까워 여름철·고부하 조건 확인을 권장합니다."
             ),
             format!(
-                "Acceptable but tight margin. '{hottest_name_en}' ({t_max_c:.1} C) sits near limit; check worst-case ambient."
+                "Acceptable but tight margin. '{crit_name}' ({crit_t_c:.1} C) sits near limit; check worst-case ambient."
             ),
         ),
         PlainVerdictLevel::Danger => (
             format!(
-                "열 또는 응력 한계를 초과했습니다! '{hottest_name}'({t_max_c:.1}°C, 허용 {limit_c:.0}°C)의 냉각·재질 개선이 필요합니다."
+                "열 또는 응력 한계를 초과했습니다! {excess_ko}의 냉각·재질 개선이 필요합니다."
             ),
             format!(
-                "Thermal/stress limit exceeded! '{hottest_name_en}' ({t_max_c:.1} C vs {limit_c:.0} C limit) needs cooling or material upgrade."
+                "Thermal/stress limit exceeded! {excess_en} needs cooling or material upgrade."
             ),
         ),
     };
@@ -270,8 +324,19 @@ pub fn build_plain_language_diagnosis(
             )
         }
     } else if sol.total_heat_in_w > 1e-6 && (t_max_c - t_amb_c) > 0.5 {
-        let target_c = scene.criteria.target_max_temp_c.unwrap_or(limit_c);
-        let max_q = sol.total_heat_in_w * ((target_c - t_amb_c) / (t_max_c - t_amb_c)).max(0.0);
+        // Temperature rises scale with power: the first part to reach its limit decides
+        let (target_c, scale) = match scene.criteria.target_max_temp_c {
+            Some(tgt) => (tgt, (tgt - t_amb_c) / (t_max_c - t_amb_c)),
+            None => sol
+                .body_summaries
+                .iter()
+                .map(|b| (b.t_max_k - 273.15, b.max_service_t_k - 273.15))
+                .filter(|(t, _)| t - t_amb_c > 0.5)
+                .map(|(t, lim)| (lim, (lim - t_amb_c) / (t - t_amb_c)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap_or((limit_c, (limit_c - t_amb_c) / (t_max_c - t_amb_c))),
+        };
+        let max_q = sol.total_heat_in_w * scale.max(0.0);
         let pct = (max_q - sol.total_heat_in_w) / sol.total_heat_in_w * 100.0;
         if pct >= 0.0 {
             (
@@ -439,11 +504,11 @@ pub fn generate_thermal_csv(scene: &ThermalScene3D, sol: &ThermalSolution3D) -> 
     );
     let _ = writeln!(
         out,
-        "Summary,DefaultContactResistance,{:.6},m2*K/W",
+        "Summary,DefaultContactResistance,{:e},m2*K/W",
         scene.default_contact_resistance_m2_k_w
     );
     if let Some(ref cfd) = sol.cfd_result {
-        let _ = writeln!(out, "CFD,Fluid,{},", cfd.fluid.label_en());
+        let _ = writeln!(out, "CFD,Fluid,{},", escape_csv(cfd.fluid.label_en()));
         let _ = writeln!(out, "CFD,T_inlet,{:.3},C", cfd.t_inlet_k - 273.15);
         let _ = writeln!(out, "CFD,T_outlet,{:.3},C", cfd.t_outlet_k - 273.15);
         let _ = writeln!(out, "CFD,Delta_T_fluid,{:.3},K", cfd.delta_t_fluid_k);
@@ -593,7 +658,7 @@ pub fn export_thermal_csv(
     sol: &ThermalSolution3D,
 ) -> anyhow::Result<()> {
     let csv = generate_thermal_csv(scene, sol);
-    std::fs::write(path, csv)?;
+    crate::project::write_file_atomic(path, csv.as_bytes())?;
     Ok(())
 }
 
@@ -614,11 +679,19 @@ fn render_svg_line_chart(
     let pw = w - ml - mr;
     let ph = h - mt - mb;
 
+    let series: Vec<SvgSeries<'_>> = series
+        .iter()
+        .map(|(name, color, pts)| {
+            let mut pts = pts.clone();
+            pts.retain(|(x, y)| x.is_finite() && y.is_finite());
+            (*name, *color, pts)
+        })
+        .collect();
     let mut x_min = f64::INFINITY;
     let mut x_max = f64::NEG_INFINITY;
     let mut y_min = f64::INFINITY;
     let mut y_max = f64::NEG_INFINITY;
-    for (_, _, pts) in series {
+    for (_, _, pts) in &series {
         for &(x, y) in pts {
             x_min = x_min.min(x);
             x_max = x_max.max(x);
@@ -903,7 +976,12 @@ pub fn generate_thermal_html(
     }
     let _ = writeln!(html, "</div>");
 
-    if let Some(b64) = viewport_png_base64 {
+    let is_base64 = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    };
+    if let Some(b64) = viewport_png_base64.filter(|s| is_base64(s)) {
         let _ = writeln!(
             html,
             "<div class=\"shot\"><img src=\"data:image/png;base64,{b64}\" alt=\"KThermo 3D Thermal Field\"/></div>"
@@ -1152,7 +1230,7 @@ pub fn export_thermal_html_report(
     viewport_png_base64: Option<&str>,
 ) -> anyhow::Result<()> {
     let html = generate_thermal_html(scene, sol, viewport_png_base64);
-    std::fs::write(path, html)?;
+    crate::project::write_file_atomic(path, html.as_bytes())?;
     Ok(())
 }
 
@@ -1195,5 +1273,132 @@ mod tests {
             assert!(!scene.bodies.is_empty(), "{preset:?} must have bodies");
             assert!(preset.default_target_temp_c() > 0.0);
         }
+    }
+
+    fn cpu_case() -> (ThermalScene3D, ThermalSolution3D) {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        scene.grid_resolution = 14;
+        let sol = solve_thermal_3d(&scene).unwrap();
+        (scene, sol)
+    }
+
+    #[test]
+    fn csv_cells_cannot_run_formulas_or_break_rows() {
+        let (mut scene, mut sol) = cpu_case();
+        scene.title = "=HYPERLINK(\"http://x\",\"y\")".into();
+        sol.body_summaries[0].name = "@SUM(1+1)*cmd|' /C calc'!A0".into();
+        sol.body_summaries[1].name = "+1+cmd|' /C calc'!A0".into();
+        let csv = generate_thermal_csv(&scene, &sol);
+        assert!(csv.contains("Summary,Title,\"'=HYPERLINK("), "{csv}");
+        assert!(csv.contains("\n'@SUM(") && csv.contains("\n'+1+cmd"));
+        assert_eq!(escape_csv("a\rb"), "\"a\rb\"");
+        assert_eq!(escape_csv("\tx"), "'\tx");
+        // Ordinary signed measurements stay as they are
+        for plain in ["-5.0 °C", "+12.3 K", "-", "CPU-1", ""] {
+            assert_eq!(escape_csv(plain), plain);
+        }
+    }
+
+    #[test]
+    fn csv_keeps_small_contact_resistances() {
+        let (mut scene, sol) = cpu_case();
+        scene.default_contact_resistance_m2_k_w = 2.5e-7;
+        let csv = generate_thermal_csv(&scene, &sol);
+        let line = csv
+            .lines()
+            .find(|l| l.contains("DefaultContactResistance"))
+            .unwrap();
+        let v: f64 = line.split(',').nth(2).unwrap().parse().unwrap();
+        assert!((v - 2.5e-7).abs() < 1e-12, "{line}");
+    }
+
+    #[test]
+    fn html_drops_a_viewport_image_that_is_not_base64() {
+        let (scene, sol) = cpu_case();
+        let html = generate_thermal_html(&scene, &sol, Some("AAAA\" onerror=\"alert(1)"));
+        assert!(!html.contains("onerror"));
+        let html = generate_thermal_html(&scene, &sol, Some("iVBORw0KGgo="));
+        assert!(html.contains("data:image/png;base64,iVBORw0KGgo="));
+    }
+
+    #[test]
+    fn diagnosis_names_the_part_that_is_actually_out_of_limits() {
+        let (mut scene, mut sol) = cpu_case();
+        scene.criteria.target_max_temp_c = None;
+        sol.jedec_metrics = None;
+        sol.body_summaries.truncate(2);
+        for (b, (name, t_c, limit_c)) in sol
+            .body_summaries
+            .iter_mut()
+            .zip([("Copper", 120.0, 400.0), ("Capacitor", 95.0, 85.0)])
+        {
+            b.name = name.into();
+            b.t_max_k = t_c + 273.15;
+            b.max_service_t_k = limit_c + 273.15;
+            b.max_thermal_stress_mpa = 1.0;
+            b.yield_mpa = 100.0;
+        }
+        sol.t_max_k = 120.0 + 273.15;
+        scene.t_ambient_k = 25.0 + 273.15;
+        sol.total_heat_in_w = 70.0;
+
+        let d = build_plain_language_diagnosis(&scene, &sol, None);
+        assert_eq!(d.level, PlainVerdictLevel::Danger);
+        assert!(
+            d.headline_en.contains("'Capacitor' (95.0 C vs 85 C limit)"),
+            "{}",
+            d.headline_en
+        );
+        assert!(
+            d.headline_ko.contains("'Capacitor'(95.0°C, 허용 85°C)"),
+            "{}",
+            d.headline_ko
+        );
+        // 70 W * (85-25)/(95-25) = 60 W, governed by the capacitor and not by the copper block
+        assert!(d.headroom_en.contains("~60.0 W"), "{}", d.headroom_en);
+
+        // Overstress with comfortable temperatures: the stress is what has to be reported
+        sol.body_summaries[1].t_max_k = 40.0 + 273.15;
+        sol.body_summaries[1].max_thermal_stress_mpa = 250.0;
+        let d = build_plain_language_diagnosis(&scene, &sol, None);
+        assert!(
+            d.headline_en
+                .contains("'Capacitor' (250 MPa vs 100 MPa yield)"),
+            "{}",
+            d.headline_en
+        );
+
+        // Only the user's own target is missed
+        sol.body_summaries[1].max_thermal_stress_mpa = 1.0;
+        scene.criteria.target_max_temp_c = Some(100.0);
+        let d = build_plain_language_diagnosis(&scene, &sol, None);
+        assert!(
+            d.headline_en.contains("'Copper' (120.0 C vs 100 C limit)"),
+            "{}",
+            d.headline_en
+        );
+    }
+
+    #[test]
+    fn charts_skip_undefined_points() {
+        let svg = render_svg_line_chart(
+            "t",
+            "x",
+            "y",
+            &[(
+                "s",
+                "#fff",
+                vec![
+                    (0.0, 1.0),
+                    (1.0, f64::NAN),
+                    (2.0, f64::INFINITY),
+                    (3.0, 2.0),
+                ],
+            )],
+        );
+        assert!(
+            svg.contains("<path") && !svg.contains("NaN") && !svg.contains("inf"),
+            "{svg}"
+        );
     }
 }

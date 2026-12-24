@@ -22,6 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::project::write_file_atomic;
 use serde_json::Value;
 
 /// Current compiled KThermo version from `Cargo.toml`.
@@ -545,21 +547,7 @@ pub fn save_settings(settings: &UpdateSettings) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(settings)?;
-    write_file_atomic(&path, json.as_bytes())
-}
-
-/// Writes through a sibling temp file + rename so a crash never leaves a truncated file behind.
-fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| anyhow!("invalid file name: {}", path.display()))?;
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let result = fs::write(&tmp, contents).and_then(|_| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result.with_context(|| format!("write {}", path.display()))
+    write_file_atomic(&path, json.as_bytes()).with_context(|| format!("write {}", path.display()))
 }
 
 // ---------------------------------------------------------------------------
