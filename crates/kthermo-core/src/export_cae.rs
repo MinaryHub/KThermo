@@ -823,7 +823,7 @@ mod tests {
         assert!(vtk_txt.contains("DATASET STRUCTURED_POINTS"));
         assert!(vtk_txt.contains("SCALARS Temperature_C float 1"));
 
-        let rc = extract_rc_thermal_network(&scene, Some(&sol), 3).unwrap();
+        let rc = extract_rc_thermal_network(&scene, 3).unwrap();
         let (xml_p, c_p) = export_fmi2_model("CpuThermal", &rc, &tmp.join("fmu")).unwrap();
         assert!(std::fs::read_to_string(xml_p)
             .unwrap()
@@ -892,7 +892,7 @@ mod tests {
     #[test]
     fn fmi_model_has_valid_identifiers_and_exact_parameters() {
         let (scene, _) = small_solution();
-        let mut rc = extract_rc_thermal_network(&scene, None, 3).unwrap();
+        let mut rc = extract_rc_thermal_network(&scene, 3).unwrap();
         rc.foster_stages[0].r_k_w = 1.25e-7;
         rc.foster_stages[0].tau_s = 4.0e-6;
         rc.foster_stages[0].c_j_k = 32.0;

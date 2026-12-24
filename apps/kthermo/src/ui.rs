@@ -1945,27 +1945,21 @@ impl AppState {
                     },
                 )
             }
-            StudyKind::RcNetwork => {
-                let Some(sol) = self.solution_3d.clone() else {
-                    return;
-                };
-                self.spawn_job(
-                    spec(
-                        ("Foster/Cauer RC 추출 중", "Extracting Foster/Cauer RC"),
-                        (
-                            "Foster/Cauer 4단 RC 열회로망 & SPICE 추출 중...",
-                            "Extracting 4-stage Foster/Cauer network & SPICE...",
-                        ),
-                        15,
+            StudyKind::RcNetwork => self.spawn_job(
+                spec(
+                    ("Foster/Cauer RC 추출 중", "Extracting Foster/Cauer RC"),
+                    (
+                        "Foster/Cauer 4단 RC 열회로망 & SPICE 추출 중...",
+                        "Extracting 4-stage Foster/Cauer network & SPICE...",
                     ),
-                    move |_| {
-                        AsyncJobOutput::RcNetwork(
-                            extract_rc_thermal_network(&scene, Some(sol.as_ref()), 4)
-                                .map_err(|e| e.to_string()),
-                        )
-                    },
-                )
-            }
+                    15,
+                ),
+                move |_| {
+                    AsyncJobOutput::RcNetwork(
+                        extract_rc_thermal_network(&scene, 4).map_err(|e| e.to_string()),
+                    )
+                },
+            ),
             StudyKind::VvBenchmarks => self.spawn_job(
                 spec(
                     ("NAFEMS V&V 4종 검증 중", "Running NAFEMS V&V Suite"),
@@ -7005,11 +6999,14 @@ fn draw_thermal_3d_tab(
                                     .small_button(lang.pick("⟳ 팬 운전점", "⟳ Match Fan"))
                                     .clicked()
                                 {
-                                    let op =
-                                        solve_fan_operating_point(&state.scene_3d, state.fan_preset);
-                                    state.status_toast =
-                                        lang.pick(&op.summary_ko, &op.summary_en).to_string();
-                                    state.fan_op = Some(op);
+                                    match solve_fan_operating_point(&state.scene_3d, state.fan_preset) {
+                                        Ok(op) => {
+                                            state.status_toast =
+                                                lang.pick(&op.summary_ko, &op.summary_en).to_string();
+                                            state.fan_op = Some(op);
+                                        }
+                                        Err(e) => state.status_toast = e.to_string(),
+                                    }
                                 }
                                 if let Some(ref op) = state.fan_op.clone() {
                                     if ui

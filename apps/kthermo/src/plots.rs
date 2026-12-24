@@ -10,7 +10,9 @@ use kthermo_core::cycles::{CycleResult, CycleSweepResult};
 use kthermo_core::doe::DoeMatrixResult;
 use kthermo_core::fluids::FluidState;
 use kthermo_core::jedec::JedecThermalMetrics;
-use kthermo_core::psychrometrics::{psychro_from_tdb_rh, psychro_rh_curve, HvacCoilResult};
+use kthermo_core::psychrometrics::{
+    psychro_from_tdb_rh, psychro_rh_curve, HvacCoilResult, COMFORT_RH, COMFORT_T_C, COMFORT_W_MAX,
+};
 use kthermo_core::solver3d::{AuditVerdict, LineProfilePoint, TransientStepRecord};
 use kthermo_core::ColormapKind;
 
@@ -82,28 +84,27 @@ fn kpa_tick(p_kpa: f64) -> String {
     }
 }
 
-/// Comfort zone corners `(°C, g/kg)` with the limits `PsychroState::in_ashrae55_comfort` uses:
-/// 20–26.5 °C, 30–65 % RH and at most 12.5 g/kg.
+/// Comfort zone corners `(°C, g/kg)` with the limits of `PsychroState::in_ashrae55_comfort`.
 fn comfort_zone(p_total_pa: f64) -> Vec<(f64, f64)> {
-    const W_CAP: f64 = 12.5;
-    let (t0, t1) = (20.0, 26.5);
+    let w_cap = COMFORT_W_MAX * 1e3;
+    let ((t0, t1), (rh0, rh1)) = (COMFORT_T_C, COMFORT_RH);
     let w = |tc: f64, rh: f64| psychro_from_tdb_rh(tc + 273.15, rh, p_total_pa).w_g_per_kg();
-    // Dry-bulb temperature at which the 65 % line reaches the humidity cap.
+    // Dry-bulb temperature at which the upper humidity line reaches the humidity cap.
     let (mut lo, mut hi) = (t0, t1);
     for _ in 0..30 {
         let mid = 0.5 * (lo + hi);
-        if w(mid, 0.65) < W_CAP {
+        if w(mid, rh1) < w_cap {
             lo = mid;
         } else {
             hi = mid;
         }
     }
     vec![
-        (t0, w(t0, 0.30)),
-        (t1, w(t1, 0.30)),
-        (t1, w(t1, 0.65).min(W_CAP)),
-        (lo, w(lo, 0.65).min(W_CAP)),
-        (t0, w(t0, 0.65).min(W_CAP)),
+        (t0, w(t0, rh0)),
+        (t1, w(t1, rh0)),
+        (t1, w(t1, rh1).min(w_cap)),
+        (lo, w(lo, rh1).min(w_cap)),
+        (t0, w(t0, rh1).min(w_cap)),
     ]
 }
 

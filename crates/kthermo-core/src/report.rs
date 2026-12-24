@@ -16,7 +16,7 @@ fn escape_html(s: &str) -> String {
 
 /// Quotes a CSV field and defuses spreadsheet formulas: part names come from imported CAD files,
 /// and Excel executes cells that start with `=`, `@`, `+` or `-`.
-fn escape_csv(s: &str) -> String {
+pub(crate) fn escape_csv(s: &str) -> String {
     let formula = match s.chars().next() {
         Some('=' | '@' | '\t' | '\r') => true,
         // Signed measurements ("-5.0 °C") are harmless and stay untouched

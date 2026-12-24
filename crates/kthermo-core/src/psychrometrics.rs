@@ -102,6 +102,12 @@ fn solve_wet_bulb_k(t_db_k: f64, w_target: f64, p_total_pa: f64) -> f64 {
     bisect(lo, hi, residual) + 273.15
 }
 
+/// Limits of the ASHRAE 55 graphic comfort zone: dry-bulb temperature [°C], relative humidity and the
+/// largest humidity ratio [kg/kg].
+pub const COMFORT_T_C: (f64, f64) = (20.0, 26.5);
+pub const COMFORT_RH: (f64, f64) = (0.30, 0.65);
+pub const COMFORT_W_MAX: f64 = 0.012;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PsychroState {
     pub p_total_pa: f64,
@@ -164,8 +170,9 @@ pub fn psychro_from_tdb_rh(t_db_k: f64, rh: f64, p_total_pa: f64) -> PsychroStat
     // `clamp` keeps NaN, `min` would replace it by the dry-bulb temperature.
     let t_max_dp = if t_k.is_nan() { f64::INFINITY } else { t_k };
     let v_m3_kg = 287.042 * t_k * (1.0 + 1.607_858 * w) / p_tot;
-    // ASHRAE 55 graphic comfort zone: humidity ratio at or below 0.012.
-    let comfort = (20.0..=26.5).contains(&t_c) && (0.30..=0.65).contains(&rh_c) && w <= 0.012;
+    let comfort = (COMFORT_T_C.0..=COMFORT_T_C.1).contains(&t_c)
+        && (COMFORT_RH.0..=COMFORT_RH.1).contains(&rh_c)
+        && w <= COMFORT_W_MAX;
 
     PsychroState {
         p_total_pa: p_tot,

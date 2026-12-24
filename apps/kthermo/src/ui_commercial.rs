@@ -563,7 +563,7 @@ fn draw_beginner_commercial_summary_cards(ui: &mut Ui, state: &mut AppState, lan
                     topo.compliance_reduction_pct,
                     lang.pick("재료 사용 비율", "Volume Fraction"),
                     topo.achieved_volume_fraction * 100.0,
-                    topo.t_max_c
+                    topo.solid_t_max_c
                 ))
                 .size(11.6)
                 .color(Color32::from_rgb(226, 232, 240)),
@@ -867,10 +867,10 @@ fn draw_beginner_commercial_wizard(ui: &mut Ui, state: &mut AppState, lang: Lang
                             ui.label(
                                 RichText::new(if lang == Lang::Ko { format!(
                                     "초기 균일안 대비 컴플라이언스 −{:.0}% ({:.1}°C)",
-                                    tr.compliance_reduction_pct, tr.t_max_c
+                                    tr.compliance_reduction_pct, tr.solid_t_max_c
                                 ) } else { format!(
                                     "Compliance −{:.0}% vs uniform start ({:.1}°C)",
-                                    tr.compliance_reduction_pct, tr.t_max_c
+                                    tr.compliance_reduction_pct, tr.solid_t_max_c
                                 ) })
                                 .size(10.8)
                                 .color(Color32::from_rgb(254, 215, 170)),
@@ -1508,7 +1508,7 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         tr.initial_compliance,
                         tr.final_compliance,
                         tr.achieved_volume_fraction * 100.0,
-                        tr.t_max_c,
+                        tr.solid_t_max_c,
                         tr.extracted_mesh.indices.len()
                     ) } else { format!(
                         "Thermal compliance −{:.1}% ({:.1} -> {:.1}) | volume fraction {:.1}% | peak {:.1}°C | {} triangles",
@@ -1516,7 +1516,7 @@ fn draw_opt_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         tr.initial_compliance,
                         tr.final_compliance,
                         tr.achieved_volume_fraction * 100.0,
-                        tr.t_max_c,
+                        tr.solid_t_max_c,
                         tr.extracted_mesh.indices.len()
                     ) })
                     .size(11.2)
@@ -1760,33 +1760,30 @@ fn draw_interop_left(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 .button(lang.pick("FMI 2.0 FMU (Simulink/Modelica)", "Export FMI 2.0 FMU"))
                 .clicked()
             {
-                if let Some(ref sol) = state.current_solution() {
-                    let rc = extract_rc_thermal_network(&state.scene_3d, Some(sol.as_ref()), 3)
-                        .map_err(|e| {
-                            state.status_toast = format!(
-                                "{}: {e}",
-                                lang.pick("RC 추출 오류", "RC extraction failed")
-                            );
-                        });
-                    if let Ok(rc) = rc {
-                        #[cfg(not(target_os = "android"))]
-                        let target_dir = rfd::FileDialog::new().pick_folder();
-                        #[cfg(target_os = "android")]
-                        let target_dir = Some(std::env::temp_dir().join("kthermo_fmi2_fmu"));
-                        if let Some(dir) = target_dir {
-                            match export_fmi2_model(&state.scene_3d.title, &rc, &dir) {
-                                Ok((xml, c)) => {
-                                    state.last_exported_path = Some(dir);
-                                    state.status_toast = format!(
-                                        "{}: {xml} & {c}",
-                                        lang.pick(
-                                            "FMI 2.0 모델 생성 완료",
-                                            "FMI 2.0 model written"
-                                        )
-                                    );
-                                }
-                                Err(e) => state.status_toast = e,
+                // Reuse the network of the current inputs; extracting one takes a few seconds.
+                let rc = state
+                    .rc_network
+                    .clone()
+                    .map_or_else(|| extract_rc_thermal_network(&state.scene_3d, 4), Ok)
+                    .map_err(|e| {
+                        state.status_toast =
+                            format!("{}: {e}", lang.pick("RC 추출 오류", "RC extraction failed"));
+                    });
+                if let Ok(rc) = rc {
+                    #[cfg(not(target_os = "android"))]
+                    let target_dir = rfd::FileDialog::new().pick_folder();
+                    #[cfg(target_os = "android")]
+                    let target_dir = Some(std::env::temp_dir().join("kthermo_fmi2_fmu"));
+                    if let Some(dir) = target_dir {
+                        match export_fmi2_model(&state.scene_3d.title, &rc, &dir) {
+                            Ok((xml, c)) => {
+                                state.last_exported_path = Some(dir);
+                                state.status_toast = format!(
+                                    "{}: {xml} & {c}",
+                                    lang.pick("FMI 2.0 모델 생성 완료", "FMI 2.0 model written")
+                                );
                             }
+                            Err(e) => state.status_toast = e,
                         }
                     }
                 }

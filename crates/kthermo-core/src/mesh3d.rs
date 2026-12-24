@@ -814,6 +814,16 @@ impl Default for ThermalScene3D {
 }
 
 impl ThermalScene3D {
+    /// Temperature that thermal resistances refer to: the coolant inlet when the flow channel is
+    /// solved, the ambient otherwise [K].
+    pub fn coolant_reference_k(&self) -> f64 {
+        if self.cfd.enabled {
+            self.cfd.t_inlet_k
+        } else {
+            self.t_ambient_k
+        }
+    }
+
     pub fn from_preset(preset: ThermalPreset3D) -> Self {
         match preset {
             ThermalPreset3D::CpuFinnedHeatsink => Self::from_heatsink(&HeatsinkParams::default()),

@@ -12,7 +12,11 @@ use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::cfd_channel::{evaluate_channel_cfd, CfdSliceGeometry, ChannelCfdResult};
+use crate::cfd_channel::{
+    evaluate_channel_cfd, CfdSliceGeometry, ChannelCfdConfig, ChannelCfdResult,
+};
+use crate::fluids::FluidKind;
+use crate::jedec::SourceHeatPaths;
 use crate::materials::SolidMaterial;
 use crate::mesh3d::{ThermalScene3D, TriMesh};
 use crate::thermal_fvm::{
@@ -230,6 +234,18 @@ fn thermal_stress_mpa(mat: &SolidMaterial, t_k: f64, t_ref_k: f64) -> f64 {
         / (1.0 - mat.poisson).max(0.2)
 }
 
+/// Cells and cell size of the uniform display grid.
+fn display_grid(scene: &ThermalScene3D) -> ([usize; 3], [f32; 3]) {
+    let (b_min, b_max) = scene.bounds();
+    let span: [f32; 3] = std::array::from_fn(|a| (b_max[a] - b_min[a]).max(1e-4));
+    let max_span = span[0].max(span[1]).max(span[2]);
+    let n_max = scene.grid_resolution.clamp(14, 104);
+    let dims = std::array::from_fn(|a| {
+        ((span[a] / max_span * n_max as f32).round() as usize).clamp(8, n_max)
+    });
+    (dims, std::array::from_fn(|a| span[a] / dims[a] as f32))
+}
+
 /// Channel cross-sections taken from the body-fitted grid, so that fins thinner than a display cell
 /// still have their true blockage and wetted perimeter. Slices along the flow stay uniform.
 fn channel_geometry(
@@ -268,6 +284,248 @@ fn channel_geometry(
     )
 }
 
+/// Pressure loss of the scene's flow channel as a function of the air speed.
+pub(crate) struct ChannelImpedance {
+    geom: CfdSliceGeometry,
+    cfg: ChannelCfdConfig,
+}
+
+impl ChannelImpedance {
+    pub fn new(scene: &ThermalScene3D, fluid: FluidKind) -> anyhow::Result<Self> {
+        let fvm = ThermalFvm::new(scene, false)?;
+        let (dims, cell_size) = display_grid(scene);
+        let geom = channel_geometry(&fvm, scene, scene.bounds().0, cell_size, dims);
+        let cfg = ChannelCfdConfig {
+            enabled: true,
+            fluid,
+            ..scene.cfd.clone()
+        };
+        Ok(Self { geom, cfg })
+    }
+
+    /// Duct cross-section in front of the solids [m^2]; the inlet velocity refers to it.
+    pub fn frontal_area_m2(&self) -> f64 {
+        self.geom.frontal_area_m2
+    }
+
+    /// Pressure loss [Pa] at a volume flow [m^3/s] of coolant at its inlet temperature.
+    pub fn pressure_drop_pa(&self, flow_m3_s: f64) -> f64 {
+        // The channel model accepts approach velocities from 0.05 to 80 m/s: laminar below, where the
+        // loss is proportional to the flow, and quadratic above.
+        let u = (flow_m3_s / self.geom.frontal_area_m2).max(0.0);
+        let at = u.clamp(0.05, 80.0);
+        let cfg = ChannelCfdConfig {
+            inlet_velocity_m_s: at,
+            ..self.cfg.clone()
+        };
+        let dp = evaluate_channel_cfd(
+            &self.geom,
+            &cfg,
+            &[],
+            &[],
+            [0; 3],
+            [0.0; 3],
+            [0.0; 3],
+            false,
+        )
+        .pressure_drop_pa;
+        let ratio = u / at;
+        dp * if ratio > 1.0 { ratio * ratio } else { ratio }
+    }
+}
+
+/// Response of the hottest point after all heat sources are switched on at once.
+#[derive(Clone, Debug)]
+pub(crate) struct PowerStepResponse {
+    /// `(time [s], temperature rise [K])`; the time grows geometrically until the rise is complete.
+    pub samples: Vec<(f64, f64)>,
+    /// Final temperature rise [K].
+    pub steady_rise_k: f64,
+    /// Heat switched on [W].
+    pub power_w: f64,
+}
+
+/// Heats the scene from its state without power to its steady state with constant full power.
+pub(crate) fn power_step_response(
+    scene: &ThermalScene3D,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<PowerStepResponse> {
+    let mut fvm = ThermalFvm::new(scene, true)?;
+    let on = vec![1.0_f64; scene.bodies.len()];
+    let off = vec![0.0_f64; scene.bodies.len()];
+    let power_w: f64 = scene
+        .bodies
+        .iter()
+        .filter(|b| b.fixed_temperature_k.is_none())
+        .map(|b| b.heat_power_w)
+        .sum();
+    if power_w <= 0.0 {
+        anyhow::bail!(
+            "발열 부품이 없어 스텝 응답을 계산할 수 없습니다 / No heat source for a power step"
+        );
+    }
+
+    let (dims, cell_size) = display_grid(scene);
+    let b_min = scene.bounds().0;
+    let geom = scene
+        .cfd
+        .enabled
+        .then(|| channel_geometry(&fvm, scene, b_min, cell_size, dims));
+    if let Some(geom) = &geom {
+        fvm.slice_of_active = slice_map(&fvm, geom, scene, b_min, cell_size, dims);
+    }
+    let channel = |geom: &CfdSliceGeometry, q: &[f64]| -> (Vec<f64>, Vec<f64>) {
+        evaluate_channel_cfd(geom, &scene.cfd, q, &[], [0; 3], [0.0; 3], [0.0; 3], false)
+            .slices
+            .iter()
+            .map(|s| (s.h_local_w_m2_k, s.t_fluid_k))
+            .unzip()
+    };
+    let cold_flow = geom.as_ref().map(|g| channel(g, &vec![0.0; g.n_slices]));
+    let mut linear = LinearSolver::default();
+    let mut stats = SolveStats::default();
+
+    let mut steady = |load: &[f64]| -> anyhow::Result<Vec<f64>> {
+        let mut t = fvm.initial_temperatures();
+        let mut flow = cold_flow.clone();
+        for outer in 1..=60 {
+            check_cancel(cancel)?;
+            let slices = flow.as_ref().map(|(h, t)| FlowSlices { h, t });
+            let mut delta =
+                fvm.steady_iteration(&mut t, load, slices, &mut linear, cancel, &mut stats)?;
+            if let (Some(g), Some(f)) = (&geom, flow.as_mut()) {
+                let next = channel(g, &fvm.slice_heat(&t, FlowSlices { h: &f.0, t: &f.1 }));
+                for (old, new) in f.1.iter_mut().zip(&next.1) {
+                    let relaxed = 0.72 * new + 0.28 * *old;
+                    delta = delta.max((relaxed - *old).abs());
+                    *old = relaxed;
+                }
+                f.0 = next.0;
+            }
+            if outer >= 2 && delta < 1e-4 {
+                break;
+            }
+        }
+        Ok(t)
+    };
+    let cold = steady(&off)?;
+    let hot = steady(&on)?;
+    let (junction, steady_rise_k) = hot
+        .iter()
+        .zip(&cold)
+        .map(|(h, c)| h - c)
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((0, 0.0));
+    if steady_rise_k <= 1e-9 {
+        anyhow::bail!(
+            "발열에 의한 온도 상승이 없습니다 / The heat sources do not raise the temperature"
+        );
+    }
+
+    // Start well below the diffusion time of the cell at the junction.
+    const GROWTH: f64 = 1.3;
+    let mut dt = fvm.diffusion_time(junction, hot[junction]) * 0.5;
+    let mut t = cold.clone();
+    let mut h = fvm.enthalpies(&t);
+    let mut flow = cold_flow;
+    let (mut time, mut samples) = (0.0, Vec::new());
+    for step in 0..160 {
+        check_cancel(cancel)?;
+        let slices = flow.as_ref().map(|(h, t)| FlowSlices { h, t });
+        fvm.time_step(
+            &mut t,
+            &mut h,
+            dt,
+            step == 0,
+            &on,
+            slices,
+            &mut linear,
+            cancel,
+            &mut stats,
+        )?;
+        if let (Some(g), Some(f)) = (&geom, flow.as_mut()) {
+            *f = channel(g, &fvm.slice_heat(&t, FlowSlices { h: &f.0, t: &f.1 }));
+        }
+        time += dt;
+        let rise = t[junction] - cold[junction];
+        samples.push((time, rise));
+        if rise >= steady_rise_k * 0.998 {
+            break;
+        }
+        dt *= GROWTH;
+    }
+    Ok(PowerStepResponse {
+        samples,
+        steady_rise_k,
+        power_w,
+    })
+}
+
+/// Surface temperatures and heat paths of heat source `body`, taken from the solved field.
+fn source_heat_paths(
+    fvm: &ThermalFvm<'_>,
+    field: &ThermalField,
+    side_fluxes: &[[f64; 6]],
+    scene: &ThermalScene3D,
+    body: usize,
+) -> SourceHeatPaths {
+    let (side_heat_w, below) = fvm.body_heat_paths(body, side_fluxes);
+    let (lo, hi) = scene.bodies[body].mesh.bounds();
+    let (lo, hi) = (to_dvec3(lo), to_dvec3(hi));
+    let mid = 0.5 * (lo + hi);
+    // Temperature of `b` at `p`, if `b` really is there
+    let at = |p: DVec3, b: usize, reach: f64| -> Option<f64> {
+        field.cell_at(p, Some(b as u32), reach)?;
+        Some(field.eval(&field.stencil(p, b as u32, reach)?))
+    };
+    let size = (hi - lo).max_element();
+    // Board temperature 1 mm outside the package edge, next to the middle of each side.
+    let gap = 1e-3;
+    let around = |b: usize| -> Option<f64> {
+        let found: Vec<f64> = [
+            DVec3::new(hi.x + gap, mid.y, lo.z),
+            DVec3::new(lo.x - gap, mid.y, lo.z),
+            DVec3::new(mid.x, hi.y + gap, lo.z),
+            DVec3::new(mid.x, lo.y - gap, lo.z),
+        ]
+        .into_iter()
+        .filter_map(|p| at(p, b, 0.25 * gap))
+        .collect();
+        (!found.is_empty()).then(|| found.iter().sum::<f64>() / found.len() as f64)
+    };
+    let under = DVec3::new(mid.x, mid.y, lo.z);
+    let t_board_k = below
+        .and_then(|b| around(b).or_else(|| at(under, b, size)))
+        .or_else(|| at(under, body, size));
+    SourceHeatPaths {
+        body,
+        side_heat_w,
+        t_case_top_k: at(DVec3::new(mid.x, mid.y, hi.z), body, size),
+        t_board_k,
+    }
+}
+
+/// Flow slice of every active cell.
+fn slice_map(
+    fvm: &ThermalFvm<'_>,
+    geom: &CfdSliceGeometry,
+    scene: &ThermalScene3D,
+    b_min: [f32; 3],
+    cell_size: [f32; 3],
+    dims: [usize; 3],
+) -> Vec<u32> {
+    (0..fvm.n_active())
+        .map(|i| {
+            let c = fvm.center(i);
+            let at = |a: usize| {
+                (((c[a] as f32 - b_min[a]) / cell_size[a]).max(0.0) as usize).min(dims[a] - 1)
+            };
+            geom.stream_index(at(0), at(1), scene.cfd.axis) as u32
+        })
+        .collect()
+}
+
 /// Solves the 3D steady-state or transient multi-body heat transfer & thermo-elastic problem.
 pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolution3D> {
     solve_thermal_3d_with_progress(scene, None, &|_, _| {})
@@ -290,13 +548,8 @@ pub fn solve_thermal_3d_with_progress(
     // Uniform display grid shared by exports, slices, isosurfaces and the channel-flow model. The
     // equations are solved on the finer body-fitted grid inside `fvm`.
     let (b_min, b_max) = scene.bounds();
-    let span: [f32; 3] = std::array::from_fn(|a| (b_max[a] - b_min[a]).max(1e-4));
-    let max_span = span[0].max(span[1]).max(span[2]);
+    let (dims, cell_size) = display_grid(scene);
     let n_max = scene.grid_resolution.clamp(14, 104);
-    let dims: [usize; 3] = std::array::from_fn(|a| {
-        ((span[a] / max_span * n_max as f32).round() as usize).clamp(8, n_max)
-    });
-    let cell_size: [f32; 3] = std::array::from_fn(|a| span[a] / dims[a] as f32);
     let display = fvm.display_cells(b_min, cell_size, dims);
     let display_body: Vec<Option<usize>> = display
         .iter()
@@ -330,16 +583,7 @@ pub fn solve_thermal_3d_with_progress(
     };
     let mut slices: Option<(Vec<f64>, Vec<f64>)> = None;
     if let Some(ref geom) = cfd_geom {
-        let slice_of_active = (0..n_dof)
-            .map(|i| {
-                let c = fvm.center(i);
-                let at = |a: usize| {
-                    (((c[a] as f32 - b_min[a]) / cell_size[a]).max(0.0) as usize).min(dims[a] - 1)
-                };
-                geom.stream_index(at(0), at(1), scene.cfd.axis) as u32
-            })
-            .collect();
-        fvm.slice_of_active = slice_of_active;
+        fvm.slice_of_active = slice_map(&fvm, geom, scene, b_min, cell_size, dims);
         let init = run_channel(geom, &vec![0.0; geom.n_slices], false);
         slices = Some((
             init.slices.iter().map(|s| s.h_local_w_m2_k).collect(),
@@ -541,6 +785,8 @@ pub fn solve_thermal_3d_with_progress(
         .map(|q| Vec3::from_array(*q).length())
         .collect();
     let field = ThermalField::new(&fvm, &t_dof, fvm.side_slopes(&t_dof, &side_fluxes));
+    let source_paths = crate::jedec::primary_source(scene, |b| fvm.has_cells(b))
+        .map(|b| source_heat_paths(&fvm, &field, &side_fluxes, scene, b));
 
     let mut flux_vectors = Vec::new();
     let vec_stride = (n_max / 10).max(2);
@@ -632,7 +878,7 @@ pub fn solve_thermal_3d_with_progress(
         .collect();
 
     let r_theta = if q_in_total > 0.05 {
-        Some((t_max - t_amb) / q_in_total)
+        Some((t_max - scene.coolant_reference_k()) / q_in_total)
     } else {
         None
     };
@@ -945,7 +1191,8 @@ pub fn solve_thermal_3d_with_progress(
         solver_cells: n_dof,
         field: Some(Arc::new(field)),
     };
-    sol.jedec_metrics = crate::jedec::compute_jedec_metrics(scene, &sol);
+    sol.jedec_metrics =
+        source_paths.and_then(|paths| crate::jedec::compute_jedec_metrics(scene, &sol, &paths));
     on_progress(100, "3D 열해석 완료");
     Ok(sol)
 }

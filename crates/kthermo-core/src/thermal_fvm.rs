@@ -953,6 +953,42 @@ impl<'a> ThermalFvm<'a> {
             .collect()
     }
 
+    pub fn has_cells(&self, body: usize) -> bool {
+        self.body_of_active.contains(&(body as u32))
+    }
+
+    /// Heat [W] leaving `body` through its six sides, and the body that covers most of its underside.
+    pub fn body_heat_paths(&self, body: usize, fluxes: &[[f64; 6]]) -> ([f64; 6], Option<usize>) {
+        let mut heat = [0.0; 6];
+        let mut area_below = vec![0.0; self.scene.bodies.len()];
+        for i in (0..self.n_active()).filter(|&i| self.body_of_active[i] as usize == body) {
+            for (side, &q) in self.neighbours[i].iter().enumerate() {
+                let other = (q != NONE).then(|| self.body_of_active[q as usize] as usize);
+                if other == Some(body) {
+                    continue;
+                }
+                let area = self.side_area(i, side);
+                let sign = if SIDES[side].1 { 1.0 } else { -1.0 };
+                heat[side] += sign * fluxes[i][side] * area;
+                if let (4, Some(b)) = (side, other) {
+                    area_below[b] += area;
+                }
+            }
+        }
+        let below = (0..area_below.len())
+            .filter(|&b| area_below[b] > 0.0)
+            .max_by(|&a, &b| area_below[a].total_cmp(&area_below[b]));
+        (heat, below)
+    }
+
+    /// Time for heat to diffuse across half of cell `i` at temperature `t` [s].
+    pub fn diffusion_time(&self, i: usize, t: f64) -> f64 {
+        let m = &self.materials[self.body_of_active[i] as usize];
+        let d = self.widths(i).into_iter().fold(f64::INFINITY, f64::min);
+        let k = m.conductivity_at(t.clamp(T_RANGE.0, T_RANGE.1));
+        (self.cell_mass(i) / self.cell_volume(i)) * m.effective_cp_at(t) * 0.25 * d * d / k
+    }
+
     /// Temperature slope `dT/dx` from each cell centre towards each side [K/m].
     pub fn side_slopes(&self, t: &[f64], fluxes: &[[f64; 6]]) -> Vec<[f32; 6]> {
         let k = self.conductivities(t);

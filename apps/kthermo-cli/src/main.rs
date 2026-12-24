@@ -557,7 +557,7 @@ fn main() -> anyhow::Result<()> {
                 _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
             let scene = ThermalScene3D::from_preset(preset);
-            let rc = extract_rc_thermal_network(&scene, None, 4)?;
+            let rc = extract_rc_thermal_network(&scene, 4)?;
             let mut i = 1;
             while i < args.len() {
                 if args[i] == "--spice" {
@@ -590,7 +590,7 @@ fn main() -> anyhow::Result<()> {
             };
             let fan = FanCurvePreset::from_name(args.get(2).map(String::as_str).unwrap_or("80mm"));
             let scene = ThermalScene3D::from_preset(preset);
-            let op = solve_fan_operating_point(&scene, fan);
+            let op = solve_fan_operating_point(&scene, fan)?;
             println!("{}", serde_json::to_string_pretty(&op)?);
         }
         "flow-net" => {

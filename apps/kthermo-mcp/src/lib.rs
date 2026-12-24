@@ -2228,6 +2228,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "compliance_reduction_pct": topo.compliance_reduction_pct,
                 "achieved_volume_fraction": topo.achieved_volume_fraction,
                 "t_max_celsius": topo.t_max_c,
+                "solid_shape_t_max_celsius": topo.solid_t_max_c,
                 "triangles": topo.extracted_mesh.indices.len(),
                 "import_reply": imp
             }))
@@ -2721,7 +2722,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let n_stages = args.get("n_stages").and_then(Value::as_u64).unwrap_or(4) as usize;
             let scene = ThermalScene3D::from_preset(preset);
-            let rc = extract_rc_thermal_network(&scene, None, n_stages)
+            let rc = extract_rc_thermal_network(&scene, n_stages)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             if let Some(p) = output_file(args, "spice_path")? {
                 export_spice_netlist(p, &rc)
@@ -2780,7 +2781,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .and_then(Value::as_f64)
                 .unwrap_or(0.08);
             let scene = ThermalScene3D::from_preset(preset);
-            let fan_op = solve_fan_operating_point(&scene, fan);
+            let fan_op = solve_fan_operating_point(&scene, fan)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             let branches = default_ev_manifold_branches();
             let net = solve_parallel_flow_network(FluidKind::Water, 295.15, m_flow, &branches)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
@@ -2975,7 +2977,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 exported["vtk_exported"] = json!(vtk);
             }
             if let Some(fmu_dir) = args.get("fmu_dir").and_then(Value::as_str) {
-                let rc = extract_rc_thermal_network(&scene, Some(&sol), 4)
+                let rc = extract_rc_thermal_network(&scene, 4)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
                 let (xml, c_src) = export_fmi2_model(&scene.title, &rc, Path::new(fmu_dir))
                     .map_err(ProtocolOrToolErr::ToolFailed)?;
