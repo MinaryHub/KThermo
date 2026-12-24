@@ -314,3 +314,32 @@ fn mesh_convergence_study_brackets_the_exact_answer() {
     let band = (study.gci_fine_pct / 100.0 * exact_c.abs()).max(0.01);
     assert_close(study.richardson_t_max_c, exact_c, band, "extrapolated peak");
 }
+
+/// Fins of 0.4 mm on a 3.6 mm display grid: the flow model must see their true blockage.
+#[test]
+fn channel_flow_sees_fins_thinner_than_a_display_cell() {
+    let run = |grid: usize| {
+        let mut bodies = vec![block("Base", [0.0; 3], [0.08, 0.08, 0.004], 200.0, 40.0)];
+        for i in 0..20 {
+            let x = i as f32 * (0.08 - 4e-4) / 19.0;
+            let (min, max) = ([x, 0.0, 0.004], [x + 4e-4, 0.08, 0.034]);
+            bodies.push(block(&format!("Fin{i}"), min, max, 200.0, 0.0));
+        }
+        let mut sc = scene(bodies, grid, &[]);
+        sc.face_bcs.clear();
+        sc.cfd.enabled = true;
+        sc.cfd.inlet_velocity_m_s = 3.0;
+        sc.cfd.t_inlet_k = 300.0;
+        solve(&sc)
+    };
+    let (coarse, fine) = (run(22), run(60));
+    let dp = |s: &ThermalSolution3D| s.cfd_result.as_ref().expect("flow").pressure_drop_pa;
+    assert_close(dp(&coarse), dp(&fine), 0.01 * dp(&fine), "pressure drop");
+    let rise = fine.t_max_k - 300.0;
+    assert_close(
+        coarse.t_max_k,
+        fine.t_max_k,
+        0.02 * rise,
+        "peak temperature",
+    );
+}

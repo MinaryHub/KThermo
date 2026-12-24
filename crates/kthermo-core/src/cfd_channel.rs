@@ -185,21 +185,44 @@ impl CfdSliceGeometry {
         cfg: &ChannelCfdConfig,
     ) -> Self {
         let [nx, ny, nz] = dims;
-        let dx = cell_size[0] as f64;
-        let dy = cell_size[1] as f64;
-        let dz = cell_size[2] as f64;
+        let [dx, dy, dz] = cell_size.map(f64::from);
+        let is_y = cfg.axis.is_y_axis();
+        // Transverse axis `t` (X for a Y-directed flow and vice versa)
+        let (n_slices, ds, nt, dt) = if is_y {
+            (ny, dy, nx, dx)
+        } else {
+            (nx, dx, ny, dy)
+        };
+        Self::from_cross_sections(
+            n_slices,
+            ds,
+            &vec![dt; nt],
+            &vec![dz; nz],
+            cfg,
+            |s, it, iz| {
+                let (ix, iy) = if is_y { (it, s) } else { (s, it) };
+                cell_body[ix + iy * nx + iz * nx * ny].is_none()
+            },
+        )
+    }
+
+    /// Geometry of `n_slices` slices of thickness `ds` from their cross-sections. `widths_t` and
+    /// `widths_z` are the cell sizes across the flow, which may differ from cell to cell, and
+    /// `is_open(slice, it, iz)` tells whether fluid passes a cell (slices in grid order).
+    pub fn from_cross_sections(
+        n_slices: usize,
+        ds: f64,
+        widths_t: &[f64],
+        widths_z: &[f64],
+        cfg: &ChannelCfdConfig,
+        is_open: impl Fn(usize, usize, usize) -> bool,
+    ) -> Self {
         // `0` is a legitimate input: fins touching the shroud (fully ducted, no top bypass).
         let clearance = cfg.duct_clearance_m.max(0.0);
-
-        let is_y = cfg.axis.is_y_axis();
         let rev = cfg.axis.is_reversed();
-        let n_slices = if is_y { ny } else { nx };
-        let ds = if is_y { dy } else { dx };
-        // Transverse axis `t` (X for a Y-directed flow and vice versa)
-        let (nt, dt) = if is_y { (nx, dx) } else { (ny, dy) };
-        let span_perp = nt as f64 * dt;
-        let cell_face = dt * dz;
-        let dom_height = nz as f64 * dz;
+        let (nt, nz) = (widths_t.len(), widths_z.len());
+        let span_perp: f64 = widths_t.iter().sum();
+        let dom_height: f64 = widths_z.iter().sum();
         let frontal_area_m2 = (span_perp * (dom_height + clearance)).max(1e-12);
         let extra_area = span_perp * clearance;
 
@@ -219,26 +242,21 @@ impl CfdSliceGeometry {
             };
             for iz in 0..nz {
                 for it in 0..nt {
-                    let g = if is_y {
-                        it + s_grid * nx + iz * nx * ny
-                    } else {
-                        s_grid + it * nx + iz * nx * ny
-                    };
-                    open[it + iz * nt] = cell_body[g].is_none();
+                    open[it + iz * nt] = is_open(s_grid, it, iz);
                 }
             }
 
             // Wetted perimeter = the whole outline of the open cross-section: every edge between an
             // open cell and a solid cell or a duct wall (floor and side walls), plus the clearance
             // strip under the shroud (ceiling, its two sides, and the solid tops below it).
-            let mut open_cells = 0usize;
+            let mut cell_area = 0.0;
             let mut perim = 0.0;
-            for iz in 0..nz {
-                for it in 0..nt {
+            for (iz, &dz) in widths_z.iter().enumerate() {
+                for (it, &dt) in widths_t.iter().enumerate() {
                     if !open[it + iz * nt] {
                         continue;
                     }
-                    open_cells += 1;
+                    cell_area += dt * dz;
                     if it == 0 || !open[it - 1 + iz * nt] {
                         perim += dz;
                     }
@@ -253,7 +271,7 @@ impl CfdSliceGeometry {
                     }
                 }
             }
-            for it in 0..nt {
+            for (it, &dt) in widths_t.iter().enumerate() {
                 let top_open = nz > 0 && open[it + (nz - 1) * nt];
                 if clearance > 0.0 {
                     perim += dt; // shroud ceiling
@@ -274,14 +292,13 @@ impl CfdSliceGeometry {
                     while it < nt && open[it + iz * nt] {
                         it += 1;
                     }
-                    for k in start..it {
-                        run_h[k + iz * nt] = (it - start) as f64 * dt;
-                    }
+                    let width: f64 = widths_t[start..it].iter().sum();
+                    run_h[start + iz * nt..it + iz * nt].fill(width);
                     it += 1;
                 }
             }
             let mut alpha_sum = 0.0;
-            for it in 0..nt {
+            for (it, &dt) in widths_t.iter().enumerate() {
                 let mut iz = 0;
                 let mut top_run = 0.0;
                 while iz < nz {
@@ -289,14 +306,14 @@ impl CfdSliceGeometry {
                     while iz < nz && open[it + iz * nt] {
                         iz += 1;
                     }
-                    let mut height = (iz - start) as f64 * dz;
+                    let mut height: f64 = widths_z[start..iz].iter().sum();
                     if iz == nz {
                         top_run = height;
                         height += clearance;
                     }
                     for k in start..iz {
                         let w = run_h[it + k * nt];
-                        alpha_sum += cell_face * w.min(height) / w.max(height).max(1e-12);
+                        alpha_sum += dt * widths_z[k] * w.min(height) / w.max(height).max(1e-12);
                     }
                     iz += 1;
                 }
@@ -305,7 +322,7 @@ impl CfdSliceGeometry {
                     clearance * dt * span_perp.min(gap_h) / span_perp.max(gap_h).max(1e-12);
             }
 
-            let a_geo = open_cells as f64 * cell_face + extra_area;
+            let a_geo = cell_area + extra_area;
             // A fully blocked slice still needs a finite area: keep an 8 % leakage path.
             let a_open = a_geo.max(0.08 * frontal_area_m2);
             let pw = if perim > 0.0 {

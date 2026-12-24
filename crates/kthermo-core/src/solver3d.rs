@@ -16,8 +16,8 @@ use crate::cfd_channel::{evaluate_channel_cfd, CfdSliceGeometry, ChannelCfdResul
 use crate::materials::SolidMaterial;
 use crate::mesh3d::{ThermalScene3D, TriMesh};
 use crate::thermal_fvm::{
-    check_cancel, unravel, FlowSlices, HeatRates, LinearSolver, SolveStats, Stencil, ThermalField,
-    ThermalFvm, NONE,
+    check_cancel, ravel, unravel, FlowSlices, HeatRates, LinearSolver, SolveStats, Stencil,
+    ThermalField, ThermalFvm, NONE,
 };
 
 /// Stefan-Boltzmann constant [W/(m^2·K^4)].
@@ -230,6 +230,44 @@ fn thermal_stress_mpa(mat: &SolidMaterial, t_k: f64, t_ref_k: f64) -> f64 {
         / (1.0 - mat.poisson).max(0.2)
 }
 
+/// Channel cross-sections taken from the body-fitted grid, so that fins thinner than a display cell
+/// still have their true blockage and wetted perimeter. Slices along the flow stay uniform.
+fn channel_geometry(
+    fvm: &ThermalFvm<'_>,
+    scene: &ThermalScene3D,
+    b_min: [f32; 3],
+    cell_size: [f32; 3],
+    dims: [usize; 3],
+) -> CfdSliceGeometry {
+    let (along, across) = if scene.cfd.axis.is_y_axis() {
+        (1, 0)
+    } else {
+        (0, 1)
+    };
+    let ds = cell_size[along] as f64;
+    let faces = &fvm.axes[along].faces;
+    let layer_at: Vec<usize> = (0..dims[along])
+        .map(|s| {
+            let x = b_min[along] as f64 + (s as f64 + 0.5) * ds;
+            let above = faces.partition_point(|&f| f <= x);
+            above.clamp(1, faces.len() - 1) - 1
+        })
+        .collect();
+    CfdSliceGeometry::from_cross_sections(
+        dims[along],
+        ds,
+        &fvm.axes[across].widths,
+        &fvm.axes[2].widths,
+        &scene.cfd,
+        |s, it, iz| {
+            let mut c = [0, 0, iz];
+            c[along] = layer_at[s];
+            c[across] = it;
+            fvm.active_of_cell[ravel(c, fvm.dims)] == NONE
+        },
+    )
+}
+
 /// Solves the 3D steady-state or transient multi-body heat transfer & thermo-elastic problem.
 pub fn solve_thermal_3d(scene: &ThermalScene3D) -> anyhow::Result<ThermalSolution3D> {
     solve_thermal_3d_with_progress(scene, None, &|_, _| {})
@@ -277,7 +315,7 @@ pub fn solve_thermal_3d_with_progress(
     let cfd_geom = scene
         .cfd
         .enabled
-        .then(|| CfdSliceGeometry::from_voxel_grid(&display_body, dims, cell_size, &scene.cfd));
+        .then(|| channel_geometry(&fvm, scene, b_min, cell_size, dims));
     let run_channel = |geom: &CfdSliceGeometry, q: &[f64], arrows: bool| {
         evaluate_channel_cfd(
             geom,
