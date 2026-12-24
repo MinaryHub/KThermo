@@ -2784,11 +2784,13 @@ pub fn install_korean_fonts_and_theme(ctx: &egui::Context) {
         "PlexMono".into(),
         std::sync::Arc::new(egui::FontData::from_static(PLEX_MONO)),
     );
-    fonts
+    let prop = fonts
         .families
         .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "Pretendard".into());
+        .or_default();
+    prop.insert(0, "Pretendard".into());
+    // Plex Mono has symbols (✓ …) that none of the other proportional fallbacks contain.
+    prop.push("PlexMono".into());
     let mono = fonts
         .families
         .entry(egui::FontFamily::Monospace)
@@ -6714,8 +6716,8 @@ fn draw_thermal_3d_tab(
                         if let Some(ref jm) = sol.jedec_metrics {
                             ui.add_space(4.0);
                             egui::CollapsingHeader::new(lang.pick(
-                                "◈ IEC/JEDEC JESD51 열저항 규격 (θ_JA · θ_JC · Ψ_JT)",
-                                "◈ IEC/JEDEC JESD51 Thermal Metrics (θ_JA · Ψ_JT)",
+                                "◆ IEC/JEDEC JESD51 열저항 규격 (θ_JA · θ_JC · Ψ_JT)",
+                                "◆ IEC/JEDEC JESD51 Thermal Metrics (θ_JA · Ψ_JT)",
                             ))
                             .default_open(true)
                             .show(ui, |ui| {
@@ -7083,8 +7085,8 @@ fn draw_thermal_3d_tab(
                         // v0.7.0 NAFEMS / Closed-Form Analytical V&V Verification Suite
                         ui.add_space(4.0);
                         egui::CollapsingHeader::new(lang.pick(
-                            "✓ NAFEMS / 해석해 V&V 솔버 검증 인증",
-                            "✓ NAFEMS / Analytical V&V Benchmarks",
+                            "✔ NAFEMS / 해석해 V&V 솔버 검증 인증",
+                            "✔ NAFEMS / Analytical V&V Benchmarks",
                         ))
                         .default_open(true)
                         .show(ui, |ui| {
@@ -10516,8 +10518,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(lang.pick(
-                            "🌡 고해상도 열화상 GLB Kreate에 임포트",
-                            "🌡 Import Per-Vertex Thermal GLB to Kreate",
+                            "🔥 고해상도 열화상 GLB Kreate에 임포트",
+                            "🔥 Import Per-Vertex Thermal GLB to Kreate",
                         ))
                         .on_hover_text(lang.pick(
                             "연속 정점 컬러맵(COLOR_0)이 입혀진 3D 열화상 메쉬를 Kreate 뷰포트에 직접 임포트합니다 (Undo 1단계)",
@@ -10604,8 +10606,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     }
                     if ui
                         .button(lang.pick(
-                            "🧬 3D SIMP 위상최적화 메쉬 전송",
-                            "🧬 Push 3D SIMP Topology Mesh",
+                            "◆ 3D SIMP 위상최적화 메쉬 전송",
+                            "◆ Push 3D SIMP Topology Mesh",
                         ))
                         .on_hover_text(lang.pick(
                             "상용 CAE 스튜디오에서 생성한 3D SIMP 유기 전열 형상을 온도 컬러맵 GLB로 Kreate에 직접 임포트합니다",
@@ -11199,6 +11201,58 @@ mod tests {
             std::thread::yield_now();
             assert!(t0.elapsed().as_secs() < 120, "job never finished");
         }
+    }
+
+    /// Every character in a string literal of the app and the core can be drawn: no tofu boxes.
+    #[test]
+    fn all_literals_have_glyphs() {
+        let ctx = egui::Context::default();
+        install_korean_fonts_and_theme(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // `has_glyph` also denies characters of the face that owns the replacement box, so compare
+        // what is drawn with the box itself.
+        let drawn = |c: char, font: &egui::FontId| {
+            let galley =
+                ctx.fonts_mut(|f| f.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE));
+            let uv = galley.rows[0].glyphs[0].uv_rect;
+            (uv.min, uv.max)
+        };
+        let mut missing = std::collections::BTreeMap::new();
+        for dir in [
+            "src",
+            "../../crates/kthermo-core/src",
+            "../../crates/kthermo-kreate/src",
+        ] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = e.unwrap().path();
+                if path.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                    for c in line.chars().filter(|c| !c.is_ascii()) {
+                        for font in [
+                            egui::FontId::proportional(12.0),
+                            egui::FontId::monospace(12.0),
+                        ] {
+                            if drawn(c, &font) == drawn('\u{10FFFD}', &font) {
+                                missing
+                                    .entry((c, font.family.to_string()))
+                                    .or_insert_with(|| {
+                                        format!(
+                                            "{}: {}",
+                                            path.file_name().unwrap().display(),
+                                            line.trim()
+                                        )
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 
     #[test]
