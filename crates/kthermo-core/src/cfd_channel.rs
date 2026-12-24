@@ -380,7 +380,7 @@ fn shah_london_nu_t(alpha: f64) -> f64 {
 
 /// Length-averaged Fanning `f_app Re` between the inlet and `x_plus = x / (D_h Re)` for a developing
 /// laminar flow (Shah 1978, `K(inf)` and `C'` tabulated for rectangular ducts by Shah & London).
-fn shah_apparent_f_re(x_plus: f64, alpha: f64) -> f64 {
+pub(crate) fn shah_apparent_f_re(x_plus: f64, alpha: f64) -> f64 {
     const TAB: [(f64, f64, f64); 4] = [
         (0.0, 0.674, 2.9e-5),
         (0.2, 0.931, 7.6e-5),
@@ -401,7 +401,7 @@ fn shah_apparent_f_re(x_plus: f64, alpha: f64) -> f64 {
 /// Length-averaged laminar Nusselt number between the inlet and `x_star = x / (D_h Re Pr)`.
 /// Parallel plates follow Stephan's simultaneously developing solution; the thermal boundary layer near
 /// the inlet does not feel the duct shape, so other aspect ratios only swap the fully developed level.
-fn laminar_mean_nusselt(x_star: f64, pr: f64, alpha: f64) -> f64 {
+pub(crate) fn laminar_mean_nusselt(x_star: f64, pr: f64, alpha: f64) -> f64 {
     const NU_PLATES: f64 = 7.541;
     let x = x_star.max(1e-12);
     let entrance = 0.024 * x.powf(-1.14) / (1.0 + 0.0358 * pr.powf(0.17) * x.powf(-0.64));
