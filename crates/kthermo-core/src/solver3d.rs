@@ -1445,6 +1445,18 @@ fn build_heat_flux_streamlines(
     streamlines
 }
 
+/// Solved surface temperature [K] of `body` at a point of its surface mesh; `None` for solutions
+/// without the solver field.
+pub(crate) fn body_surface_temperature(
+    sol: &ThermalSolution3D,
+    body: usize,
+    p: DVec3,
+) -> Option<f64> {
+    let field = sol.field.as_ref()?;
+    let reach = 2.0 * sol.cell_size.iter().copied().fold(0.0_f32, f32::max) as f64;
+    Some(field.eval(&field.stencil(p, body as u32, reach)?))
+}
+
 /// Samples the solved 3D temperature field `[K]` at any arbitrary world coordinate `pos_m` [m]
 /// using trilinear interpolation over valid solid cells (`None` if point is in air/outside domain).
 pub fn sample_solution_at_point(sol: &ThermalSolution3D, pos_m: [f32; 3]) -> Option<f64> {

@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::mesh3d::{ThermalScene3D, TriMesh};
-use crate::solver3d::ThermalSolution3D;
+use crate::solver3d::{body_surface_temperature, ThermalSolution3D};
 
 pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
 
@@ -260,14 +260,16 @@ pub fn analyze_scene_s2s_radiation(
         for (face, label) in ["+X", "-X", "+Y", "-Y", "+Z", "-Z"].into_iter().enumerate() {
             let (axis, positive) = (face / 2, face % 2 == 0);
             let rect = PatchRect::box_face(mn, mx, axis, positive);
+            let skin = outer_triangles(&body.mesh, axis, positive);
+            let area: f64 = skin.iter().map(|t| t.1).sum();
             patches.push(RadiationPatch {
                 body_name: body.name.clone(),
                 face_label: label.to_string(),
                 center: rect.center.as_vec3().to_array(),
                 normal: rect.normal.as_vec3().to_array(),
-                area_m2: outer_area(&body.mesh, axis, positive).min(rect.area()),
+                area_m2: area.min(rect.area()),
                 emissivity: mat.emissivity,
-                temp_k: surface_temperature(sol, bi, &rect, &boxes, scene.t_ambient_k)
+                temp_k: surface_temperature(sol, bi, &rect, &skin, &boxes, scene.t_ambient_k)
                     .unwrap_or(scene.t_ambient_k),
             });
             rects.push(rect);
@@ -276,13 +278,14 @@ pub fn analyze_scene_s2s_radiation(
     solve_enclosure(patches, &rects, scene.t_ambient_k, &aabbs)
 }
 
-/// Area of the mesh surface that faces mainly along `axis` and lies on that side of the body. Equals the box
-/// face for boxes, a quarter of the lateral surface for cylinders and the ring area at the end of a pipe.
-fn outer_area(mesh: &TriMesh, axis: usize, positive: bool) -> f64 {
+/// Triangles of the mesh surface that face mainly along `axis` and lie on that side of the body, with their
+/// areas. Their sum equals the box face for boxes, a quarter of the lateral surface for cylinders and the
+/// ring area at the end of a pipe.
+fn outer_triangles(mesh: &TriMesh, axis: usize, positive: bool) -> Vec<([DVec3; 3], f64)> {
     let sign = if positive { 1.0 } else { -1.0 };
     let (lo, hi) = mesh.bounds();
     let middle = 0.5 * (lo[axis] as f64 + hi[axis] as f64);
-    let mut area = 0.0;
+    let mut out = Vec::new();
     for tri in &mesh.indices {
         let [Some(a), Some(b), Some(c)] = tri.map(|i| mesh.positions.get(i as usize)) else {
             continue;
@@ -296,23 +299,62 @@ fn outer_area(mesh: &TriMesh, axis: usize, positive: bool) -> f64 {
         });
         let side = ((a + b + c)[axis] / 3.0 - middle) * sign;
         if along > 0.0 && dominant && side >= 0.0 {
-            area += n.length();
+            out.push(([a, b, c], n.length()));
         }
     }
-    area
+    out
 }
 
-/// Fourth-power mean of the surface temperature over the exposed part of a body face `[K]`, extrapolated from
-/// the two cells below it (half a cell of insulation can carry a third of the total temperature drop).
+/// Centroids of the `n * n` equal parts of a triangle.
+fn triangle_points([a, b, c]: [DVec3; 3], n: usize) -> impl Iterator<Item = DVec3> {
+    let (u, v) = ((b - a) / n as f64, (c - a) / n as f64);
+    (0..n).flat_map(move |i| {
+        (0..n - i).flat_map(move |j| {
+            let corner = a + u * i as f64 + v * j as f64;
+            let upright = Some(corner + (u + v) / 3.0);
+            let inverted = (i + j + 1 < n).then(|| corner + (u + v) * (2.0 / 3.0));
+            upright.into_iter().chain(inverted)
+        })
+    })
+}
+
+/// Fourth-power mean of the surface temperature over the exposed part of a body face `[K]`.
+///
+/// Read from the solver's own surface temperatures; a solution without them (loaded from a file) is
+/// extrapolated from the two display cells below the face.
 fn surface_temperature(
     sol: &ThermalSolution3D,
     body: usize,
     rect: &PatchRect,
+    skin: &[([DVec3; 3], f64)],
     boxes: &[Box3],
     t_amb_k: f64,
 ) -> Option<f64> {
     const M: usize = 12;
     let summary = sol.body_summaries.get(body)?;
+
+    let spacing = 2.0 * rect.u.length().max(rect.v.length()) / M as f64;
+    let (mut sum, mut weight) = (0.0, 0.0);
+    for &(tri, area) in skin {
+        let [a, b, c] = tri;
+        let edge = a.distance(b).max(b.distance(c)).max(c.distance(a));
+        let n = ((edge / spacing).ceil() as usize).clamp(1, 2 * M);
+        for p in triangle_points(tri, n) {
+            let on_face = p + rect.normal * (rect.center - p).dot(rect.normal);
+            if rect.covered(on_face, boxes) {
+                continue;
+            }
+            if let Some(t) = body_surface_temperature(sol, body, p) {
+                let w = area / (n * n) as f64;
+                sum += w * t.powi(4);
+                weight += w;
+            }
+        }
+    }
+    if weight > 0.0 {
+        return Some((sum / weight).powf(0.25));
+    }
+
     let cell = Vec3::from(sol.cell_size).as_dvec3();
     let origin = Vec3::from(sol.grid_min).as_dvec3();
     let step = rect.normal * rect.normal.abs().dot(cell);
@@ -843,6 +885,7 @@ mod tests {
             b.mesh = TriMesh::box_solid([0.0, 0.0, z], [0.1, 0.1, z + 0.1]);
         }
         let mut hot = sol.clone();
+        hot.field = None;
         for s in &mut hot.body_summaries {
             (s.t_min_k, s.t_mean_k, s.t_max_k) = (400.0, 400.0, 400.0);
         }
@@ -895,6 +938,15 @@ mod tests {
                 r.patches[i].face_label
             );
         }
+        // Radiation of the jacket agrees with the 3D solver, which lists the losses of unknown cells
+        // only: the pipe wall has a prescribed temperature.
+        let q: f64 = jacket.iter().map(|&i| r.net_heat_loss_w[i]).sum();
+        assert!(
+            (q / sol.q_radiation_out_w - 1.0).abs() < 0.05,
+            "{q} W, solver {} W",
+            sol.q_radiation_out_w
+        );
+
         // The buried pipe wall radiates only through its two end rings
         let ends: f64 = of("Pipe")
             .iter()
