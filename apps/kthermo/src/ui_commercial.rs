@@ -53,7 +53,7 @@ pub struct CommercialCaeState {
     pub show_expert_in_beginner: bool,
 
     // Phase 1: Post-processing, Face-Click BC, A/B Diff, Stretched Grid, Interop
-    pub baseline_solution: Option<ThermalSolution3D>,
+    pub baseline_solution: Option<std::sync::Arc<ThermalSolution3D>>,
     pub baseline_label: String,
     pub ab_diff: Option<AbDiffSummary>,
     pub show_isosurface: bool,

@@ -11,7 +11,6 @@ use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2};
 
 use kthermo_core::materials::{MaterialCategory, SolidMaterial, SolidMaterialId};
 use kthermo_core::mesh3d::{ThermalPreset3D, ThermalScene3D, VolumeShape};
-use kthermo_core::project::load_autosave;
 #[cfg(not(target_os = "android"))]
 use kthermo_core::project::{load_project, record_recent_project};
 use kthermo_core::report::{build_plain_language_diagnosis, PlainVerdictLevel};
@@ -1060,7 +1059,7 @@ pub fn draw_home_launcher_modal(ctx: &egui::Context, state: &mut AppState) {
                 ui.add_space(8.0);
 
                 // Autosave recovery banner
-                if state.has_autosave {
+                if state.has_autosave && state.undo_stack.is_empty() {
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(18, 36, 30))
                         .stroke(Stroke::new(1.0, Color32::from_rgb(52, 211, 153)))
@@ -1076,14 +1075,12 @@ pub fn draw_home_launcher_modal(ctx: &egui::Context, state: &mut AppState) {
                                     .strong()
                                     .color(Color32::from_rgb(110, 231, 183)),
                                 );
-                                if ui.button(lang.pick("↺ 이어서 작업하기", "↺ Resume Session")).clicked() {
-                                    if let Some(proj) = load_autosave() {
-                                        state.load_from_project(proj);
-                                        state.status_toast = lang
-                                            .pick("자동저장 작업을 복원했습니다.", "Restored autosaved session.")
-                                            .into();
-                                        close_now = true;
-                                    }
+                                if ui
+                                    .button(lang.pick("↺ 이어서 작업하기", "↺ Resume Session"))
+                                    .clicked()
+                                    && state.restore_autosave()
+                                {
+                                    close_now = true;
                                 }
                             });
                         });
