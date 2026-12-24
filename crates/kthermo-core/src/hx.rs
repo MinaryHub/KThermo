@@ -483,7 +483,7 @@ mod tests {
     }
 
     /// Exact both-unmixed values from Baclic's Bessel-function solution (evaluated with SciPy);
-    /// the Kays-London fit is off by up to 1.6 % (NTU 50, Cr 1: 0.906).
+    /// the Kays-London fit is off by up to 3.3 % here (NTU 0.5, Cr 1: 0.3154).
     #[test]
     fn cross_flow_effectiveness_matches_the_exact_solution() {
         for (ntu, cr, eps) in [
