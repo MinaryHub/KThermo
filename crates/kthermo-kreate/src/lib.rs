@@ -5,6 +5,7 @@
 pub mod ai_connect;
 pub mod bridge_client;
 pub mod collab_link;
+mod config_edit;
 pub mod local_bridge;
 pub mod native_io;
 

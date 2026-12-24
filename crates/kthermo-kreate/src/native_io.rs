@@ -11,12 +11,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use kreate_io::ir::ImportScene;
+use kreate_math::Vec3;
+use kreate_mesh::attribute::names;
+use kreate_mesh::MeshData;
 use kreate_scene::Document;
 use kthermo_core::materials::SolidMaterialId;
-use kthermo_core::mesh3d::{BodyPart, HeatLoadProfile, TriMesh, VolumeShape};
+use kthermo_core::mesh3d::{BodyPart, TriMesh};
 use kthermo_core::project::KreateThermalAssignment;
 
-use crate::bridge_client::{infer_material_from_name, KreateObjectSummary};
+use crate::bridge_client::{assign_thermal_loads, KreateObjectSummary};
 
 /// Returns `true` if `name` is a KThermo-generated visualization helper inside a Kreate scene.
 pub fn is_kthermo_helper_object(name: &str) -> bool {
@@ -26,6 +29,14 @@ pub fn is_kthermo_helper_object(name: &str) -> bool {
         || name.starts_with("KThermo_Flow_Overlay")
         || name.starts_with("KThermo_Topology_")
         || name.starts_with("KThermo_Warpage_")
+        || is_imported_overlay(name)
+}
+
+/// Whether this is a coloured mesh written by `export_thermal_glb`: that is the name Kreate gives
+/// every heat map, warpage, topology and flow overlay it imports (`.001` and so on when repeated).
+fn is_imported_overlay(name: &str) -> bool {
+    name.strip_prefix("ThermalFieldMesh")
+        .is_some_and(|rest| rest.chars().all(|c| c == '.' || c.is_ascii_digit()))
 }
 
 /// Returns `true` for extensions that should be routed through `kreate-io` native loader.
@@ -41,6 +52,11 @@ pub fn is_kreate_native_extension(path: &Path) -> bool {
     )
 }
 
+/// The positions of a mesh. `MeshData::positions` panics when a damaged file gave them another type.
+fn positions_of(mesh: &MeshData) -> Option<&[Vec3]> {
+    mesh.attributes().get_f32x3(names::POSITION)
+}
+
 /// Summarizes all mesh objects inside a `kreate_scene::Document` (in world-space dimensions).
 pub fn summaries_from_kreate_document(doc: &Document) -> Vec<KreateObjectSummary> {
     let mut out = Vec::new();
@@ -54,10 +70,9 @@ pub fn summaries_from_kreate_document(doc: &Document) -> Vec<KreateObjectSummary
         let Some(mesh) = doc.mesh(mesh_id) else {
             continue;
         };
-        let positions = mesh.positions();
-        if positions.is_empty() {
+        let Some(positions) = positions_of(mesh).filter(|p| !p.is_empty()) else {
             continue;
-        }
+        };
         let world = doc.world_transform(id);
         let mut mn = [f64::INFINITY; 3];
         let mut mx = [f64::NEG_INFINITY; 3];
@@ -102,38 +117,51 @@ pub fn bodies_from_kreate_document(
     default_material: SolidMaterialId,
     assignments: &BTreeMap<String, KreateThermalAssignment>,
 ) -> Result<Vec<BodyPart>, String> {
+    let wanted = |name: &str| filter_names.is_none_or(|f| f.iter().any(|n| n == name));
+    // An overlay among other objects is a picture of the last result, but a file that holds nothing
+    // else was opened to be the model.
+    let only_overlays = doc
+        .objects()
+        .all(|(_, o)| o.mesh().is_none() || is_kthermo_helper_object(&o.name));
     let mut raw_parts: Vec<(String, TriMesh)> = Vec::new();
     for (id, obj) in doc.objects() {
-        if is_kthermo_helper_object(&obj.name) {
+        let skipped = is_kthermo_helper_object(&obj.name)
+            && !(only_overlays && is_imported_overlay(&obj.name));
+        if skipped || !wanted(&obj.name) {
             continue;
         }
-        if let Some(allowed) = filter_names {
-            if !allowed.iter().any(|n| n == &obj.name) {
-                continue;
-            }
-        }
-        let Some(mesh_id) = obj.mesh() else {
+        let Some(mesh) = obj.mesh().and_then(|m| doc.mesh(m)) else {
             continue;
         };
-        let Some(mesh) = doc.mesh(mesh_id) else {
-            continue;
+        let damaged = || {
+            format!(
+                "'{}' 메쉬가 손상되었습니다 (잘못된 좌표 또는 정점 번호)",
+                obj.name
+            )
         };
-        let tri = mesh.triangulate();
-        if tri.indices.len() < 3 {
-            continue;
-        }
         let world = doc.world_transform(id);
-        let positions: Vec<[f32; 3]> = mesh
-            .positions()
+        let positions: Vec<[f32; 3]> = positions_of(mesh)
+            .ok_or_else(damaged)?
             .iter()
-            .map(|p| {
-                let wp = world.transform_point3(p.as_dvec3());
-                [wp.x as f32, wp.y as f32, wp.z as f32]
-            })
+            .map(|p| world.transform_point3(p.as_dvec3()).as_vec3().to_array())
             .collect();
-        let indices: Vec<[u32; 3]> = tri.indices.as_chunks::<3>().0.to_vec();
-        if positions.is_empty() || indices.is_empty() {
+        let mut indices: Vec<[u32; 3]> = mesh.triangulate().indices.as_chunks::<3>().0.to_vec();
+        if indices.is_empty() {
             continue;
+        }
+        if positions.iter().flatten().any(|c| !c.is_finite())
+            || indices
+                .iter()
+                .flatten()
+                .any(|&i| i as usize >= positions.len())
+        {
+            return Err(damaged());
+        }
+        // A mirrored object would come out with its faces turned inside.
+        if world.matrix3.determinant() < 0.0 {
+            for t in &mut indices {
+                t.swap(1, 2);
+            }
         }
         let mut tm = TriMesh {
             positions,
@@ -147,65 +175,11 @@ pub fn bodies_from_kreate_document(
     if raw_parts.is_empty() {
         return Err("Kreate 문서에서 유효한 3D 메쉬 오브젝트를 찾지 못했습니다".into());
     }
-
-    let total = raw_parts.len();
-    let mut bodies = Vec::with_capacity(total);
-    for (idx, (name, mesh)) in raw_parts.into_iter().enumerate() {
-        let (mat, power, fixed_t) = if let Some(a) = assignments.get(&name) {
-            (
-                a.material,
-                a.heat_power_w.max(0.0),
-                a.fixed_temperature_c.map(|c| c + 273.15),
-            )
-        } else {
-            let inferred_mat = infer_material_from_name(&name).unwrap_or(default_material);
-            let low = name.to_ascii_lowercase();
-            let inferred_power = if low.contains("die")
-                || low.contains("chip")
-                || low.contains("heater")
-                || low.contains("cpu")
-                || low.contains("gpu")
-                || low.contains("cell")
-            {
-                if low.contains("hotspot") {
-                    28.0
-                } else if low.contains("cell") {
-                    10.0
-                } else {
-                    45.0
-                }
-            } else if idx == 0 && total == 1 {
-                35.0
-            } else {
-                0.0
-            };
-            let inferred_fixed = if low.contains("coldplate") || low.contains("cold_plate") {
-                Some(295.15)
-            } else {
-                None
-            };
-            (inferred_mat, inferred_power, inferred_fixed)
-        };
-        bodies.push(BodyPart {
-            name,
-            material: mat,
-            mesh,
-            shape: VolumeShape::CustomMesh,
-            heat_power_w: power,
-            fixed_temperature_k: fixed_t,
-            custom_material: None,
-            load_profile: HeatLoadProfile::Constant,
-        });
-    }
-
-    // Guarantee at least one active heat source so immediate thermal solve is meaningful
-    if bodies.iter().all(|b| b.heat_power_w <= 0.0) && assignments.is_empty() {
-        if let Some(first) = bodies.first_mut() {
-            first.heat_power_w = 45.0;
-        }
-    }
-
-    Ok(bodies)
+    Ok(assign_thermal_loads(
+        raw_parts,
+        default_material,
+        assignments,
+    ))
 }
 
 /// Parses a `.kreate` container or standard CAD/3D mesh bytes (`.glb`/`.gltf`/`.3mf`/`.ply`/`.fbx`/`.step`/`.stl`/`.obj`)
@@ -273,8 +247,12 @@ pub fn load_kreate_or_cad_bytes(
     default_material: SolidMaterialId,
     assignments: &BTreeMap<String, KreateThermalAssignment>,
 ) -> Result<Vec<BodyPart>, String> {
-    let doc = parse_kreate_or_cad_document(filename, bytes)?;
-    bodies_from_kreate_document(&doc, filter_names, default_material, assignments)
+    // The parsers check what they read, but a file they do not foresee must not end the program.
+    std::panic::catch_unwind(|| {
+        let doc = parse_kreate_or_cad_document(filename, bytes)?;
+        bodies_from_kreate_document(&doc, filter_names, default_material, assignments)
+    })
+    .unwrap_or_else(|_| Err(format!("손상된 파일이라 읽을 수 없습니다: {filename}")))
 }
 
 /// Loads a `.kreate` or extended CAD file from disk into KThermo `BodyPart`s.

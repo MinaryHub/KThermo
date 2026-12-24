@@ -6,6 +6,8 @@
 //! - **Android mobile KThermo ↔ Desktop PC Kreate** over Wi-Fi / relay!
 
 use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use kreate_collab::client::{Connection, Incoming};
@@ -45,11 +47,27 @@ pub struct KreateSessionLink {
     room: String,
     key: String,
     conn: Option<Connection>,
+    /// A connection being opened on another thread.
+    opening: Option<Receiver<Result<Connection, String>>>,
     doc: Document,
     live: bool,
     edits: u64,
     peers: usize,
     next_try: Instant,
+}
+
+/// Adds the default port to an address without one. An IPv6 address is full of colons itself, and
+/// Kreate's TLS connector adds the port to a `tls://` address on its own.
+fn with_default_port(address: &str) -> String {
+    if address.starts_with("tls://") {
+        address.to_string()
+    } else if address.parse::<Ipv6Addr>().is_ok() {
+        format!("[{address}]:{DEFAULT_PORT}")
+    } else if address.ends_with(']') || !address.contains(':') {
+        format!("{address}:{DEFAULT_PORT}")
+    } else {
+        address.to_string()
+    }
 }
 
 impl KreateSessionLink {
@@ -60,22 +78,17 @@ impl KreateSessionLink {
 
     /// Creates a new live session link targeting an explicit room name.
     pub fn with_room(address: &str, room: &str, key: &str) -> Self {
-        let trimmed = address.trim();
-        let addr = if trimmed.contains(':') {
-            trimmed.to_string()
-        } else {
-            format!("{trimmed}:{DEFAULT_PORT}")
-        };
         let room_clean = if room.trim().is_empty() {
             DEFAULT_ROOM.to_string()
         } else {
             room.trim().to_string()
         };
         Self {
-            address: addr,
+            address: with_default_port(address.trim()),
             room: room_clean,
             key: key.trim().to_string(),
             conn: None,
+            opening: None,
             doc: Document::new(),
             live: false,
             edits: 0,
@@ -118,17 +131,50 @@ impl KreateSessionLink {
         bodies_from_kreate_document(&self.doc, None, default_material, assignments)
     }
 
+    /// Starts connecting when it is time to, and returns the outcome once there is one. Looking up a
+    /// name, connecting and the TLS greeting can take many seconds, and `poll` runs on the UI thread.
+    fn open_in_background(&mut self) -> Option<Result<Connection, String>> {
+        if let Some(opening) = &self.opening {
+            let outcome = match opening.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => Err("connection attempt failed".to_string()),
+                Ok(outcome) => outcome,
+            };
+            self.opening = None;
+            return Some(outcome);
+        }
+        if Instant::now() < self.next_try {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (address, room, key) = (self.address.clone(), self.room.clone(), self.key.clone());
+        let started = std::thread::Builder::new()
+            .name("kthermo-collab-open".into())
+            .spawn(move || {
+                let opened = Connection::open(&address, "KThermo", &room, &key);
+                let _ = tx.send(opened.map_err(|e| e.to_string()));
+            });
+        match started {
+            Ok(_) => {
+                self.opening = Some(rx);
+                None
+            }
+            Err(e) => Some(Err(e.to_string())),
+        }
+    }
+
     /// Non-blocking frame poll: opens/reopens connection on backoff and drains all arriving frames.
     pub fn poll(&mut self) -> Vec<KreateSessionEvent> {
         let mut events = Vec::new();
-        if self.conn.is_none() && Instant::now() >= self.next_try {
-            match Connection::open(&self.address, "KThermo", &self.room, &self.key) {
-                Ok(c) => self.conn = Some(c),
-                Err(e) => {
+        if self.conn.is_none() {
+            match self.open_in_background() {
+                Some(Ok(c)) => self.conn = Some(c),
+                Some(Err(e)) => {
                     self.next_try = Instant::now() + Duration::from_secs(2);
-                    events.push(KreateSessionEvent::Offline(e.to_string()));
+                    events.push(KreateSessionEvent::Offline(e));
                     return events;
                 }
+                None => return events,
             }
         }
 

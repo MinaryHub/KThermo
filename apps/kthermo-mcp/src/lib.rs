@@ -66,11 +66,11 @@ use kthermo_core::topology_opt::{run_thermal_topology_opt, TopologyOptConfig};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::infer_material_from_name;
 use kthermo_kreate::bridge_client::{
-    capture_kreate_viewport, contacts_to_thermal_interfaces, detect_kreate_contacts,
-    discover_kreate, pull_bodies_from_kreate, push_battery_coldplate_to_kreate,
-    push_flow_overlay_to_kreate, push_heat_exchanger_to_kreate, push_heatsink_to_kreate,
-    push_hotspot_markers_to_kreate, push_thermal_colors_to_kreate, push_thermal_glb_to_kreate,
-    push_topology_to_kreate,
+    capture_kreate_viewport, contacts_to_thermal_interfaces, discover_kreate,
+    pull_bodies_from_kreate, push_battery_coldplate_to_kreate, push_flow_overlay_to_kreate,
+    push_heat_exchanger_to_kreate, push_heatsink_to_kreate, push_hotspot_markers_to_kreate,
+    push_thermal_colors_to_kreate, push_thermal_glb_to_kreate, push_topology_to_kreate,
+    scan_kreate_contacts,
 };
 use kthermo_kreate::local_bridge::try_call_live_kthermo_gui;
 use kthermo_kreate::native_io::{is_kreate_native_extension, load_kreate_or_cad_file};
@@ -297,7 +297,7 @@ pub fn tools() -> Value {
                 "properties": {
                     "only_selected": { "type": "boolean", "default": true },
                     "default_material": { "type": "string", "default": "Aluminum6063" },
-                    "heat_power_w": { "type": "number", "minimum": 0.0, "default": 50.0 },
+                    "heat_power_w": { "type": "number", "minimum": 0.0, "description": "Total heat of all parts [W]. Without it the loads are guessed from the part names (die, chip, heater, cell ...)." },
                     "t_ambient_k": { "type": "number", "minimum": 1.0, "default": 298.15 },
                     "h_conv_w_m2_k": { "type": "number", "minimum": 0.0, "default": 20.0 },
                     "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 36 },
@@ -520,14 +520,14 @@ pub fn tools() -> Value {
         },
         {
             "name": "import_cad_inspect",
-            "description": "Parses an ISO-10303 STEP (.step/.stp), IGES (.iges/.igs), STL, or OBJ CAD file, auto-detects embedded length units & multi-body solids, reports triangle counts/bounding dimensions, and optionally runs a 3D thermal solve.",
+            "description": "Parses an ISO-10303 STEP (.step/.stp), IGES (.iges/.igs), STL, or OBJ CAD file, or a Kreate/3D scene (.kreate, .glb, .gltf, .3mf, .ply, .fbx), auto-detects embedded length units & multi-body solids, reports triangle counts/bounding dimensions, and optionally runs a 3D thermal solve.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Absolute path to .step/.stp/.iges/.igs/.stl/.obj file" },
+                    "path": { "type": "string", "description": "Absolute path to the .step/.stp/.iges/.igs/.stl/.obj/.kreate/.glb/.gltf/.3mf/.ply/.fbx file" },
                     "cad_unit": { "type": "string", "enum": ["AutoDetect", "mm", "m", "in"], "default": "AutoDetect" },
                     "solve_thermal": { "type": "boolean", "default": false },
-                    "heat_power_w": { "type": "number", "minimum": 0.0, "default": 45.0 },
+                    "heat_power_w": { "type": "number", "minimum": 0.0, "description": "Total heat [W]. Default: 45 W in the first solid, or for Kreate/3D scenes the loads guessed from the part names." },
                     "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "default": 28 }
                 },
                 "required": ["path"]
@@ -1919,14 +1919,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .unwrap_or(SolidMaterialId::Aluminum6063);
             let mut bodies = pull_bodies_from_kreate(&ep, only_sel, mat)
                 .map_err(ProtocolOrToolErr::ToolFailed)?;
-            let q = args
-                .get("heat_power_w")
-                .and_then(Value::as_f64)
-                .unwrap_or(50.0);
-            if bodies.iter().all(|b| b.heat_power_w == 0.0) {
-                if let Some(first) = bodies.first_mut() {
-                    first.heat_power_w = q;
-                }
+            // Pulled parts already carry a load guessed from their names.
+            if let Some(q) = args.get("heat_power_w").and_then(Value::as_f64) {
+                set_total_heat(&mut bodies, q);
             }
             let detect_c = args
                 .get("detect_contacts")
@@ -1937,13 +1932,13 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .and_then(Value::as_f64)
                 .unwrap_or(2.5e-5);
             // Without contacts every joint is solved as perfectly bonded, so a failure must be visible.
-            let (contacts, contact_error) = if detect_c {
-                match detect_kreate_contacts(&ep, 0.001, only_sel) {
-                    Ok(found) => (found, None),
-                    Err(e) => (Vec::new(), Some(e)),
+            let (contacts, unchecked_pairs, contact_error) = if detect_c {
+                match scan_kreate_contacts(&ep, 0.001, only_sel) {
+                    Ok((found, unchecked)) => (found, unchecked, None),
+                    Err(e) => (Vec::new(), 0, Some(e)),
                 }
             } else {
-                (Vec::new(), None)
+                (Vec::new(), 0, None)
             };
             let contact_interfaces = contacts_to_thermal_interfaces(&contacts, tim_r);
             let scene = ThermalScene3D {
@@ -1999,6 +1994,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "kreate_port": ep.port,
                 "pulled_bodies": sol.body_summaries.len(),
                 "detected_contacts": contacts,
+                "unchecked_pairs": unchecked_pairs,
                 "contact_detection_error": contact_error,
                 "colored_in_kreate": color && color_error.is_none(),
                 "color_error": color_error,
@@ -2021,8 +2017,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .get("only_selected")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let contacts =
-                detect_kreate_contacts(&ep, tol, sel).map_err(ProtocolOrToolErr::ToolFailed)?;
+            let (contacts, unchecked_pairs) =
+                scan_kreate_contacts(&ep, tol, sel).map_err(ProtocolOrToolErr::ToolFailed)?;
             let touching = contacts
                 .iter()
                 .filter(|c| c.contact_kind == "touching")
@@ -2032,6 +2028,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "kreate_port": ep.port,
                 "touching_count": touching,
                 "crossing_count": crossing,
+                "unchecked_pairs": unchecked_pairs,
                 "contacts": contacts
             }))
         }
@@ -2556,9 +2553,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     .unwrap_or(false);
                 let thermal_summary = if solve_now {
                     if let Some(q) = args.get("heat_power_w").and_then(Value::as_f64) {
-                        if let Some(first) = bodies.first_mut() {
-                            first.heat_power_w = q.max(0.0);
-                        }
+                        set_total_heat(&mut bodies, q);
                     }
                     let res = args
                         .get("grid_resolution")
@@ -2569,6 +2564,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     let sol = solve_thermal_3d(&scene)
                         .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
                     Some(json!({
+                        "total_heat_in_w": sol.total_heat_in_w,
                         "t_max_celsius": sol.t_max_k - 273.15,
                         "r_theta_ja_k_w": sol.r_theta_ja_k_w,
                         "spec_audit": sol.spec_audit,
@@ -2643,6 +2639,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 let sol = solve_thermal_3d(&scene)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
                 Some(json!({
+                    "total_heat_in_w": sol.total_heat_in_w,
                     "t_max_celsius": sol.t_max_k - 273.15,
                     "r_theta_ja_k_w": sol.r_theta_ja_k_w,
                     "spec_audit": sol.spec_audit,

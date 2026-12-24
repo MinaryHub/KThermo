@@ -393,6 +393,42 @@ fn heat_power_is_the_total_of_the_whole_assembly() {
         (q - 30.0).abs() < 0.05,
         "asked for 30 W in total, solved {q} W"
     );
+
+    // Two chips in one file, each of which would get 45 W from its name.
+    let cube = "AAAAAAAAAAAAAAAACtejPAAAAAAAAAAAAAAAAArXozwAAAAACtejPArXozwAAAAAAAAAAAAAAAAK16M8CtejPAAAAAAK16M8AAAAAArXozwK16M8CtejPArXozwK16M8AAACAAMAAAADAAEABAAFAAcABAAHAAYAAAABAAUAAAAFAAQAAgAGAAcAAgAHAAMAAAAEAAYAAAAGAAIAAQADAAcAAQAHAAUA";
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"name": "Chip_A", "mesh": 0},
+            {"name": "Chip_B", "mesh": 0, "translation": [0.02, 0.0, 0.0]}
+        ],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": 168, "uri": format!("data:application/octet-stream;base64,{cube}")}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 96},
+            {"buffer": 0, "byteOffset": 96, "byteLength": 72}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3",
+             "min": [0.0, 0.0, 0.0], "max": [0.02, 0.02, 0.02]},
+            {"bufferView": 1, "componentType": 5123, "count": 36, "type": "SCALAR"}
+        ]
+    });
+    let path = std::env::temp_dir().join(format!("kthermo-mcp-chips-{}.gltf", std::process::id()));
+    std::fs::write(&path, gltf.to_string()).unwrap();
+    let out = output(&call(
+        "import_cad_inspect",
+        json!({"path": path, "solve_thermal": true, "heat_power_w": 20.0, "grid_resolution": 20}),
+    ));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(out["solid_count"], 2, "{out}");
+    let q = out["thermal_result"]["total_heat_in_w"].as_f64().unwrap();
+    assert!(
+        (q - 20.0).abs() < 0.05,
+        "asked for 20 W in total, solved {q} W"
+    );
 }
 
 #[test]
