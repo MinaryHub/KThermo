@@ -58,6 +58,25 @@ pub struct KThermoProject {
 /// Largest project file accepted on load.
 const MAX_PROJECT_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Renames `from` over `to`.
+///
+/// Windows refuses this while another process, such as a virus scanner, a sync client or a second
+/// KThermo, has either file open. That lasts for moments, so it is tried again for about a second.
+pub fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut wait_ms = 1;
+    loop {
+        let result = std::fs::rename(from, to);
+        // Access denied, sharing violation, lock violation
+        let in_use = cfg!(windows)
+            && matches!(&result, Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)));
+        if !in_use || wait_ms > 512 {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        wait_ms *= 2;
+    }
+}
+
 /// Replaces `path` with `contents` crash-safely: a uniquely named sibling temp file is flushed to
 /// disk and renamed over the target, so readers see either the old or the new file.
 ///
@@ -96,7 +115,7 @@ pub fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, &target)
+        rename_over(&tmp, &target)
     };
     write().inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -305,14 +324,16 @@ mod tests {
     fn recent_projects_roundtrip_and_dedup() {
         let idx = std::env::temp_dir().join("kthermo_recent_projects_test.json");
         let _ = std::fs::remove_file(&idx);
-        record_recent_project_at(&idx, Path::new("/tmp/a.kthermo"), "Alpha");
-        record_recent_project_at(&idx, Path::new("/tmp/b.kthermo"), "Beta");
-        record_recent_project_at(&idx, Path::new("/tmp/a.kthermo"), "Alpha Updated");
+        // Absolute on every platform, unlike "/tmp/a.kthermo"
+        let [a, b] = ["a.kthermo", "b.kthermo"].map(|n| std::env::temp_dir().join(n));
+        record_recent_project_at(&idx, &a, "Alpha");
+        record_recent_project_at(&idx, &b, "Beta");
+        record_recent_project_at(&idx, &a, "Alpha Updated");
         let list = load_recent_projects_at(&idx);
         let _ = std::fs::remove_file(&idx);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "Alpha Updated");
-        assert_eq!(list[0].path, "/tmp/a.kthermo");
+        assert_eq!(list[0].path, a.display().to_string());
         assert_eq!(list[1].name, "Beta");
     }
 

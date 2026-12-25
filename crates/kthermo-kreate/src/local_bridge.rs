@@ -115,7 +115,7 @@ fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let written = opts
         .open(&tmp)
         .and_then(|mut file| file.write_all(contents))
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .and_then(|()| kthermo_core::project::rename_over(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
