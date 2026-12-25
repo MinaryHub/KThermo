@@ -61,19 +61,22 @@ const MAX_PROJECT_BYTES: u64 = 1024 * 1024 * 1024;
 /// Renames `from` over `to`.
 ///
 /// Windows refuses this while another process, such as a virus scanner, a sync client or a second
-/// KThermo, has either file open. That lasts for moments, so it is tried again for about a second.
+/// KThermo, has either file open. That lasts for moments, but every new version of a file is
+/// scanned again, so it is tried at short intervals for up to two seconds.
 pub fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut wait_ms = 1;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let result = std::fs::rename(from, to);
         // Access denied, sharing violation, lock violation
         let in_use = cfg!(windows)
             && matches!(&result, Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)));
-        if !in_use || wait_ms > 512 {
-            return result;
+        if !in_use || Instant::now() >= deadline {
+            return result.map_err(|e| {
+                std::io::Error::new(e.kind(), format!("cannot replace {}: {e}", to.display()))
+            });
         }
-        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-        wait_ms *= 2;
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -450,7 +453,7 @@ mod tests {
                 s.spawn(move || {
                     let mut p = sample_project(ThermalPreset3D::CpuFinnedHeatsink);
                     p.name = format!("writer-{t}").repeat(1 + t * 50);
-                    for _ in 0..8 {
+                    for _ in 0..40 {
                         save_project(path, &p).unwrap();
                         load_project(path).unwrap();
                     }
