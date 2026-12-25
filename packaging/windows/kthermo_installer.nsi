@@ -1,13 +1,13 @@
 ; KThermo Windows x86_64 Installer (NSIS 3 Unicode)
-; Built via: makensis /V3 /DAPP_VERSION=1.3.0 /DAPP_VERSION_4=1.3.0.0 packaging/windows/kthermo_installer.nsi
+; Built via: makensis /V3 /DAPP_VERSION=1.4.0 /DAPP_VERSION_4=1.4.0.0 packaging/windows/kthermo_installer.nsi
 
 Unicode True
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.3.0"
+  !define APP_VERSION "1.4.0"
 !endif
 !ifndef APP_VERSION_4
-  !define APP_VERSION_4 "1.3.0.0"
+  !define APP_VERSION_4 "1.4.0.0"
 !endif
 
 !include "MUI2.nsh"

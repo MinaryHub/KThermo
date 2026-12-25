@@ -1093,22 +1093,22 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 current_version: kthermo_core::updater::CURRENT_VERSION.to_string(),
                 platform: plat,
                 latest: kthermo_core::updater::ReleaseInfo {
-                    tag_name: "v1.4.0".to_string(),
-                    version: kthermo_core::updater::SemVer::parse("1.4.0").unwrap(),
-                    name: "KThermo v1.4.0 (Preview)".to_string(),
-                    body: "## 주요 변경사항\n- 비전문가 가이드 워크플로: 작업 시작 홈 런처 · 3단계 CAD 열해석 마법사 · [?] 공학 용어 사전 · 안 A~D 비교 스냅샷\n- 평문 신호등 진단 카드 & 1페이지 핵심 요약 HTML/PDF 보고서 · 오프라인 한/영 자연어 설계 도우미\n- 실생활 4종 프리셋(충전기·LED·노트북·모터제어함) · 실내 면적(m²/평) 기반 HVAC 냉방 산정 · 자동저장 복원".to_string(),
-                    html_url: "https://github.com/MinaryHub/KThermo/releases/tag/v1.4.0".to_string(),
-                    published_at: "2026-12-21T00:00:00Z".to_string(),
+                    tag_name: "v1.5.0".to_string(),
+                    version: kthermo_core::updater::SemVer::parse("1.5.0").unwrap(),
+                    name: "KThermo v1.5.0 (Preview)".to_string(),
+                    body: "## 주요 변경사항\n- 형상 맞춤 격자와 다단계 솔버로 정확도와 속도 개선\n- 기준 상태방정식 기반 유체 물성과 사이클 해석\n- 업데이트 무결성 검증 강화".to_string(),
+                    html_url: "https://github.com/MinaryHub/KThermo/releases/tag/v1.5.0".to_string(),
+                    published_at: "2026-12-25T00:00:00Z".to_string(),
                     prerelease: false,
                     asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "kthermo-linux-x86_64.tar.gz".to_string(),
-                        download_url: "https://github.com/MinaryHub/KThermo/releases/download/v1.4.0/kthermo-linux-x86_64.tar.gz".to_string(),
+                        download_url: "https://github.com/MinaryHub/KThermo/releases/download/v1.5.0/kthermo-linux-x86_64.tar.gz".to_string(),
                         size: 36_800_000,
                         content_type: "application/gzip".to_string(),
                     }),
                     checksum_asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "SHA256SUMS.txt".to_string(),
-                        download_url: "https://github.com/MinaryHub/KThermo/releases/download/v1.4.0/SHA256SUMS.txt".to_string(),
+                        download_url: "https://github.com/MinaryHub/KThermo/releases/download/v1.5.0/SHA256SUMS.txt".to_string(),
                         size: 653,
                         content_type: "text/plain".to_string(),
                     }),
@@ -1297,11 +1297,9 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             state.show_flux_arrows = true;
             state.show_cfd_arrows = false;
             state.mobile_touch_tool = crate::ui::MobileTouchTool::Probe;
-            state.picked_point = Some(crate::renderer3d::PickedSurfacePoint {
-                pos_m: [0.004, 0.008, 0.032],
-                temp_c: 1094.2,
-                flux_w_m2: 118_400.0,
-                stress_mpa: 242.5,
+            // The point at the centre of the picture
+            state.picked_point = state.solution_3d.as_ref().and_then(|sol| {
+                crate::renderer3d::pick_surface_point(&state.camera, 0.6, 0.5, 0.5, sol, None)
             });
         } else if m_idx == 1 {
             // Mobile CFD + Fresnel X-Ray + Heat Flux Streamlines on CPU Pin-Fin Heatsink

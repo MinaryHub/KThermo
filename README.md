@@ -5,7 +5,7 @@
 
 ---
 
-## 스크린샷 미리보기 / Screenshots (`v1.3.0`)
+## 스크린샷 미리보기 / Screenshots (`v1.4.0`)
 
 ![KThermo Feature Graphic](screenshots/store_assets/feature_graphic_1024x500.png)
 
