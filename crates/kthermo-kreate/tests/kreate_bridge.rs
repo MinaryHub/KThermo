@@ -95,9 +95,7 @@ fn build(script: &str) -> BTreeMap<String, ([i64; 3], [i64; 3])> {
             let part = parts.last_mut().unwrap();
             let wanted = vec(arg(line, "dimensions").unwrap());
             let b = part.mesh.bounds();
-            for i in 0..3 {
-                part.scale[i] = wanted[i] / f64::from(b.max[i] - b.min[i]);
-            }
+            part.scale = std::array::from_fn(|i| wanted[i] / f64::from(b.max[i] - b.min[i]));
         }
     }
     let mut doc = Document::new();

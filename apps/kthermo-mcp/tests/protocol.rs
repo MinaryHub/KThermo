@@ -516,3 +516,62 @@ fn imported_parts_do_not_inherit_the_sensors_of_the_built_in_heatsink() {
     assert_eq!(probes.len(), 1, "{probes:?}");
     assert!((out["total_heat_in_w"].as_f64().unwrap() - 5.0).abs() < 0.01);
 }
+
+/// Everything a tool answers except how long it took.
+fn timeless(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => o
+            .iter()
+            .filter(|(k, _)| *k != "solve_time_ms")
+            .map(|(k, v)| (k.clone(), timeless(v)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Value::Array(a) => a.iter().map(timeless).collect(),
+        _ => v.clone(),
+    }
+}
+
+#[test]
+fn leaving_an_argument_out_gives_the_advertised_default() {
+    let list = tools();
+    let mut compared = 0;
+    for tool in list.as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        let schema = &tool["inputSchema"];
+        let mut given = serde_json::Map::new();
+        for key in schema["required"].as_array().into_iter().flatten() {
+            if key == "fluid" {
+                given.insert("fluid".into(), json!("Water"));
+            }
+        }
+        let mut spelled_out = given.clone();
+        for (key, prop) in schema["properties"].as_object().unwrap() {
+            // A test must not change the scene of a running Kreate.
+            if key == "push_to_kreate" {
+                given.insert(key.clone(), json!(false));
+                spelled_out.insert(key.clone(), json!(false));
+            } else if !given.contains_key(key) && !prop["default"].is_null() {
+                spelled_out.insert(key.clone(), prop["default"].clone());
+            }
+        }
+        let other_program = name.contains("kreate") || name == "check_updates";
+        if other_program || spelled_out.len() == given.len() {
+            continue;
+        }
+        let (short, long) = (
+            call(name, given.into()),
+            call(name, Value::from(spelled_out)),
+        );
+        // Tools that need a file or measurements to work on refuse both calls.
+        if short["isError"] == true {
+            assert_eq!(short, long, "{name}");
+            continue;
+        }
+        assert!(
+            timeless(&output(&short)) == timeless(&output(&long)),
+            "{name} does not use the defaults it advertises"
+        );
+        compared += 1;
+    }
+    assert!(compared >= 18, "only {compared} tools compared");
+}

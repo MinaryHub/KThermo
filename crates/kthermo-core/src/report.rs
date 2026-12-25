@@ -494,6 +494,11 @@ pub fn generate_thermal_csv(scene: &ThermalScene3D, sol: &ThermalSolution3D) -> 
     );
     let _ = writeln!(
         out,
+        "Summary,Q_fixed_temperature_out,{:.4},W",
+        sol.q_fixed_out_w
+    );
+    let _ = writeln!(
+        out,
         "Summary,EnergyBalanceRelErr,{:.6},%",
         sol.energy_balance_rel_err * 100.0
     );

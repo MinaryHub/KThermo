@@ -96,11 +96,19 @@ fn cycle_names() -> Value {
     json!(CycleKind::ALL.map(|k| format!("{k:?}")))
 }
 
+/// Inlet air speed of `run_cfd_3d_navier_stokes` when none is given [m/s].
+const DEFAULT_CFD_INLET_M_S: f64 = 1.8;
+const OWN_GRID: &str = "Cells along the longest side. Omit to use the model's own resolution";
+
 pub fn tools() -> Value {
+    let heatsink = HeatsinkParams::default();
+    let battery = BatteryRunawayConfig::default();
+    let pareto = ParetoOptConfig::default();
+    let uq = MonteCarloUqConfig::default();
     let mut list = json!([
         {
             "name": "fluid_state",
-            "description": "Evaluates real-fluid thermodynamic and transport properties (Peng-Robinson + IAPWS/Wagner saturation dome) for Water, Air, R134a, R410A, R1234yf, CO2, Ammonia, Nitrogen, Hydrogen, or Methane. Supported flash pairs: PT (p_pa + t_k), PH (p_pa + h_j_kg), PS (p_pa + s_j_kg_k), PX (p_pa + quality), TX (t_k + quality).",
+            "description": "Evaluates real-fluid thermodynamic and transport properties from reference Helmholtz equations of state (IAPWS-95 for water, Span-Wagner for CO2, ...) for Water, Air, R134a, R410A, R1234yf, CO2, Ammonia, Nitrogen, Hydrogen, or Methane. Supported flash pairs: PT (p_pa + t_k), PH (p_pa + h_j_kg), PS (p_pa + s_j_kg_k), PX (p_pa + quality), TX (t_k + quality).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,7 +246,7 @@ pub fn tools() -> Value {
                     "target_max_temp_c": { "type": "number", "default": 75.0 },
                     "max_pressure_drop_pa": { "type": "number", "minimum": 0.0, "description": "Optional CFD pressure drop ceiling [Pa]" },
                     "enable_cfd": { "type": "boolean", "default": true },
-                    "air_velocity_m_s": { "type": "number", "minimum": 0.0, "maximum": 80.0, "default": 2.8 },
+                    "air_velocity_m_s": { "type": "number", "minimum": 0.0, "maximum": 80.0, "default": heatsink.air_velocity_m_s },
                     "material": { "type": "string", "default": "Aluminum6063" },
                     "push_to_kreate": { "type": "boolean", "default": true }
                 }
@@ -257,8 +265,8 @@ pub fn tools() -> Value {
                     "t_ambient_k": { "type": "number", "minimum": 1.0, "description": "Ambient coolant temperature [K]" },
                     "h_conv_w_m2_k": { "type": "number", "minimum": 0.0, "description": "Convective heat transfer coefficient [W/(m^2·K)]" },
                     "enable_radiation": { "type": "boolean", "default": true },
-                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 36 },
-                    "transient_duration_s": { "type": "number", "minimum": 0.0, "default": 0.0, "description": "0 for steady-state, >0 for transient Crank-Nicolson" },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "description": OWN_GRID },
+                    "transient_duration_s": { "type": "number", "minimum": 0.0, "default": 0.0, "description": "0 for steady-state, >0 for transient" },
                     "transient_dt_s": { "type": "number", "minimum": 0.05, "default": 2.0 },
                     "contact_resistance_m2_k_w": { "type": "number", "minimum": 0.0, "default": 0.0, "description": "Default inter-body contact thermal resistance R''_c [m^2·K/W] (e.g. 2.5e-5 for TIM)" },
                     "enable_cfd": { "type": "boolean", "default": false, "description": "Enable conjugate channel CFD velocity, developing h(x), fluid heating, and pressure drop" },
@@ -480,7 +488,7 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "preset": preset_schema("CpuFinnedHeatsink"),
-                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "default": 32 },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "description": OWN_GRID },
                     "probes": {
                         "type": "array",
                         "description": "Optional custom thermocouple locations: [{name:'TC_Custom', pos_mm:[x,y,z]}]",
@@ -513,7 +521,7 @@ pub fn tools() -> Value {
                     "max_pressure_drop_pa": { "type": "number", "minimum": 1.0, "description": "Optional maximum allowable CFD pressure drop [Pa]" },
                     "enable_cfd": { "type": "boolean", "default": false },
                     "cfd_velocity_m_s": { "type": "number", "minimum": 0.05, "maximum": 80.0, "default": 2.8 },
-                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "default": 32 }
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "description": OWN_GRID }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -553,7 +561,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "jedec_thermal_report",
-            "description": "Extracts IEC 60747-15 / JEDEC JESD51 semiconductor thermal metrics (theta_JA, theta_JC_top, theta_JB, Psi_JT, Psi_JB, P_max, AEC-Q100 grade, and thermal derating curve P_max(T_A)) and optionally exports a compliance CSV.",
+            "description": "Extracts IEC 60747-15 / JEDEC JESD51 semiconductor thermal metrics (theta_JA, theta_JC_top, theta_JB, Psi_JT, Psi_JB, P_max, the lowest AEC-Q100 grade temperature limit above T_J (not a qualification), and thermal derating curve P_max(T_A)) and optionally exports a compliance CSV.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -562,7 +570,7 @@ pub fn tools() -> Value {
                     "t_ambient_c": { "type": "number", "minimum": -273.0, "description": "Optional ambient temperature override [°C]" },
                     "enable_cfd": { "type": "boolean", "default": false },
                     "cfd_velocity_m_s": { "type": "number", "minimum": 0.05, "maximum": 80.0, "default": 2.8 },
-                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "default": 32 },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "description": OWN_GRID },
                     "csv_path": { "type": "string", "description": "Optional output path for JEDEC compliance CSV" }
                 }
             },
@@ -627,7 +635,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "run_vv_benchmarks",
-            "description": "Runs KThermo's canonical NAFEMS / closed-form analytical heat-transfer Verification & Validation (V&V) benchmarks (Biot slab, volumetric Poisson, NAFEMS T1 hollow cylinder, transient lumped capacitance) and optionally exports an HTML QA certificate.",
+            "description": "Runs KThermo's canonical NAFEMS / closed-form analytical heat-transfer Verification & Validation (V&V) benchmarks (convective slab, uniform heat generation, hollow cylinder, lumped cooling, NAFEMS T4, thin-layer stack, convecting cylinder, fin, radiating surface, semi-infinite solid, phase change) and optionally exports an HTML QA certificate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -649,14 +657,14 @@ pub fn tools() -> Value {
         },
         {
             "name": "run_cfd_3d_navier_stokes",
-            "description": "Runs the true 3D Incompressible Navier-Stokes Chorin Projection solver with Boussinesq natural-convection buoyancy, 3D Pressure Poisson SSOR-PCG (div u = 0), fluid energy transport, and RK2 streamlines.",
+            "description": "Solves the 3D incompressible Navier-Stokes equations (projection method, div u = 0) with Boussinesq natural-convection buoyancy, fluid energy transport, and RK2 streamlines. When `converged` is false the flow is unsteady and the values are time averages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "preset": preset_schema("CpuFinnedHeatsink"),
-                    "inlet_velocity_m_s": { "type": "number", "minimum": 0.0, "maximum": 80.0, "default": 1.8, "description": "0.0 for pure buoyancy-driven natural convection" },
+                    "inlet_velocity_m_s": { "type": "number", "minimum": 0.0, "maximum": 80.0, "default": DEFAULT_CFD_INLET_M_S, "description": "0.0 for pure buoyancy-driven natural convection" },
                     "enable_buoyancy": { "type": "boolean", "default": true },
-                    "axis": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY"], "default": "PosY" },
+                    "axis": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY"], "default": "PosY", "description": "Flow direction; the fins of the CPU heatsink run along Y" },
                     "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 24 }
                 }
             },
@@ -683,8 +691,8 @@ pub fn tools() -> Value {
                 "properties": {
                     "n_cells": { "type": "integer", "minimum": 3, "maximum": 10, "default": 5 },
                     "barrier_thickness_mm": { "type": "number", "minimum": 0.2, "default": 2.0 },
-                    "barrier_k_w_m_k": { "type": "number", "minimum": 0.005, "default": 0.024 },
-                    "cooling_g_w_k": { "type": "number", "minimum": 0.1, "default": 1.8 }
+                    "barrier_k_w_m_k": { "type": "number", "minimum": 0.005, "default": battery.barrier_k_w_m_k },
+                    "cooling_g_w_k": { "type": "number", "minimum": 0.1, "default": battery.cooling_g_w_k }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -695,10 +703,10 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "heat_load_w": { "type": "number", "minimum": 5.0, "default": 75.0 },
+                    "heat_load_w": { "type": "number", "minimum": 5.0, "default": pareto.heat_load_w },
                     "max_temp_limit_c": { "type": "number", "default": 80.0 },
                     "population_size": { "type": "integer", "minimum": 16, "maximum": 120, "default": 48 },
-                    "generations": { "type": "integer", "minimum": 8, "maximum": 60, "default": 28 }
+                    "generations": { "type": "integer", "minimum": 8, "maximum": 60, "default": pareto.generations }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -710,10 +718,10 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "nominal_power_w": { "type": "number", "minimum": 0.1, "default": 65.0 },
-                    "nominal_r_theta_k_w": { "type": "number", "minimum": 0.0, "default": 0.62 },
+                    "nominal_r_theta_k_w": { "type": "number", "minimum": 0.0, "default": uq.nominal_r_theta_k_w },
                     "nominal_r_tim_k_w": { "type": "number", "minimum": 0.0, "default": 0.14 },
                     "target_max_temp_c": { "type": "number", "default": 85.0 },
-                    "n_samples": { "type": "integer", "minimum": 100, "maximum": 5000, "default": 1000 }
+                    "n_samples": { "type": "integer", "minimum": 100, "maximum": 5000, "default": uq.n_samples }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -725,7 +733,7 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "volume_fraction": { "type": "number", "minimum": 0.15, "maximum": 0.7, "default": 0.35 },
-                    "heat_load_w": { "type": "number", "minimum": 5.0, "default": 80.0 },
+                    "heat_load_w": { "type": "number", "minimum": 5.0, "default": TopologyOptConfig::default().heat_load_w },
                     "k_solid_w_m_k": { "type": "number", "minimum": 10.0, "default": 200.0 },
                     "nx": { "type": "integer", "minimum": 6, "maximum": 20, "default": 12 },
                     "ny": { "type": "integer", "minimum": 6, "maximum": 20, "default": 12 },
@@ -1870,6 +1878,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     "radiation": scene.enable_radiation
                 },
                 "grid_dims": sol.dims,
+                "solver_dims": sol.solver_dims,
+                "solver_cells": sol.solver_cells,
                 "t_min_celsius": sol.t_min_k - 273.15,
                 "t_mean_celsius": sol.t_mean_k - 273.15,
                 "t_max_celsius": sol.t_max_k - 273.15,
@@ -1879,6 +1889,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "total_heat_in_w": sol.total_heat_in_w,
                 "q_convection_out_w": sol.q_convection_out_w,
                 "q_radiation_out_w": sol.q_radiation_out_w,
+                "q_fixed_out_w": sol.q_fixed_out_w,
                 "energy_balance_rel_err": sol.energy_balance_rel_err,
                 "max_thermal_stress_mpa": sol.max_thermal_stress_mpa,
                 "linear_iterations": sol.linear_iterations,
@@ -2815,7 +2826,11 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .unwrap_or(24) as usize;
             let sol = solve_thermal_3d(&scene)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
-            let mut cfg = Cfd3DConfig::default();
+            let mut cfg = Cfd3DConfig {
+                axis: CfdFlowAxis::PosY,
+                inlet_velocity_m_s: DEFAULT_CFD_INLET_M_S,
+                ..Default::default()
+            };
             if let Some(v) = args.get("inlet_velocity_m_s").and_then(Value::as_f64) {
                 cfg.inlet_velocity_m_s = v.max(0.0);
             }
@@ -2834,6 +2849,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 solve_cfd_3d_navier_stokes(&sol, &cfg).map_err(ProtocolOrToolErr::ToolFailed)?;
             text_ok(json!({
                 "dims": cfd.dims,
+                "converged": cfd.converged,
+                "simulated_time_s": cfd.simulated_time_s,
                 "max_speed_m_s": cfd.max_speed_m_s,
                 "max_buoyancy_w_m_s": cfd.max_buoyancy_w_m_s,
                 "pressure_drop_pa": cfd.pressure_drop_pa,

@@ -8322,7 +8322,7 @@ fn draw_desktop_viewport_direct_gizmos(
 
 /// Floating In-Place 3D Component Direct-Manipulation Popover:
 /// Clicking any 3D part in the viewport lets the user immediately inspect & edit its Material,
-/// Power Load `Q [W]` (with 60fps live heatmap preview!), Visibility, and Face Boundary Conditions.
+/// Power Load `Q [W]` (with a live heatmap preview), Visibility, and Face Boundary Conditions.
 fn draw_selected_3d_part_popover(
     ctx: &egui::Context,
     rect: egui::Rect,
@@ -8439,7 +8439,7 @@ fn draw_selected_3d_part_popover(
                         }
                     });
 
-                    // Direct Power Q [W] or Fixed Temperature Control (60fps live drag preview!)
+                    // Direct Power Q [W] or Fixed Temperature Control (live preview while dragging)
                     if let Some(ref mut tf) = body.fixed_temperature_k {
                         let mut tc = *tf - 273.15;
                         let ch = SmartParam::new(
@@ -9658,6 +9658,18 @@ fn draw_cycle_summary_and_tables(ui: &mut Ui, cyc: &CycleResult, lang: Lang, is_
                 metric_box(&mut cols[i], title, val, *col);
             }
         });
+    }
+
+    let warnings = match lang {
+        Lang::Ko => &cyc.warnings_ko,
+        Lang::En => &cyc.warnings_en,
+    };
+    for w in warnings {
+        ui.label(
+            RichText::new(format!("⚠ {w}"))
+                .size(11.5)
+                .color(Color32::from_rgb(251, 191, 36)),
+        );
     }
 
     if let Some(ref p) = cyc.propulsion {

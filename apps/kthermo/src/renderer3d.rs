@@ -3364,43 +3364,4 @@ mod tests {
             );
         }
     }
-
-    /// `cargo test --release -- --ignored --nocapture playback_cost` prints the cost per frame.
-    #[test]
-    #[ignore = "timing only"]
-    fn playback_cost() {
-        let Some((device, queue)) = test_device() else {
-            return;
-        };
-        let mut sc = ThermalScene3D::from_heatsink(&HeatsinkParams {
-            fin_count: 24,
-            ..Default::default()
-        });
-        sc.cfd.enabled = true;
-        sc.transient_duration_s = 20.0;
-        sc.transient_dt_s = 5.0;
-        let sol = solve_thermal_3d(&sc).unwrap();
-        let (map, mode) = (ColormapKind::Ironbow, FieldMode3D::Temperature);
-        let mut r = ThermalRenderer3D::new(&device);
-        let n = 50;
-        let t0 = std::time::Instant::now();
-        for i in 0..n {
-            r.upload_solution(&device, &sol, map, mode, Some(i % 4));
-        }
-        let full = t0.elapsed() / n as u32;
-        let t0 = std::time::Instant::now();
-        for i in 0..n {
-            assert!(r.recolor_solution(&queue, &sol, None, map, mode, Some(i % 4), None));
-        }
-        let quick = t0.elapsed() / n as u32;
-        let t0 = std::time::Instant::now();
-        for _ in 0..n {
-            std::hint::black_box(sol.clone());
-        }
-        println!(
-            "{} vertices: full upload {full:?}, recolour {quick:?}, solution clone {:?}",
-            sol.combined_mesh.positions.len(),
-            t0.elapsed() / n as u32
-        );
-    }
 }

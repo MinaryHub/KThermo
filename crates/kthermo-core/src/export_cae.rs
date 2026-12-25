@@ -577,10 +577,11 @@ pub fn export_pdf_report(
             sol.t_min_k - 273.15
         ),
         format!(
-            "Heat Balance (In / Conv / Rad): {:.2} W / {:.2} W / {:.2} W  (Rel Err: {:.3}%)",
+            "Heat In / Conv / Rad / Cold plate: {:.2} / {:.2} / {:.2} / {:.2} W  (Rel Err: {:.3}%)",
             sol.total_heat_in_w,
             sol.q_convection_out_w,
             sol.q_radiation_out_w,
+            sol.q_fixed_out_w,
             sol.energy_balance_rel_err * 100.0
         ),
         format!(
