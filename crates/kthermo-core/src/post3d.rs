@@ -459,8 +459,8 @@ mod tests {
 
         // Linear field along x whose iso value coincides with a grid plane
         let [nx, ny, nz] = sol.dims;
-        for i in 0..nx * ny * nz {
-            sol.grid_temps_k[i] = 300.0 + (i % nx) as f32;
+        for (i, t) in sol.grid_temps_k.iter_mut().enumerate() {
+            *t = 300.0 + (i % nx) as f32;
         }
         let iso = extract_isosurface(&sol, 303.0 - 273.15);
         let quads = (ny - 1) * (nz - 1);

@@ -2380,7 +2380,7 @@ pub fn parse_stl(bytes: &[u8]) -> anyhow::Result<TriMesh> {
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
         .filter(|&n| n > 0 && n <= (bytes.len() - 84) / 50);
     if let Some(count) = binary_count {
-        for record in bytes[84..].chunks_exact(50).take(count) {
+        for record in bytes[84..].as_chunks::<50>().0.iter().take(count) {
             let f = |k: usize| {
                 let o = k * 4;
                 f32::from_le_bytes([record[o], record[o + 1], record[o + 2], record[o + 3]])

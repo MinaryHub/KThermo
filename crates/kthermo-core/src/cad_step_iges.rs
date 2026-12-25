@@ -204,8 +204,8 @@ fn sweep_trapezoids(
             }
         }
         spans.sort_by(|a, b| (a[0] + a[1]).total_cmp(&(b[0] + b[1])));
-        for pair in spans.chunks_exact(2) {
-            emit([x0, x1], pair[0], pair[1])?;
+        for &[near, far] in spans.as_chunks::<2>().0 {
+            emit([x0, x1], near, far)?;
         }
     }
     Ok(true)
@@ -329,7 +329,7 @@ fn sweep_revolved_face_into(
         (hi.2 - lo.2) / (hi.1 - lo.1)
     };
     let radius_at = |h: f64| radius.unwrap_or(lo.2 + slope * (h - lo.1)).max(0.0);
-    let apex = (slope != 0.0).then(|| lo.1 - lo.2 / slope);
+    let apex = (slope != 0.0).then_some(lo.1 - lo.2 / slope);
     let is_tip = |r: f64| radius.is_none() && r <= 1e-5 * r_max;
 
     let mut edges: Vec<[[f64; 2]; 2]> = Vec::new();
@@ -1888,16 +1888,15 @@ pub fn parse_iges(text: &str) -> anyhow::Result<ParsedCadAssembly> {
             .to_string()
     };
     let entries: Vec<IgesDirEntry> = d_lines
-        .chunks_exact(2)
-        .map(|pair| {
-            let (l1, l2) = (&pair[0], &pair[1]);
-            IgesDirEntry {
-                entity_type: column(l1, 0, 8).parse().unwrap_or(0),
-                param_data_ptr: column(l1, 8, 16).parse().unwrap_or(0),
-                param_line_count: column(l2, 24, 32).parse().unwrap_or(1).max(1),
-                form: column(l2, 32, 40).parse().unwrap_or(0),
-                label: column(l2, 56, 64),
-            }
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[l1, l2]| IgesDirEntry {
+            entity_type: column(l1, 0, 8).parse().unwrap_or(0),
+            param_data_ptr: column(l1, 8, 16).parse().unwrap_or(0),
+            param_line_count: column(l2, 24, 32).parse().unwrap_or(1).max(1),
+            form: column(l2, 32, 40).parse().unwrap_or(0),
+            label: column(l2, 56, 64),
         })
         .collect();
 
@@ -1948,15 +1947,15 @@ pub fn parse_iges(text: &str) -> anyhow::Result<ParsedCadAssembly> {
                 };
                 let pts: Option<Vec<Vec3>> = match nums.get(1).map(|v| *v as i32) {
                     Some(1) => nums.get(4..4 + 2 * n_pts).and_then(|xy| {
-                        xy.chunks_exact(2)
-                            .map(|c| point([c[0], c[1], nums[3]]))
+                        xy.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&[x, y]| point([x, y, nums[3]]))
                             .collect()
                     }),
-                    Some(2) => nums.get(3..3 + 3 * n_pts).and_then(|xyz| {
-                        xyz.chunks_exact(3)
-                            .map(|c| point([c[0], c[1], c[2]]))
-                            .collect()
-                    }),
+                    Some(2) => nums
+                        .get(3..3 + 3 * n_pts)
+                        .and_then(|xyz| xyz.as_chunks::<3>().0.iter().map(|&p| point(p)).collect()),
                     _ => None,
                 };
                 let Some(pts) = pts else {

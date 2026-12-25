@@ -1617,9 +1617,9 @@ fn scanline(mesh: &TriMesh, axes: &[Axis; 3], dims: [usize; 3]) -> Vec<u32> {
             z.sort_by(f64::total_cmp);
             let (i, j) = (col % dims[0], col / dims[0]);
             let mut out = Vec::new();
-            for pair in z.chunks_exact(2) {
-                let lo = axes[2].centers.partition_point(|&c| c < pair[0]);
-                let hi = axes[2].centers.partition_point(|&c| c < pair[1]);
+            for &[enter, leave] in z.as_chunks::<2>().0 {
+                let lo = axes[2].centers.partition_point(|&c| c < enter);
+                let hi = axes[2].centers.partition_point(|&c| c < leave);
                 out.extend((lo..hi).map(|k| ravel([i, j, k], dims) as u32));
             }
             out
