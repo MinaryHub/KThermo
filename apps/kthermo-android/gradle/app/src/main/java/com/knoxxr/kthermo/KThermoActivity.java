@@ -3,6 +3,7 @@ package com.knoxxr.kthermo;
 import android.app.Activity;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.database.Cursor;
@@ -11,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.util.Base64;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Toast;
@@ -26,6 +28,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Locale;
 
 /**
  * Thin NativeActivity subclass providing:
@@ -38,6 +42,8 @@ import java.security.MessageDigest;
 public class KThermoActivity extends NativeActivity {
     private static final int REQ_OPEN_MESH = 7301;
     private static final String ACTION_INSTALL_RESULT = "com.knoxxr.kthermo.INSTALL_RESULT";
+    private static final String PREFS_UPDATER = "kthermo_updater";
+    private static final String KEY_TOKEN = "install_token";
 
     private volatile String pendingApkUrl = null;
     private volatile String pendingApkSha256 = null;
@@ -56,6 +62,10 @@ public class KThermoActivity extends NativeActivity {
 
     private static native void nativeOnFilePicked(String cachedPath);
     private static native void nativeOnSafeInsets(float topDp, float bottomDp, float leftDp, float rightDp);
+
+    private static String tr(String ko, String en) {
+        return "ko".equals(Locale.getDefault().getLanguage()) ? ko : en;
+    }
 
     private float resourceDimenDp(String name) {
         int id = getResources().getIdentifier(name, "dimen", "android");
@@ -160,12 +170,19 @@ public class KThermoActivity extends NativeActivity {
                 final String sha = pendingApkSha256;
                 pendingApkUrl = null;
                 pendingApkSha256 = null;
-                new Thread(() -> downloadAndInstallApk(url, sha), "kthermo-apk-updater").start();
+                new Thread(() -> {
+                    // The Rust side already got its answer (PERMISSION_REQUIRED): report here.
+                    String err = downloadAndInstallApk(url, sha);
+                    if (!err.isEmpty() && !"PERMISSION_REQUIRED".equals(err)) {
+                        showToast(err);
+                    }
+                }, "kthermo-apk-updater").start();
             }
         }
     }
 
-    private void showToast(final String msg) {
+    /** Also called via JNI. */
+    public void showToast(final String msg) {
         runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
     }
 
@@ -173,8 +190,19 @@ public class KThermoActivity extends NativeActivity {
         if (intent == null || !ACTION_INSTALL_RESULT.equals(intent.getAction())) {
             return;
         }
+        // The activity is exported (launcher), so any app can send this action. Only the package
+        // installer callback carries the token; otherwise the nested intent below would let
+        // other apps start activities in our name.
+        String expected = getSharedPreferences(PREFS_UPDATER, MODE_PRIVATE).getString(KEY_TOKEN, null);
+        if (expected == null || !expected.equals(intent.getStringExtra(KEY_TOKEN))) {
+            return;
+        }
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
         String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+        if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            // Final answer: the token has done its job (also stops repeats on re-creation).
+            getSharedPreferences(PREFS_UPDATER, MODE_PRIVATE).edit().remove(KEY_TOKEN).apply();
+        }
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (confirm != null) {
@@ -182,16 +210,18 @@ public class KThermoActivity extends NativeActivity {
                 try {
                     startActivity(confirm);
                 } catch (Exception e) {
-                    showToast("설치 확인 창을 열 수 없습니다: " + e.getMessage());
+                    showToast(tr("설치 확인 창을 열 수 없습니다: ", "Cannot open the install dialog: ") + e.getMessage());
                 }
             }
         } else if (status == PackageInstaller.STATUS_SUCCESS) {
-            showToast("KThermo 업데이트가 성공적으로 완료되었습니다!");
+            showToast(tr("KThermo 업데이트가 완료되었습니다", "KThermo was updated"));
         } else if (status == PackageInstaller.STATUS_FAILURE_CONFLICT
                 || status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE) {
-            showToast("서명이 다른 구버전(v0.9.2 이하)이 설치되어 있어 덮어쓸 수 없습니다. 기존 앱을 1회 삭제 후 다시 설치해 주세요.");
+            showToast(tr("서명이 다른 구버전(v0.9.2 이하)이 설치되어 있어 덮어쓸 수 없습니다. 기존 앱을 1회 삭제 후 다시 설치해 주세요.",
+                    "The installed version has a different signature (v0.9.2 or older). Uninstall it once, then install again."));
         } else if (status != PackageInstaller.STATUS_FAILURE_ABORTED) {
-            showToast("업데이트 설치 실패 (코드 " + status + "): " + (msg != null ? msg : "알 수 없는 오류"));
+            showToast(tr("업데이트 설치 실패", "Update failed") + " (" + status + "): "
+                    + (msg != null ? msg : tr("알 수 없는 오류", "unknown error")));
         }
     }
 
@@ -200,7 +230,11 @@ public class KThermoActivity extends NativeActivity {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("*/*");
-            startActivityForResult(intent, REQ_OPEN_MESH);
+            try {
+                startActivityForResult(intent, REQ_OPEN_MESH);
+            } catch (ActivityNotFoundException e) {
+                showToast(tr("이 기기에는 파일 선택 앱이 없습니다.", "This device has no file picker."));
+            }
         });
     }
 
@@ -239,7 +273,7 @@ public class KThermoActivity extends NativeActivity {
     }
 
     /**
-     * Downloads a signed KThermo release APK over HTTPS, verifies SHA-256 (when provided),
+     * Downloads a signed KThermo release APK over HTTPS, verifies its SHA-256 (required),
      * and launches Android's native PackageInstaller in-place update session so an existing
      * installation is upgraded directly while preserving user data.
      *
@@ -247,13 +281,17 @@ public class KThermoActivity extends NativeActivity {
      */
     public String downloadAndInstallApk(String apkUrl, String expectedSha256) {
         if (apkUrl == null || apkUrl.trim().isEmpty()) {
-            return "APK 다운로드 URL이 비어 있습니다.";
+            return tr("APK 다운로드 URL이 비어 있습니다.", "The APK download URL is empty.");
+        }
+        if (expectedSha256 == null || !expectedSha256.trim().matches("[0-9a-fA-F]{64}")) {
+            return tr("SHA-256 체크섬이 없어 설치하지 않습니다.", "Not installed: the SHA-256 checksum is missing.");
         }
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
             pendingApkUrl = apkUrl;
             pendingApkSha256 = expectedSha256;
             waitingForInstallPermission = true;
-            showToast("앱 내 바로 업데이트를 위해 '이 출처 허용'을 켜 주세요. 허용 후 자동으로 설치가 이어집니다.");
+            showToast(tr("앱 내 바로 업데이트를 위해 '이 출처 허용'을 켜 주세요. 허용 후 자동으로 설치가 이어집니다.",
+                    "Turn on 'Allow from this source' to update; the installation then continues."));
             runOnUiThread(() -> {
                 try {
                     Intent perm = new Intent(
@@ -269,6 +307,8 @@ public class KThermoActivity extends NativeActivity {
 
         File apkFile = new File(getCacheDir(), "kthermo-update.apk");
         HttpURLConnection conn = null;
+        PackageInstaller pi = getPackageManager().getPackageInstaller();
+        int openSessionId = -1;
         try {
             // Follow redirects manually (GitHub Releases redirects across hosts to CDN)
             String currentUrl = apkUrl;
@@ -277,7 +317,11 @@ public class KThermoActivity extends NativeActivity {
                 if (conn != null) {
                     conn.disconnect();
                 }
-                conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                URL url = new URL(currentUrl);
+                if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                    return tr("안전하지 않은 다운로드 주소입니다: ", "Refused an insecure download address: ") + url.getHost();
+                }
+                conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(20000);
                 conn.setReadTimeout(60000);
@@ -291,13 +335,13 @@ public class KThermoActivity extends NativeActivity {
                         || code == 308) {
                     String loc = conn.getHeaderField("Location");
                     if (loc == null || ++redirects > 8) {
-                        return "다운로드 리다이렉트 오류 (HTTP " + code + ")";
+                        return tr("다운로드 리다이렉트 오류", "Download redirect error") + " (HTTP " + code + ")";
                     }
                     currentUrl = new URL(new URL(currentUrl), loc).toString();
                     continue;
                 }
                 if (code < 200 || code >= 300) {
-                    return "APK 다운로드 실패 (HTTP " + code + ")";
+                    return tr("APK 다운로드 실패", "APK download failed") + " (HTTP " + code + ")";
                 }
                 break;
             }
@@ -314,26 +358,20 @@ public class KThermoActivity extends NativeActivity {
                 out.flush();
             }
 
-            if (expectedSha256 != null && expectedSha256.trim().length() == 64) {
-                byte[] digest = md.digest();
-                StringBuilder hex = new StringBuilder(64);
-                for (byte b : digest) {
-                    hex.append(String.format("%02x", b & 0xff));
-                }
-                String actual = hex.toString();
-                if (!actual.equalsIgnoreCase(expectedSha256.trim())) {
-                    //noinspection ResultOfMethodCallIgnored
-                    apkFile.delete();
-                    return "APK SHA-256 무결성 검증 불일치 (다운로드 파일이 손상되었습니다)";
-                }
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : md.digest()) {
+                hex.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+            }
+            if (!hex.toString().equalsIgnoreCase(expectedSha256.trim())) {
+                return tr("APK SHA-256 무결성 검증 불일치 (다운로드 파일이 손상되었습니다)",
+                        "APK SHA-256 mismatch (the download is damaged)");
             }
 
             long apkLen = apkFile.length();
             if (apkLen < 1024 * 1024) {
-                return "다운로드된 APK 크기가 비정상적입니다 (" + apkLen + " B)";
+                return tr("다운로드된 APK 크기가 비정상적입니다", "Unexpected APK size") + " (" + apkLen + " B)";
             }
 
-            PackageInstaller pi = getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams params =
                     new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
             params.setAppPackageName(getPackageName());
@@ -343,6 +381,7 @@ public class KThermoActivity extends NativeActivity {
             }
 
             int sessionId = pi.createSession(params);
+            openSessionId = sessionId;
             try (PackageInstaller.Session session = pi.openSession(sessionId)) {
                 try (InputStream in = new FileInputStream(apkFile);
                      OutputStream out = session.openWrite("kthermo_base.apk", 0, apkLen)) {
@@ -356,6 +395,11 @@ public class KThermoActivity extends NativeActivity {
 
                 Intent callbackIntent = new Intent(this, KThermoActivity.class);
                 callbackIntent.setAction(ACTION_INSTALL_RESULT);
+                byte[] rnd = new byte[24];
+                new SecureRandom().nextBytes(rnd);
+                String token = Base64.encodeToString(rnd, Base64.NO_WRAP);
+                getSharedPreferences(PREFS_UPDATER, MODE_PRIVATE).edit().putString(KEY_TOKEN, token).commit();
+                callbackIntent.putExtra(KEY_TOKEN, token);
                 int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= 31) {
                     piFlags |= PendingIntent.FLAG_MUTABLE;
@@ -366,31 +410,37 @@ public class KThermoActivity extends NativeActivity {
                         callbackIntent,
                         piFlags);
                 session.commit(pendingIntent.getIntentSender());
+                openSessionId = -1;
             }
             return "";
         } catch (Exception e) {
-            return "Android 인플레이스 업데이트 실패: " + e.getMessage();
+            return tr("Android 인플레이스 업데이트 실패: ", "Android in-place update failed: ") + e.getMessage();
         } finally {
+            if (openSessionId != -1) {
+                // Uncommitted sessions keep their staged copy of the APK until abandoned.
+                try {
+                    pi.abandonSession(openSessionId);
+                } catch (Exception ignored) {
+                }
+            }
+            //noinspection ResultOfMethodCallIgnored
+            apkFile.delete();
             if (conn != null) {
                 conn.disconnect();
             }
         }
     }
 
-    public boolean openUrl(String urlStr) {
-        try {
-            runOnUiThread(() -> {
-                try {
-                    Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(urlStr));
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(intent);
-                } catch (Exception ignored) {
-                }
-            });
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
+    public void openUrl(String urlStr) {
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(urlStr));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (Exception e) {
+                showToast(tr("브라우저를 열 수 없습니다.", "Cannot open the browser."));
+            }
+        });
     }
 
     @Override
@@ -399,12 +449,27 @@ public class KThermoActivity extends NativeActivity {
         if (requestCode == REQ_OPEN_MESH && resultCode == Activity.RESULT_OK && data != null) {
             Uri uri = data.getData();
             if (uri != null) {
-                String cached = copyUriToCache(uri);
-                if (cached != null) {
-                    nativeOnFilePicked(cached);
-                }
+                // Cloud providers download on read, which must not block the UI thread.
+                new Thread(() -> {
+                    String cached = copyUriToCache(uri);
+                    if (cached != null) {
+                        nativeOnFilePicked(cached);
+                    } else {
+                        showToast(tr("파일을 읽을 수 없습니다.", "Cannot read the file."));
+                    }
+                }, "kthermo-import").start();
             }
         }
+    }
+
+    /** Keeps letters of any script (the name becomes the model title) but nothing path-like. */
+    static String safeFileName(String display) {
+        String name = display.trim().replaceAll("[^\\p{L}\\p{N}._-]", "_");
+        if (name.startsWith(".")) {
+            name = "_" + name;
+        }
+        // File systems allow 255 bytes, i.e. at least 60 characters; keep the extension.
+        return name.length() > 60 ? name.substring(name.length() - 60) : name;
     }
 
     private String copyUriToCache(Uri uri) {
@@ -415,13 +480,16 @@ public class KThermoActivity extends NativeActivity {
                 if (idx >= 0) {
                     String display = cursor.getString(idx);
                     if (display != null && !display.trim().isEmpty()) {
-                        name = display.replaceAll("[^a-zA-Z0-9._-]", "_");
+                        name = safeFileName(display);
                     }
                 }
             }
         } catch (Exception ignored) {
         }
-        File outFile = new File(getCacheDir(), name);
+        File dir = new File(getCacheDir(), "imported");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        File outFile = new File(dir, name);
         try (InputStream in = getContentResolver().openInputStream(uri);
              FileOutputStream out = new FileOutputStream(outFile)) {
             if (in == null) {

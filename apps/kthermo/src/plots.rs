@@ -10,7 +10,9 @@ use kthermo_core::cycles::{CycleResult, CycleSweepResult};
 use kthermo_core::doe::DoeMatrixResult;
 use kthermo_core::fluids::FluidState;
 use kthermo_core::jedec::JedecThermalMetrics;
-use kthermo_core::psychrometrics::{psychro_rh_curve, HvacCoilResult};
+use kthermo_core::psychrometrics::{
+    psychro_from_tdb_rh, psychro_rh_curve, HvacCoilResult, COMFORT_RH, COMFORT_T_C, COMFORT_W_MAX,
+};
 use kthermo_core::solver3d::{AuditVerdict, LineProfilePoint, TransientStepRecord};
 use kthermo_core::ColormapKind;
 
@@ -71,6 +73,39 @@ impl DiagramKind {
             ),
         }
     }
+}
+
+/// Pressure tick in the unit of the axis title (kPa), with enough digits to tell ticks apart.
+fn kpa_tick(p_kpa: f64) -> String {
+    match p_kpa {
+        p if p >= 100.0 => format!("{p:.0}"),
+        p if p >= 1.0 => format!("{p:.1}"),
+        p => format!("{p:.2}"),
+    }
+}
+
+/// Comfort zone corners `(°C, g/kg)` with the limits of `PsychroState::in_ashrae55_comfort`.
+fn comfort_zone(p_total_pa: f64) -> Vec<(f64, f64)> {
+    let w_cap = COMFORT_W_MAX * 1e3;
+    let ((t0, t1), (rh0, rh1)) = (COMFORT_T_C, COMFORT_RH);
+    let w = |tc: f64, rh: f64| psychro_from_tdb_rh(tc + 273.15, rh, p_total_pa).w_g_per_kg();
+    // Dry-bulb temperature at which the upper humidity line reaches the humidity cap.
+    let (mut lo, mut hi) = (t0, t1);
+    for _ in 0..30 {
+        let mid = 0.5 * (lo + hi);
+        if w(mid, rh1) < w_cap {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    vec![
+        (t0, w(t0, rh0)),
+        (t1, w(t1, rh0)),
+        (t1, w(t1, rh1).min(w_cap)),
+        (lo, w(lo, rh1).min(w_cap)),
+        (t0, w(t0, rh1).min(w_cap)),
+    ]
 }
 
 pub fn draw_cycle_diagram(ui: &mut Ui, cycle: &CycleResult, kind: DiagramKind, lang: Lang) {
@@ -184,12 +219,7 @@ pub fn draw_cycle_diagram(ui: &mut Ui, cycle: &CycleResult, kind: DiagramKind, l
             grid_stroke,
         );
         let y_txt = if matches!(kind, DiagramKind::Ph | DiagramKind::Pv) {
-            let p_kpa = 10_f64.powf(yv);
-            if p_kpa >= 1000.0 {
-                format!("{:.1}M", p_kpa * 1e-3)
-            } else {
-                format!("{p_kpa:.0}")
-            }
+            kpa_tick(10_f64.powf(yv))
         } else {
             format!("{yv:.0}")
         };
@@ -436,6 +466,12 @@ pub fn draw_transient_curve(ui: &mut Ui, frames: &[TransientStepRecord], lang: L
     );
 }
 
+/// Colour scale label; decimals only while they fit in front of the bar.
+fn colorbar_tick(val: f32, max_val: f32, unit: &str) -> String {
+    let digits = if max_val.abs() >= 1e4 { 0 } else { 1 };
+    format!("{val:.digits$}{unit}")
+}
+
 /// Draws a vertical scientific colorbar legend on top of the 3D viewport.
 pub fn draw_colorbar_overlay(
     painter: &egui::Painter,
@@ -449,9 +485,12 @@ pub fn draw_colorbar_overlay(
     let bar_h = (viewport_rect.height() * 0.48).clamp(110.0, 240.0);
     let right = viewport_rect.right() - 18.0;
     let top = viewport_rect.top() + 48.0;
+    // A long unit does not fit behind every tick and is written once below the bar.
+    let long_unit = unit.chars().count() > 3;
+    let foot = if long_unit { 26.0 } else { 14.0 };
     let panel = Rect::from_min_max(
         Pos2::new(right - 78.0, top - 14.0),
-        Pos2::new(right + 6.0, top + bar_h + 14.0),
+        Pos2::new(right + 6.0, top + bar_h + foot),
     );
     painter.rect_filled(panel, 7.0, Color32::from_rgba_unmultiplied(12, 16, 24, 210));
 
@@ -485,9 +524,18 @@ pub fn draw_colorbar_overlay(
         painter.text(
             Pos2::new(bar.left() - 6.0, y),
             Align2::RIGHT_CENTER,
-            format!("{val:.1}{unit}"),
+            colorbar_tick(val, max_val, if long_unit { "" } else { unit }),
             FontId::monospace(10.8),
             Color32::from_rgb(232, 238, 248),
+        );
+    }
+    if long_unit {
+        painter.text(
+            Pos2::new(panel.right() - 8.0, panel.bottom() - 4.0),
+            Align2::RIGHT_BOTTOM,
+            unit,
+            FontId::monospace(10.0),
+            Color32::from_rgb(160, 172, 192),
         );
     }
 }
@@ -658,10 +706,18 @@ pub fn draw_psychrometric_chart(ui: &mut Ui, coil: &HvacCoilResult, lang: Lang) 
         Pos2::new(rect.right() - 22.0, rect.bottom() - 34.0),
     );
 
-    let t_min = 0.0_f64;
-    let t_max = 46.0_f64;
+    // Widen the chart for air outside the usual range; clamping would draw it at a wrong state.
+    let states = [&coil.inlet, &coil.outlet, &coil.coil_adp];
+    let t_of = |f: fn(f64, f64) -> f64, start: f64, margin: f64| {
+        states.iter().map(|s| s.t_db_c() + margin).fold(start, f)
+    };
+    let t_min = (t_of(f64::min, 0.0, -1.0) / 5.0).floor() * 5.0;
+    let t_max = t_of(f64::max, 46.0, 1.0);
     let w_min = 0.0_f64;
-    let w_max = 32.0_f64; // g/kg_da
+    let w_max = states
+        .iter()
+        .map(|s| s.w_g_per_kg() + 1.0)
+        .fold(32.0, f64::max); // g/kg_da
     let map = |tc: f64, wg: f64| -> Pos2 {
         let fx = ((tc - t_min) / (t_max - t_min)).clamp(0.0, 1.0) as f32;
         let fy = ((wg - w_min) / (w_max - w_min)).clamp(0.0, 1.0) as f32;
@@ -672,7 +728,7 @@ pub fn draw_psychrometric_chart(ui: &mut Ui, coil: &HvacCoilResult, lang: Lang) 
     };
 
     // Grid
-    for t_tick in (0..=45).step_by(5) {
+    for t_tick in (t_min as i32..=t_max as i32).step_by(5) {
         let x = map(t_tick as f64, 0.0).x;
         p.line_segment(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
@@ -686,8 +742,8 @@ pub fn draw_psychrometric_chart(ui: &mut Ui, coil: &HvacCoilResult, lang: Lang) 
             Color32::from_rgb(145, 160, 185),
         );
     }
-    for w_tick in (0..=30).step_by(5) {
-        let y = map(0.0, w_tick as f64).y;
+    for w_tick in (0..=w_max as i32).step_by(if w_max > 60.0 { 20 } else { 5 }) {
+        let y = map(t_min, w_tick as f64).y;
         p.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
             Stroke::new(1.0, Color32::from_rgb(24, 31, 44)),
@@ -701,13 +757,11 @@ pub fn draw_psychrometric_chart(ui: &mut Ui, coil: &HvacCoilResult, lang: Lang) 
         );
     }
 
-    // ASHRAE 55 Thermal Comfort Zone polygon (20..26.5°C, 30%..65% RH, W <= 12.5 g/kg)
-    let c_bl = map(20.0, 4.4);
-    let c_br = map(26.5, 6.5);
-    let c_tr = map(26.5, 12.5);
-    let c_tl = map(20.0, 9.5);
     p.add(egui::Shape::convex_polygon(
-        vec![c_bl, c_br, c_tr, c_tl],
+        comfort_zone(coil.inlet.p_total_pa)
+            .into_iter()
+            .map(|(tc, wg)| map(tc, wg))
+            .collect(),
         Color32::from_rgba_unmultiplied(52, 211, 153, 38),
         Stroke::new(1.0, Color32::from_rgba_unmultiplied(52, 211, 153, 130)),
     ));
@@ -1063,5 +1117,43 @@ pub fn draw_doe_comparison_chart(ui: &mut Ui, doe: &DoeMatrixResult, lang: Lang)
             FontId::monospace(8.8),
             Color32::from_rgb(230, 240, 252),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colorbar_ticks_fit_in_front_of_the_bar() {
+        assert_eq!(colorbar_tick(83.94, 83.94, "°C"), "83.9°C");
+        assert_eq!(colorbar_tick(2010.4, 2010.4, ""), "2010.4");
+        assert_eq!(colorbar_tick(1234567.8, 1234567.8, ""), "1234568");
+    }
+
+    #[test]
+    fn pressure_ticks_match_the_axis_unit() {
+        assert_eq!(kpa_tick(10_135.4), "10135");
+        assert_eq!(kpa_tick(4.25), "4.2");
+        assert_eq!(kpa_tick(0.61), "0.61");
+    }
+
+    #[test]
+    fn comfort_zone_has_the_limits_of_the_comfort_badge() {
+        for p in [101_325.0, 80_000.0] {
+            let zone = comfort_zone(p);
+            let n = zone.len() as f64;
+            let c = zone
+                .iter()
+                .fold((0.0, 0.0), |a, q| (a.0 + q.0 / n, a.1 + q.1 / n));
+            for (tc, wg) in zone {
+                for (k, inside) in [(0.97, true), (1.05, false)] {
+                    let (t, w) = (c.0 + k * (tc - c.0), c.1 + k * (wg - c.1));
+                    let st =
+                        kthermo_core::psychrometrics::psychro_from_tdb_w(t + 273.15, w * 1e-3, p);
+                    assert_eq!(st.in_ashrae55_comfort, inside, "{t} °C, {w} g/kg at {p} Pa");
+                }
+            }
+        }
     }
 }

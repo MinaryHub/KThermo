@@ -1,10 +1,11 @@
-//! Commercial-Grade 3D Solver Acceleration:
-//! - Boundary-Snapped Non-Uniform Stretched Cartesian Grid (`StretchedGrid3D`, Flotherm/Icepak style)
-//! - Symmetric Successive Over-Relaxation (SSOR-PCG) & Two-Level Algebraic Aggregation (AMG-PCG)
-//!   preconditioners for 3×–10× faster convergence on large SPD FVM thermal systems.
+//! Solver building blocks shared by the thermal, CFD and topology modules:
+//! - Boundary-snapped non-uniform Cartesian grid (`StretchedGrid3D`)
+//! - Preconditioned conjugate gradients (`Jacobi`, `SSOR`, or the multigrid of [`crate::multigrid`])
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+use crate::multigrid::{flexible_pcg, solve_amg_pcg, AmgPreconditioner, CsrView};
 
 /// 1D non-uniform grid axis defined by `n + 1` monotonically increasing face coordinates `[m]`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,6 +55,53 @@ impl StretchedAxis {
             centers,
             widths,
         }
+    }
+
+    /// Axis whose cell faces coincide with every body face in `intervals`, so a layer of any
+    /// thickness is represented exactly. Each gap between faces gets at least two cells and
+    /// enough of them to average `h_target`. If there are more than `max_gaps` gaps (large CAD assemblies),
+    /// the closest faces are merged first.
+    pub fn snapped(
+        lo: f32,
+        hi: f32,
+        intervals: &[(f32, f32)],
+        h_target: f32,
+        max_gaps: usize,
+    ) -> Self {
+        let hi = hi.max(lo + 1e-6);
+        // Below this distance two coordinates are the same face up to f32 round-off.
+        let eps = ((hi - lo) * 2e-6).max(lo.abs().max(hi.abs()) * 4.0 * f32::EPSILON);
+        let mut planes: Vec<f32> = intervals
+            .iter()
+            .flat_map(|&(a, b)| [a, b])
+            .filter(|p| p.is_finite() && *p > lo + eps && *p < hi - eps)
+            .collect();
+        planes.sort_by(f32::total_cmp);
+        planes.dedup_by(|next, prev| *next - *prev <= eps);
+        planes.insert(0, lo);
+        planes.push(hi);
+        while planes.len() > max_gaps.max(1) + 1 {
+            let i = (1..planes.len())
+                .min_by(|&a, &b| {
+                    (planes[a] - planes[a - 1]).total_cmp(&(planes[b] - planes[b - 1]))
+                })
+                .unwrap_or(1);
+            // Never drop the domain ends.
+            planes.remove(if i + 1 == planes.len() { i - 1 } else { i });
+        }
+        let mut faces = vec![lo];
+        for w in planes.windows(2) {
+            // Two cells even in thin layers, to resolve heat spreading inside them, and smaller
+            // cells next to body faces, where the gradients are steepest.
+            let n = ((w[1] - w[0]) / h_target.max(1e-9) - 1e-3).ceil().max(2.0) as usize;
+            for k in 1..n {
+                let t = k as f32 / n as f32;
+                let clustered = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
+                faces.push(w[0] + (w[1] - w[0]) * 0.5 * (t + clustered));
+            }
+            faces.push(w[1]);
+        }
+        Self::from_faces(faces)
     }
 
     pub fn len(&self) -> usize {
@@ -130,6 +178,41 @@ pub struct StretchedGrid3D {
 }
 
 impl StretchedGrid3D {
+    /// Boundary-snapped grid that [`crate::solver3d::solve_thermal_3d`] uses for `scene`.
+    pub fn for_scene(scene: &crate::mesh3d::ThermalScene3D) -> Self {
+        /// Upper bound on the cell count, to keep memory use predictable.
+        const MAX_CELLS: usize = 4_000_000;
+        let (lo, hi) = scene.bounds();
+        let span: [f32; 3] = std::array::from_fn(|a| (hi[a] - lo[a]).max(1e-4));
+        let max_span = span[0].max(span[1]).max(span[2]);
+        let bounds: Vec<_> = scene.bodies.iter().map(|b| b.mesh.bounds()).collect();
+        let mut n = scene.grid_resolution.clamp(14, 104);
+        loop {
+            let axis = |a: usize| {
+                let cells = (span[a] / max_span * n as f32).round().max(8.0);
+                let intervals: Vec<(f32, f32)> =
+                    bounds.iter().map(|(mn, mx)| (mn[a], mx[a])).collect();
+                StretchedAxis::snapped(
+                    lo[a],
+                    lo[a] + span[a],
+                    &intervals,
+                    span[a] / cells,
+                    2 * n.max(24),
+                )
+            };
+            let grid = Self {
+                x: axis(0),
+                y: axis(1),
+                z: axis(2),
+            };
+            let cells: usize = grid.dims().iter().product();
+            if cells <= MAX_CELLS || n <= 14 {
+                return grid;
+            }
+            n = (n * 9 / 10).max(14);
+        }
+    }
+
     /// Constructs a boundary-snapped non-uniform grid from body AABBs and a target cell budget
     /// `target_n = [nx_target, ny_target, nz_target]`.
     /// Every body boundary face is snapped cleanly so thin layers (TIM, TBC, PCB) receive
@@ -262,7 +345,7 @@ pub enum LinearPreconditioner {
     Jacobi,
     /// Symmetric Successive Over-Relaxation (`SSOR`, `omega = 1.25`) — 3×–6× fewer iterations.
     Ssor,
-    /// Two-Level Algebraic Aggregation Multigrid + SSOR smoother (`AMG-PCG`) — 5×–12× fewer iterations.
+    /// Algebraic multigrid ([`crate::multigrid`]) — iteration count nearly independent of grid size.
     #[default]
     AmgSsor,
 }
@@ -318,8 +401,8 @@ impl<'a> CsrMatrixRef<'a> {
             z[i] = omega * sum / d;
         }
         // Diagonal scaling: D * y
-        for i in 0..n {
-            z[i] *= self.diag[i];
+        for (zi, d) in z.iter_mut().zip(self.diag) {
+            *zi *= d;
         }
         // Backward sweep: (D/w + U) z = D * y
         for i in (0..n).rev() {
@@ -332,148 +415,6 @@ impl<'a> CsrMatrixRef<'a> {
             }
             let d = self.diag[i].max(1e-30);
             z[i] = omega * sum / d;
-        }
-    }
-}
-
-/// Two-level Algebraic Aggregation Coarse-Grid Operator (`P^T A P`) built directly from CSR graph.
-struct CoarseLevel {
-    n_coarse: usize,
-    agg_of: Vec<usize>,
-    row_ptr: Vec<usize>,
-    col_idx: Vec<usize>,
-    values: Vec<f64>,
-    diag: Vec<f64>,
-}
-
-impl CoarseLevel {
-    fn build(a: &CsrMatrixRef<'_>) -> Option<Self> {
-        let n = a.n;
-        if n < 64 {
-            return None;
-        }
-        // Greedy strong-connection aggregation (size ~6-8 fine DOFs per coarse aggregate)
-        let mut agg_of = vec![usize::MAX; n];
-        let mut n_coarse = 0usize;
-        for i in 0..n {
-            if agg_of[i] != usize::MAX {
-                continue;
-            }
-            let cid = n_coarse;
-            n_coarse += 1;
-            agg_of[i] = cid;
-            let mut count = 1usize;
-            for &j in &a.col_idx[a.row_ptr[i]..a.row_ptr[i + 1]] {
-                if j != i && agg_of[j] == usize::MAX && count < 8 {
-                    agg_of[j] = cid;
-                    count += 1;
-                }
-            }
-        }
-        if n_coarse == 0 || n_coarse >= (n * 3) / 4 {
-            return None;
-        }
-
-        // Assemble Galerkin coarse matrix A_c = P^T A P (piecewise-constant prolongation P)
-        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_coarse];
-        for i in 0..n {
-            let ci = agg_of[i];
-            for p in a.row_ptr[i]..a.row_ptr[i + 1] {
-                let cj = agg_of[a.col_idx[p]];
-                let v = a.values[p];
-                let row = &mut rows[ci];
-                if let Some(entry) = row.iter_mut().find(|(col, _)| *col == cj) {
-                    entry.1 += v;
-                } else {
-                    row.push((cj, v));
-                }
-            }
-        }
-
-        let mut row_ptr = Vec::with_capacity(n_coarse + 1);
-        let mut col_idx = Vec::new();
-        let mut values = Vec::new();
-        let mut diag = vec![1.0; n_coarse];
-        row_ptr.push(0);
-        for (ci, row) in rows.into_iter().enumerate() {
-            let mut r = row;
-            r.sort_by_key(|&(c, _)| c);
-            for (cj, v) in r {
-                if cj == ci {
-                    diag[ci] = v.max(1e-30);
-                }
-                col_idx.push(cj);
-                values.push(v);
-            }
-            row_ptr.push(col_idx.len());
-        }
-
-        Some(Self {
-            n_coarse,
-            agg_of,
-            row_ptr,
-            col_idx,
-            values,
-            diag,
-        })
-    }
-
-    /// Symmetric two-level V-cycle preconditioner:
-    /// 1) Pre-smooth SSOR on fine grid -> 2) Restrict residual -> 3) Coarse SSOR solve ->
-    /// 4) Prolongate correction -> 5) Post-smooth SSOR on fine grid.
-    fn apply_vcycle(&self, a: &CsrMatrixRef<'_>, r: &[f64], z: &mut [f64], r_fine_tmp: &mut [f64]) {
-        let n = a.n;
-        // Step 1: Fine SSOR pre-sweep
-        a.apply_ssor(r, z, 1.20);
-
-        // Step 2: Residual after pre-smooth: r_fine_tmp = r - A z
-        a.matvec(z, r_fine_tmp);
-        for i in 0..n {
-            r_fine_tmp[i] = r[i] - r_fine_tmp[i];
-        }
-
-        // Step 3: Restrict to coarse grid (r_c = P^T r_fine_tmp)
-        let mut rc = vec![0.0_f64; self.n_coarse];
-        for i in 0..n {
-            rc[self.agg_of[i]] += r_fine_tmp[i];
-        }
-
-        // Step 4: Approximate coarse solve via 6 symmetric Gauss-Seidel sweeps on A_c
-        let ac = CsrMatrixRef {
-            n: self.n_coarse,
-            row_ptr: &self.row_ptr,
-            col_idx: &self.col_idx,
-            values: &self.values,
-            diag: &self.diag,
-        };
-        let mut ec = vec![0.0_f64; self.n_coarse];
-        let mut c_res = vec![0.0_f64; self.n_coarse];
-        let mut c_step = vec![0.0_f64; self.n_coarse];
-        for _ in 0..6 {
-            ac.matvec(&ec, &mut c_res);
-            for ci in 0..self.n_coarse {
-                c_res[ci] = rc[ci] - c_res[ci];
-            }
-            ac.apply_ssor(&c_res, &mut c_step, 1.25);
-            for ci in 0..self.n_coarse {
-                ec[ci] += c_step[ci];
-            }
-        }
-
-        // Step 5: Prolongate coarse correction z += P e_c
-        for i in 0..n {
-            z[i] += ec[self.agg_of[i]];
-        }
-
-        // Step 6: Symmetric fine SSOR post-correction on remaining residual
-        a.matvec(z, r_fine_tmp);
-        for i in 0..n {
-            r_fine_tmp[i] = r[i] - r_fine_tmp[i];
-        }
-        let mut post = vec![0.0_f64; n];
-        a.apply_ssor(r_fine_tmp, &mut post, 1.20);
-        for i in 0..n {
-            z[i] += post[i];
         }
     }
 }
@@ -493,81 +434,28 @@ pub fn solve_spd_pcg(
         return (0, 0.0);
     }
 
-    let coarse = if precond == LinearPreconditioner::AmgSsor {
-        CoarseLevel::build(a)
-    } else {
-        None
+    let col_idx: Vec<u32> = a.col_idx.iter().map(|&j| j as u32).collect();
+    let view = CsrView {
+        row_ptr: &a.row_ptr[..=n],
+        col_idx: &col_idx,
+        values: a.values,
     };
-
-    let mut r = vec![0.0; n];
-    let mut z = vec![0.0; n];
-    let mut p = vec![0.0; n];
-    let mut ap = vec![0.0; n];
-    let mut scratch = vec![0.0; n];
-
-    a.matvec(x, &mut ap);
-    for i in 0..n {
-        r[i] = b[i] - ap[i];
-    }
-
-    let b_norm = b.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-18);
-    let mut r_norm = r.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if r_norm / b_norm <= tol {
-        return (0, r_norm / b_norm);
-    }
-
-    let apply_precond = |r_in: &[f64], z_out: &mut [f64], tmp: &mut [f64]| match precond {
-        LinearPreconditioner::Jacobi => {
-            for i in 0..n {
-                z_out[i] = r_in[i] / a.diag[i].max(1e-30);
+    let (b, x) = (&b[..n], &mut x[..n]);
+    let out = match precond {
+        LinearPreconditioner::Jacobi => flexible_pcg(view, b, x, tol, max_iter, None, |r, z| {
+            for ((zi, ri), d) in z.iter_mut().zip(r).zip(a.diag) {
+                *zi = ri / d.max(1e-30);
             }
-        }
-        LinearPreconditioner::Ssor => {
-            a.apply_ssor(r_in, z_out, 1.28);
-        }
+        }),
+        LinearPreconditioner::Ssor => flexible_pcg(view, b, x, tol, max_iter, None, |r, z| {
+            a.apply_ssor(r, z, 1.28);
+        }),
         LinearPreconditioner::AmgSsor => {
-            if let Some(ref c) = coarse {
-                c.apply_vcycle(a, r_in, z_out, tmp);
-            } else {
-                a.apply_ssor(r_in, z_out, 1.28);
-            }
+            let mut pre = AmgPreconditioner::new(view);
+            solve_amg_pcg(&mut pre, view, b, x, tol, max_iter, None)
         }
     };
-
-    apply_precond(&r, &mut z, &mut scratch);
-    p.copy_from_slice(&z);
-    let mut rz: f64 = r.iter().zip(&z).map(|(ri, zi)| ri * zi).sum();
-
-    let mut iters = 0usize;
-    for iter in 1..=max_iter {
-        iters = iter;
-        a.matvec(&p, &mut ap);
-        let pap: f64 = p.iter().zip(&ap).map(|(pi, api)| pi * api).sum();
-        if pap.abs() < 1e-30 || !pap.is_finite() {
-            break;
-        }
-        let alpha = rz / pap;
-        for i in 0..n {
-            x[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-        }
-        r_norm = r.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if r_norm / b_norm <= tol {
-            break;
-        }
-        apply_precond(&r, &mut z, &mut scratch);
-        let rz_new: f64 = r.iter().zip(&z).map(|(ri, zi)| ri * zi).sum();
-        if rz.abs() < 1e-30 {
-            break;
-        }
-        let beta = (rz_new / rz).clamp(0.0, 1e6);
-        for i in 0..n {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz = rz_new;
-    }
-
-    (iters, r_norm / b_norm)
+    (out.iterations, out.rel_residual)
 }
 
 #[cfg(test)]

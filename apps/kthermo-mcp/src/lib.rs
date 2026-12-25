@@ -7,9 +7,14 @@
 //! 2. **Headless Solver Mode**: Even when `KThermo` GUI is closed, executes every thermodynamic EOS, cycle,
 //!    heat-exchanger, 3D FEA/FVM solver, `.glb` thermal mesh export, and live `Kreate` bridge tool directly in-process!
 
+use std::io::{BufRead, Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
+
+mod args;
 
 use kthermo_core::benchmarks::{export_vv_certificate_html, run_vv_benchmarks};
 use kthermo_core::cfd3d::{solve_cfd_3d_navier_stokes, Cfd3DConfig};
@@ -61,11 +66,11 @@ use kthermo_core::topology_opt::{run_thermal_topology_opt, TopologyOptConfig};
 use kthermo_core::ColormapKind;
 use kthermo_kreate::bridge_client::infer_material_from_name;
 use kthermo_kreate::bridge_client::{
-    capture_kreate_viewport, contacts_to_thermal_interfaces, detect_kreate_contacts,
-    discover_kreate, pull_bodies_from_kreate, push_battery_coldplate_to_kreate,
-    push_flow_overlay_to_kreate, push_heat_exchanger_to_kreate, push_heatsink_to_kreate,
-    push_hotspot_markers_to_kreate, push_thermal_colors_to_kreate, push_thermal_glb_to_kreate,
-    push_topology_to_kreate,
+    capture_kreate_viewport, contacts_to_thermal_interfaces, discover_kreate,
+    pull_bodies_from_kreate, push_battery_coldplate_to_kreate, push_flow_overlay_to_kreate,
+    push_heat_exchanger_to_kreate, push_heatsink_to_kreate, push_hotspot_markers_to_kreate,
+    push_thermal_colors_to_kreate, push_thermal_glb_to_kreate, push_topology_to_kreate,
+    scan_kreate_contacts,
 };
 use kthermo_kreate::local_bridge::try_call_live_kthermo_gui;
 use kthermo_kreate::native_io::{is_kreate_native_extension, load_kreate_or_cad_file};
@@ -79,18 +84,38 @@ Use `fluid_state` for real-fluid properties, `solve_cycle` & `parametric_cycle_s
 `solve_3d_thermal`, `run_cfd_3d_navier_stokes`, `run_s2s_radiation`, `run_battery_thermal_runaway`, \
 `run_pareto_optimization`, `run_monte_carlo_uq`, `run_topology_optimization`, and `export_cae_artifacts` (VTK/FMI 2.0/PDF).";
 
+/// Longest JSON-RPC line read from the client. Requests carry paths and numbers, never file data.
+const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn preset_schema(default: &str) -> Value {
+    let names = ThermalPreset3D::ALL.map(|p| format!("{p:?}"));
+    json!({ "type": "string", "enum": names, "default": default })
+}
+
+fn cycle_names() -> Value {
+    json!(CycleKind::ALL.map(|k| format!("{k:?}")))
+}
+
+/// Inlet air speed of `run_cfd_3d_navier_stokes` when none is given [m/s].
+const DEFAULT_CFD_INLET_M_S: f64 = 1.8;
+const OWN_GRID: &str = "Cells along the longest side. Omit to use the model's own resolution";
+
 pub fn tools() -> Value {
-    json!([
+    let heatsink = HeatsinkParams::default();
+    let battery = BatteryRunawayConfig::default();
+    let pareto = ParetoOptConfig::default();
+    let uq = MonteCarloUqConfig::default();
+    let mut list = json!([
         {
             "name": "fluid_state",
-            "description": "Evaluates real-fluid thermodynamic and transport properties (Peng-Robinson + IAPWS/Wagner saturation dome) for Water, Air, R134a, R410A, R1234yf, CO2, Ammonia, Nitrogen, Hydrogen, or Methane. Supported flash pairs: PT (p_pa + t_k), PH (p_pa + h_j_kg), PS (p_pa + s_j_kg_k), PX (p_pa + quality), TX (t_k + quality).",
+            "description": "Evaluates real-fluid thermodynamic and transport properties from reference Helmholtz equations of state (IAPWS-95 for water, Span-Wagner for CO2, ...) for Water, Air, R134a, R410A, R1234yf, CO2, Ammonia, Nitrogen, Hydrogen, or Methane. Supported flash pairs: PT (p_pa + t_k), PH (p_pa + h_j_kg), PS (p_pa + s_j_kg_k), PX (p_pa + quality), TX (t_k + quality).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "fluid": { "type": "string", "description": "Water, Air, R134a, R410A, R1234yf, CO2, Ammonia, Nitrogen, Hydrogen, Methane" },
                     "pair": { "type": "string", "enum": ["PT", "PH", "PS", "PX", "TX"], "default": "PT" },
-                    "p_pa": { "type": "number", "description": "Pressure in Pascals [Pa]" },
-                    "t_k": { "type": "number", "description": "Temperature in Kelvin [K]" },
+                    "p_pa": { "type": "number", "minimum": 1.0, "description": "Pressure in Pascals [Pa]" },
+                    "t_k": { "type": "number", "minimum": 1.0, "description": "Temperature in Kelvin [K]" },
                     "h_j_kg": { "type": "number", "description": "Specific enthalpy [J/kg]" },
                     "s_j_kg_k": { "type": "number", "description": "Specific entropy [J/(kg·K)]" },
                     "quality": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Vapor quality x (0..1)" }
@@ -106,11 +131,11 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "fluid": { "type": "string", "default": "Air" },
-                    "p_pa": { "type": "number", "default": 101325.0 },
-                    "t_bulk_k": { "type": "number", "default": 298.15 },
-                    "t_surface_k": { "type": "number", "default": 343.15 },
-                    "velocity_m_s": { "type": "number", "default": 2.5, "description": "0 for natural convection" },
-                    "char_length_m": { "type": "number", "default": 0.08 },
+                    "p_pa": { "type": "number", "minimum": 1.0, "default": 101325.0 },
+                    "t_bulk_k": { "type": "number", "minimum": 1.0, "default": 298.15 },
+                    "t_surface_k": { "type": "number", "minimum": 1.0, "default": 343.15 },
+                    "velocity_m_s": { "type": "number", "minimum": 0.0, "default": 2.5, "description": "0 for natural convection" },
+                    "char_length_m": { "type": "number", "minimum": 0.002, "default": 0.08 },
                     "internal_pipe": { "type": "boolean", "default": false }
                 }
             },
@@ -118,36 +143,37 @@ pub fn tools() -> Value {
         },
         {
             "name": "solve_cycle",
-            "description": "Solves a complete thermodynamic power or refrigeration/heat-pump cycle (Rankine, Brayton, CombinedCycle/CCGT, SupercriticalCo2/sCO2, OrganicRankine/ORC, VaporCompression, Otto, Diesel, Stirling) with real-fluid properties, 1st-law efficiency/COP, and 2nd-law component exergy destruction. Updates KThermo GUI live if running.",
+            "description": "Solves a complete thermodynamic power or refrigeration/heat-pump cycle (Rankine, Brayton, Turbojet, CombinedCycle/CCGT, SupercriticalCo2/sCO2, OrganicRankine/ORC, VaporCompression, Otto, Diesel, Stirling) with real-fluid properties, 1st-law efficiency/COP, and 2nd-law component exergy destruction. Updates KThermo GUI live if running.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["Rankine", "Brayton", "CombinedCycle", "SupercriticalCo2", "OrganicRankine", "VaporCompression", "Otto", "Diesel", "Stirling"] },
+                    "kind": { "type": "string", "enum": cycle_names() },
                     "fluid": { "type": "string", "description": "Optional override fluid (e.g. Water, Air, R134a, R410A, R1234yf, CO2, Hydrogen)" },
-                    "mass_flow_kg_s": { "type": "number" },
-                    "p_high_pa": { "type": "number" },
-                    "p_low_pa": { "type": "number" },
-                    "t_high_k": { "type": "number" },
-                    "t_low_k": { "type": "number" },
-                    "eta_turbine": { "type": "number" },
-                    "eta_compressor": { "type": "number" },
-                    "regenerator_effectiveness": { "type": "number" },
+                    "mass_flow_kg_s": { "type": "number", "minimum": 0.0001 },
+                    "p_high_pa": { "type": "number", "minimum": 1.0 },
+                    "p_low_pa": { "type": "number", "minimum": 1.0 },
+                    "t_high_k": { "type": "number", "minimum": 1.0 },
+                    "t_low_k": { "type": "number", "minimum": 1.0 },
+                    "eta_turbine": { "type": "number", "minimum": 0.2, "maximum": 1.0 },
+                    "eta_compressor": { "type": "number", "minimum": 0.2, "maximum": 1.0 },
+                    "regenerator_effectiveness": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "enable_reheat": { "type": "boolean" },
-                    "superheat_k": { "type": "number" },
-                    "subcooling_k": { "type": "number" },
-                    "compression_ratio": { "type": "number" },
-                    "cutoff_ratio": { "type": "number" }
+                    "superheat_k": { "type": "number", "minimum": 0.0 },
+                    "subcooling_k": { "type": "number", "minimum": 0.0 },
+                    "compression_ratio": { "type": "number", "minimum": 1.5, "maximum": 26.0 },
+                    "cutoff_ratio": { "type": "number", "minimum": 1.2 },
+                    "flight_mach": { "type": "number", "minimum": 0.0, "maximum": 2.5, "description": "Flight Mach number (Turbojet only)" }
                 },
                 "required": ["kind"]
             }
         },
         {
             "name": "parametric_cycle_sweep",
-            "description": "Runs a multi-point parametric sensitivity sweep on any of the 9 thermodynamic cycles across PressureRatio, PeakTemperature, TurbineEfficiency, or RegeneratorEffectiveness, returning efficiency, 2nd-law efficiency, COP, and net power curves.",
+            "description": "Runs a multi-point parametric sensitivity sweep on any of the 10 thermodynamic cycles across PressureRatio, PeakTemperature, TurbineEfficiency, or RegeneratorEffectiveness, returning efficiency, 2nd-law efficiency, COP, and net power curves.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["Rankine", "Brayton", "CombinedCycle", "SupercriticalCo2", "OrganicRankine", "VaporCompression", "Otto", "Diesel", "Stirling"], "default": "CombinedCycle" },
+                    "kind": { "type": "string", "enum": cycle_names(), "default": "CombinedCycle" },
                     "param": { "type": "string", "enum": ["PressureRatio", "PeakTemperature", "TurbineEfficiency", "RegeneratorEffectiveness"], "default": "PressureRatio" },
                     "n_steps": { "type": "integer", "minimum": 3, "maximum": 31, "default": 11 }
                 }
@@ -160,17 +186,17 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "t_db_c": { "type": "number", "default": 32.0, "description": "Dry-bulb temperature [°C]" },
-                    "rh_pct": { "type": "number", "description": "Relative humidity [%], 0..100 (default 60 if neither w_g_kg nor t_wb_c is given)" },
-                    "w_g_kg": { "type": "number", "description": "Optional humidity ratio W [g_water/kg_dry_air]" },
-                    "t_wb_c": { "type": "number", "description": "Optional wet-bulb temperature [°C]" },
-                    "p_total_pa": { "type": "number", "default": 101325.0 },
-                    "coil_surface_t_c": { "type": "number", "description": "Optional cooling/heating coil ADP temperature [°C] to evaluate HVAC coil duty" },
-                    "coil_bypass_factor": { "type": "number", "default": 0.15 },
-                    "air_flow_m3_s": { "type": "number", "default": 1.0 },
-                    "mix_t_db_c": { "type": "number", "description": "Optional second stream dry-bulb [°C] for adiabatic mixing" },
-                    "mix_rh_pct": { "type": "number", "description": "Optional second stream RH [%] for adiabatic mixing" },
-                    "mix_ratio_stream2": { "type": "number", "default": 0.25, "description": "Mass fraction of second stream (0..1)" }
+                    "t_db_c": { "type": "number", "minimum": -40.0, "maximum": 95.0, "default": 32.0, "description": "Dry-bulb temperature [°C]" },
+                    "rh_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0, "description": "Relative humidity [%], 0..100 (default 60 if neither w_g_kg nor t_wb_c is given)" },
+                    "w_g_kg": { "type": "number", "minimum": 0.0, "description": "Optional humidity ratio W [g_water/kg_dry_air]" },
+                    "t_wb_c": { "type": "number", "minimum": -40.0, "maximum": 95.0, "description": "Optional wet-bulb temperature [°C]" },
+                    "p_total_pa": { "type": "number", "minimum": 30000.0, "default": 101325.0 },
+                    "coil_surface_t_c": { "type": "number", "minimum": -40.0, "maximum": 95.0, "description": "Optional cooling/heating coil ADP temperature [°C] to evaluate HVAC coil duty" },
+                    "coil_bypass_factor": { "type": "number", "minimum": 0.02, "maximum": 0.95, "default": 0.15 },
+                    "air_flow_m3_s": { "type": "number", "minimum": 0.01, "default": 1.0 },
+                    "mix_t_db_c": { "type": "number", "minimum": -40.0, "maximum": 95.0, "description": "Optional second stream dry-bulb [°C] for adiabatic mixing" },
+                    "mix_rh_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0, "description": "Optional second stream RH [%] for adiabatic mixing" },
+                    "mix_ratio_stream2": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.25, "description": "Mass fraction of second stream (0..1)" }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -182,14 +208,14 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "arrangement": { "type": "string", "enum": ["CounterFlow", "ParallelFlow", "ShellAndTube1_2", "CrossFlowUnmixed"], "default": "CounterFlow" },
-                    "t_hot_in_k": { "type": "number", "default": 363.15 },
-                    "m_dot_hot_kg_s": { "type": "number", "default": 1.2 },
-                    "cp_hot_j_kg_k": { "type": "number", "default": 4184.0 },
-                    "t_cold_in_k": { "type": "number", "default": 293.15 },
-                    "m_dot_cold_kg_s": { "type": "number", "default": 1.5 },
-                    "cp_cold_j_kg_k": { "type": "number", "default": 4184.0 },
-                    "u_overall_w_m2_k": { "type": "number", "default": 850.0 },
-                    "area_m2": { "type": "number", "default": 8.5 }
+                    "t_hot_in_k": { "type": "number", "minimum": 1.0, "default": 363.15 },
+                    "m_dot_hot_kg_s": { "type": "number", "minimum": 1e-06, "default": 1.2 },
+                    "cp_hot_j_kg_k": { "type": "number", "minimum": 1.0, "default": 4184.0 },
+                    "t_cold_in_k": { "type": "number", "minimum": 1.0, "default": 293.15 },
+                    "m_dot_cold_kg_s": { "type": "number", "minimum": 1e-06, "default": 1.5 },
+                    "cp_cold_j_kg_k": { "type": "number", "minimum": 1.0, "default": 4184.0 },
+                    "u_overall_w_m2_k": { "type": "number", "minimum": 0.0, "default": 850.0 },
+                    "area_m2": { "type": "number", "minimum": 0.0, "default": 8.5 }
                 }
             }
         },
@@ -199,14 +225,14 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "base_width_m": { "type": "number", "default": 0.08 },
-                    "base_length_m": { "type": "number", "default": 0.08 },
-                    "base_thickness_m": { "type": "number", "default": 0.005 },
-                    "fin_height_m": { "type": "number", "default": 0.032 },
+                    "base_width_m": { "type": "number", "minimum": 0.002, "maximum": 2.0, "default": 0.08 },
+                    "base_length_m": { "type": "number", "minimum": 0.002, "maximum": 2.0, "default": 0.08 },
+                    "base_thickness_m": { "type": "number", "minimum": 0.0001, "maximum": 0.5, "default": 0.005 },
+                    "fin_height_m": { "type": "number", "minimum": 0.0005, "maximum": 1.0, "default": 0.032 },
                     "material": { "type": "string", "default": "Aluminum6063" },
-                    "heat_load_w": { "type": "number", "default": 65.0 },
-                    "t_ambient_k": { "type": "number", "default": 298.15 },
-                    "air_velocity_m_s": { "type": "number", "default": 2.5 }
+                    "heat_load_w": { "type": "number", "minimum": 0.0, "default": 65.0 },
+                    "t_ambient_k": { "type": "number", "minimum": 1.0, "default": 298.15 },
+                    "air_velocity_m_s": { "type": "number", "minimum": 0.0, "maximum": 100.0, "default": 2.5 }
                 }
             }
         },
@@ -216,11 +242,11 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "heat_load_w": { "type": "number", "default": 65.0 },
+                    "heat_load_w": { "type": "number", "minimum": 0.0, "default": 65.0 },
                     "target_max_temp_c": { "type": "number", "default": 75.0 },
-                    "max_pressure_drop_pa": { "type": "number", "description": "Optional CFD pressure drop ceiling [Pa]" },
+                    "max_pressure_drop_pa": { "type": "number", "minimum": 0.0, "description": "Optional CFD pressure drop ceiling [Pa]" },
                     "enable_cfd": { "type": "boolean", "default": true },
-                    "air_velocity_m_s": { "type": "number", "default": 2.8 },
+                    "air_velocity_m_s": { "type": "number", "minimum": 0.0, "maximum": 80.0, "default": heatsink.air_velocity_m_s },
                     "material": { "type": "string", "default": "Aluminum6063" },
                     "push_to_kreate": { "type": "boolean", "default": true }
                 }
@@ -232,20 +258,20 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"], "default": "CpuFinnedHeatsink" },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "mesh_path": { "type": "string", "description": "Optional path to .obj or .stl CAD file to solve instead of preset" },
                     "material": { "type": "string", "description": "Material name when solving mesh_path (e.g. Aluminum6063, CopperC10200, Stainless304)" },
-                    "heat_power_w": { "type": "number", "description": "Optional override total heat power [W]" },
-                    "t_ambient_k": { "type": "number", "description": "Ambient coolant temperature [K]" },
-                    "h_conv_w_m2_k": { "type": "number", "description": "Convective heat transfer coefficient [W/(m^2·K)]" },
+                    "heat_power_w": { "type": "number", "minimum": 0.0, "description": "Optional override total heat power [W]" },
+                    "t_ambient_k": { "type": "number", "minimum": 1.0, "description": "Ambient coolant temperature [K]" },
+                    "h_conv_w_m2_k": { "type": "number", "minimum": 0.0, "description": "Convective heat transfer coefficient [W/(m^2·K)]" },
                     "enable_radiation": { "type": "boolean", "default": true },
-                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 36 },
-                    "transient_duration_s": { "type": "number", "default": 0.0, "description": "0 for steady-state, >0 for transient Crank-Nicolson" },
-                    "transient_dt_s": { "type": "number", "default": 2.0 },
-                    "contact_resistance_m2_k_w": { "type": "number", "default": 0.0, "description": "Default inter-body contact thermal resistance R''_c [m^2·K/W] (e.g. 2.5e-5 for TIM)" },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "description": OWN_GRID },
+                    "transient_duration_s": { "type": "number", "minimum": 0.0, "default": 0.0, "description": "0 for steady-state, >0 for transient" },
+                    "transient_dt_s": { "type": "number", "minimum": 0.05, "default": 2.0 },
+                    "contact_resistance_m2_k_w": { "type": "number", "minimum": 0.0, "default": 0.0, "description": "Default inter-body contact thermal resistance R''_c [m^2·K/W] (e.g. 2.5e-5 for TIM)" },
                     "enable_cfd": { "type": "boolean", "default": false, "description": "Enable conjugate channel CFD velocity, developing h(x), fluid heating, and pressure drop" },
                     "cfd_fluid": { "type": "string", "default": "Air", "description": "Air or Water" },
-                    "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
+                    "cfd_velocity_m_s": { "type": "number", "minimum": 0.05, "maximum": 80.0, "default": 2.8 },
                     "cfd_axis": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY"], "default": "PosY" },
                     "cad_unit": {
                         "type": "string",
@@ -255,8 +281,18 @@ pub fn tools() -> Value {
                     },
                     "face_bcs": {
                         "type": "array",
-                        "description": "Optional per-face boundary conditions: [{side:'PosZ', kind:'HeatFlux'|'FixedTemp'|'Convection'|'Adiabatic', value:5000, body_name:'*'}]",
-                        "items": { "type": "object" }
+                        "description": "Optional per-face boundary conditions: [{side:'PosZ', kind:'HeatFlux'|'FixedTemp'|'Convection'|'Adiabatic', value:5000, body_name:'*'}]. `value` is q [W/m^2] for HeatFlux, T [K] for FixedTemp, h [W/(m^2·K)] for Convection",
+                        "maxItems": 256,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "side": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY", "PosZ", "NegZ"], "default": "PosZ" },
+                                "kind": { "type": "string", "enum": ["HeatFlux", "FixedTemp", "Convection", "Adiabatic"], "default": "HeatFlux" },
+                                "value": { "type": "number" },
+                                "t_amb_k": { "type": "number", "minimum": 1.0, "description": "Convection only: fluid temperature [K] (default: scene ambient)" },
+                                "body_name": { "type": "string", "description": "Body the patch applies to; '*' or omitted = every body" }
+                            }
+                        }
                     }
                 }
             }
@@ -269,12 +305,12 @@ pub fn tools() -> Value {
                 "properties": {
                     "only_selected": { "type": "boolean", "default": true },
                     "default_material": { "type": "string", "default": "Aluminum6063" },
-                    "heat_power_w": { "type": "number", "default": 50.0 },
-                    "t_ambient_k": { "type": "number", "default": 298.15 },
-                    "h_conv_w_m2_k": { "type": "number", "default": 20.0 },
-                    "grid_resolution": { "type": "integer", "default": 36 },
+                    "heat_power_w": { "type": "number", "minimum": 0.0, "description": "Total heat of all parts [W]. Without it the loads are guessed from the part names (die, chip, heater, cell ...)." },
+                    "t_ambient_k": { "type": "number", "minimum": 1.0, "default": 298.15 },
+                    "h_conv_w_m2_k": { "type": "number", "minimum": 0.0, "default": 20.0 },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 36 },
                     "detect_contacts": { "type": "boolean", "default": true },
-                    "contact_resistance_m2_k_w": { "type": "number", "default": 2.5e-5 },
+                    "contact_resistance_m2_k_w": { "type": "number", "minimum": 0.0, "default": 2.5e-5 },
                     "apply_colors_in_kreate": { "type": "boolean", "default": true }
                 }
             }
@@ -285,7 +321,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tolerance_m": { "type": "number", "default": 0.001 },
+                    "tolerance_m": { "type": "number", "minimum": 1e-05, "maximum": 0.1, "default": 0.001 },
                     "only_selected": { "type": "boolean", "default": false }
                 }
             },
@@ -298,15 +334,15 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "optimize_fins": { "type": "boolean", "default": true },
-                    "base_width_m": { "type": "number", "default": 0.08 },
-                    "base_length_m": { "type": "number", "default": 0.08 },
-                    "base_thickness_m": { "type": "number", "default": 0.005 },
-                    "fin_height_m": { "type": "number", "default": 0.032 },
-                    "fin_thickness_m": { "type": "number", "default": 0.0018 },
-                    "fin_count": { "type": "integer", "default": 11 },
+                    "base_width_m": { "type": "number", "minimum": 0.002, "maximum": 2.0, "default": 0.08 },
+                    "base_length_m": { "type": "number", "minimum": 0.002, "maximum": 2.0, "default": 0.08 },
+                    "base_thickness_m": { "type": "number", "minimum": 0.0001, "maximum": 0.5, "default": 0.005 },
+                    "fin_height_m": { "type": "number", "minimum": 0.0005, "maximum": 1.0, "default": 0.032 },
+                    "fin_thickness_m": { "type": "number", "minimum": 0.0004, "maximum": 0.1, "default": 0.0018 },
+                    "fin_count": { "type": "integer", "minimum": 2, "maximum": 200, "default": 11 },
                     "material": { "type": "string", "default": "Aluminum6063" },
-                    "heat_load_w": { "type": "number", "default": 65.0 },
-                    "air_velocity_m_s": { "type": "number", "default": 2.5 }
+                    "heat_load_w": { "type": "number", "minimum": 0.0, "default": 65.0 },
+                    "air_velocity_m_s": { "type": "number", "minimum": 0.0, "maximum": 100.0, "default": 2.5 }
                 }
             }
         },
@@ -318,9 +354,9 @@ pub fn tools() -> Value {
                 "properties": {
                     "rows": { "type": "integer", "minimum": 1, "maximum": 6, "default": 2 },
                     "cols": { "type": "integer", "minimum": 1, "maximum": 6, "default": 4 },
-                    "heat_per_cell_w": { "type": "number", "default": 10.0 },
-                    "hotspot_multiplier": { "type": "number", "default": 2.4 },
-                    "coolant_temp_c": { "type": "number", "default": 22.0 },
+                    "heat_per_cell_w": { "type": "number", "minimum": 0.5, "default": 10.0 },
+                    "hotspot_multiplier": { "type": "number", "minimum": 1.0, "maximum": 5.0, "default": 2.4 },
+                    "coolant_temp_c": { "type": "number", "minimum": -60.0, "maximum": 150.0, "default": 22.0 },
                     "push_to_kreate": { "type": "boolean", "default": true }
                 }
             }
@@ -331,10 +367,10 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "t_hot_in_k": { "type": "number", "default": 363.15 },
-                    "t_cold_in_k": { "type": "number", "default": 293.15 },
-                    "u_overall_w_m2_k": { "type": "number", "default": 850.0 },
-                    "area_m2": { "type": "number", "default": 8.5 }
+                    "t_hot_in_k": { "type": "number", "minimum": 1.0, "default": 363.15 },
+                    "t_cold_in_k": { "type": "number", "minimum": 1.0, "default": 293.15 },
+                    "u_overall_w_m2_k": { "type": "number", "minimum": 0.0, "default": 850.0 },
+                    "area_m2": { "type": "number", "minimum": 0.0, "default": 8.5 }
                 }
             }
         },
@@ -344,7 +380,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb", "JetEngineTurbineBlade", "SealedChargerAdapter", "HighPowerLedLamp", "LaptopHeatpipeCooler", "MotorDriverEnclosure"], "default": "CpuFinnedHeatsink" },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" },
                     "include_hotspot_pins": { "type": "boolean", "default": true }
                 }
@@ -356,8 +392,8 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "volume_fraction": { "type": "number", "default": 0.35, "description": "Target solid volume fraction (0.18..0.65)" },
-                    "iterations": { "type": "integer", "default": 14, "description": "SIMP optimization iterations (8..24)" },
+                    "volume_fraction": { "type": "number", "minimum": 0.18, "maximum": 0.65, "default": 0.35, "description": "Target solid volume fraction (0.18..0.65)" },
+                    "iterations": { "type": "integer", "minimum": 8, "maximum": 24, "default": 14, "description": "SIMP optimization iterations (8..24)" },
                     "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" }
                 }
             }
@@ -368,10 +404,10 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb", "JetEngineTurbineBlade", "SealedChargerAdapter", "HighPowerLedLamp", "LaptopHeatpipeCooler", "MotorDriverEnclosure"], "default": "CpuFinnedHeatsink" },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "include_cfd": { "type": "boolean", "default": true },
                     "include_flux": { "type": "boolean", "default": true },
-                    "inlet_velocity_m_s": { "type": "number", "default": 3.5 }
+                    "inlet_velocity_m_s": { "type": "number", "minimum": 0.1, "maximum": 40.0, "default": 3.5 }
                 }
             }
         },
@@ -384,7 +420,7 @@ pub fn tools() -> Value {
                     "path": { "type": "string", "description": "Optional absolute path to save the PNG" }
                 }
             },
-            "annotations": { "readOnlyHint": true }
+            "annotations": { "readOnlyHint": false }
         },
         {
             "name": "export_thermal_mesh",
@@ -393,7 +429,7 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "output_path": { "type": "string", "description": "Absolute output path ending in .glb or .obj" },
-                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"], "default": "CpuFinnedHeatsink" },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "colormap": { "type": "string", "enum": ["Ironbow", "Turbo", "Inferno", "Viridis", "Coolwarm"], "default": "Ironbow" }
                 },
                 "required": ["output_path"]
@@ -407,11 +443,11 @@ pub fn tools() -> Value {
                 "properties": {
                     "html_path": { "type": "string", "description": "Optional output path for HTML report (.html)" },
                     "csv_path": { "type": "string", "description": "Optional output path for CSV table (.csv)" },
-                    "preset": { "type": "string", "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"], "default": "CpuFinnedHeatsink" },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "enable_cfd": { "type": "boolean", "default": true },
-                    "cfd_velocity_m_s": { "type": "number", "default": 3.0 },
-                    "transient_duration_s": { "type": "number", "default": 0.0 },
-                    "contact_resistance_m2_k_w": { "type": "number", "default": 0.0 }
+                    "cfd_velocity_m_s": { "type": "number", "minimum": 0.05, "maximum": 80.0, "default": 3.0 },
+                    "transient_duration_s": { "type": "number", "minimum": 0.0, "default": 0.0 },
+                    "contact_resistance_m2_k_w": { "type": "number", "minimum": 0.0, "default": 0.0 }
                 }
             }
         },
@@ -424,7 +460,7 @@ pub fn tools() -> Value {
                     "path": { "type": "string", "description": "Optional absolute path to also save the PNG" }
                 }
             },
-            "annotations": { "readOnlyHint": true }
+            "annotations": { "readOnlyHint": false }
         },
         {
             "name": "mesh_convergence_study",
@@ -432,13 +468,11 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": {
-                        "type": "string",
-                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"],
-                        "default": "CpuFinnedHeatsink"
-                    },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "resolutions": {
                         "type": "array",
+                        "minItems": 2,
+                        "maxItems": 6,
                         "items": { "type": "integer", "minimum": 14, "maximum": 72 },
                         "default": [20, 30, 42],
                         "description": "Ascending grid resolutions along longest axis"
@@ -453,21 +487,19 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": {
-                        "type": "string",
-                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"],
-                        "default": "CpuFinnedHeatsink"
-                    },
-                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "default": 32 },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "description": OWN_GRID },
                     "probes": {
                         "type": "array",
                         "description": "Optional custom thermocouple locations: [{name:'TC_Custom', pos_mm:[x,y,z]}]",
+                        "maxItems": 256,
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string" },
                                 "pos_mm": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
-                            }
+                            },
+                            "required": ["pos_mm"]
                         }
                     },
                     "line_axis": { "type": "string", "enum": ["X", "Y", "Z"], "default": "X" },
@@ -482,32 +514,28 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": {
-                        "type": "string",
-                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"],
-                        "default": "CpuFinnedHeatsink"
-                    },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "target_max_temp_c": { "type": "number", "description": "Optional explicit maximum allowable temperature [°C] (overrides material limits)" },
-                    "min_temp_margin_c": { "type": "number", "default": 10.0 },
-                    "min_stress_fos": { "type": "number", "default": 1.5 },
-                    "max_pressure_drop_pa": { "type": "number", "description": "Optional maximum allowable CFD pressure drop [Pa]" },
+                    "min_temp_margin_c": { "type": "number", "minimum": 0.0, "default": 10.0 },
+                    "min_stress_fos": { "type": "number", "minimum": 1.0, "default": 1.5 },
+                    "max_pressure_drop_pa": { "type": "number", "minimum": 1.0, "description": "Optional maximum allowable CFD pressure drop [Pa]" },
                     "enable_cfd": { "type": "boolean", "default": false },
-                    "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
-                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "default": 32 }
+                    "cfd_velocity_m_s": { "type": "number", "minimum": 0.05, "maximum": 80.0, "default": 2.8 },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 72, "description": OWN_GRID }
                 }
             },
             "annotations": { "readOnlyHint": true }
         },
         {
             "name": "import_cad_inspect",
-            "description": "Parses an ISO-10303 STEP (.step/.stp), IGES (.iges/.igs), STL, or OBJ CAD file, auto-detects embedded length units & multi-body solids, reports triangle counts/bounding dimensions, and optionally runs a 3D thermal solve.",
+            "description": "Parses an ISO-10303 STEP (.step/.stp), IGES (.iges/.igs), STL, or OBJ CAD file, or a Kreate/3D scene (.kreate, .glb, .gltf, .3mf, .ply, .fbx), auto-detects embedded length units & multi-body solids, reports triangle counts/bounding dimensions, and optionally runs a 3D thermal solve.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Absolute path to .step/.stp/.iges/.igs/.stl/.obj file" },
+                    "path": { "type": "string", "description": "Absolute path to the .step/.stp/.iges/.igs/.stl/.obj/.kreate/.glb/.gltf/.3mf/.ply/.fbx file" },
                     "cad_unit": { "type": "string", "enum": ["AutoDetect", "mm", "m", "in"], "default": "AutoDetect" },
                     "solve_thermal": { "type": "boolean", "default": false },
-                    "heat_power_w": { "type": "number", "default": 45.0 },
+                    "heat_power_w": { "type": "number", "minimum": 0.0, "description": "Total heat [W]. Default: 45 W in the first solid, or for Kreate/3D scenes the loads guessed from the part names." },
                     "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "default": 28 }
                 },
                 "required": ["path"]
@@ -519,11 +547,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": {
-                        "type": "string",
-                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "InsulatedSteamPipe", "MultiChipPcb"],
-                        "default": "CpuFinnedHeatsink"
-                    },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "template": {
                         "type": "string",
                         "enum": ["MaterialVsAirflow", "TimSensitivity", "PowerLoadSweep", "AmbientMarginSweep"],
@@ -537,24 +561,20 @@ pub fn tools() -> Value {
         },
         {
             "name": "jedec_thermal_report",
-            "description": "Extracts IEC 60747-15 / JEDEC JESD51 semiconductor thermal metrics (theta_JA, theta_JC_top, theta_JB, Psi_JT, Psi_JB, P_max, AEC-Q100 grade, and thermal derating curve P_max(T_A)) and optionally exports a compliance CSV.",
+            "description": "Extracts IEC 60747-15 / JEDEC JESD51 semiconductor thermal metrics (theta_JA, theta_JC_top, theta_JB, Psi_JT, Psi_JB, P_max, the lowest AEC-Q100 grade temperature limit above T_J (not a qualification), and thermal derating curve P_max(T_A)) and optionally exports a compliance CSV.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": {
-                        "type": "string",
-                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "MultiChipPcb"],
-                        "default": "CpuFinnedHeatsink"
-                    },
-                    "heat_power_w": { "type": "number", "description": "Optional die power override [W]" },
-                    "t_ambient_c": { "type": "number", "description": "Optional ambient temperature override [°C]" },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
+                    "heat_power_w": { "type": "number", "minimum": 0.1, "description": "Optional die power override [W]" },
+                    "t_ambient_c": { "type": "number", "minimum": -273.0, "description": "Optional ambient temperature override [°C]" },
                     "enable_cfd": { "type": "boolean", "default": false },
-                    "cfd_velocity_m_s": { "type": "number", "default": 2.8 },
-                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "default": 32 },
+                    "cfd_velocity_m_s": { "type": "number", "minimum": 0.05, "maximum": 80.0, "default": 2.8 },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 64, "description": OWN_GRID },
                     "csv_path": { "type": "string", "description": "Optional output path for JEDEC compliance CSV" }
                 }
             },
-            "annotations": { "readOnlyHint": true }
+            "annotations": { "readOnlyHint": false }
         },
         {
             "name": "extract_rc_thermal_network",
@@ -562,16 +582,12 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": {
-                        "type": "string",
-                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "MultiChipPcb"],
-                        "default": "CpuFinnedHeatsink"
-                    },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "n_stages": { "type": "integer", "minimum": 2, "maximum": 5, "default": 4 },
                     "spice_path": { "type": "string", "description": "Optional output path to save the .subckt SPICE netlist" }
                 }
             },
-            "annotations": { "readOnlyHint": true }
+            "annotations": { "readOnlyHint": false }
         },
         {
             "name": "calibrate_thermal_model",
@@ -579,14 +595,12 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": {
-                        "type": "string",
-                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "MultiChipPcb"],
-                        "default": "CpuFinnedHeatsink"
-                    },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "measured_probes": {
                         "type": "array",
                         "description": "Experimental readings: [{name:'TC1', pos_mm:[0,0,1.2], measured_t_c:78.5}]",
+                        "minItems": 1,
+                        "maxItems": 256,
                         "items": {
                             "type": "object",
                             "properties": {
@@ -608,31 +622,27 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": {
-                        "type": "string",
-                        "enum": ["CpuFinnedHeatsink", "BatteryPackCooling", "MultiChipPcb"],
-                        "default": "CpuFinnedHeatsink"
-                    },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
                     "fan_preset": {
                         "type": "string",
                         "enum": ["Compact40mm", "Server80mmHighStatic", "Desktop120mmQuiet", "IndustrialBlower"],
                         "default": "Server80mmHighStatic"
                     },
-                    "manifold_mass_flow_kg_s": { "type": "number", "default": 0.08 }
+                    "manifold_mass_flow_kg_s": { "type": "number", "minimum": 0.0001, "default": 0.08 }
                 }
             },
             "annotations": { "readOnlyHint": true }
         },
         {
             "name": "run_vv_benchmarks",
-            "description": "Runs KThermo's 4 canonical NAFEMS / closed-form analytical heat-transfer Verification & Validation (V&V) benchmarks (Biot slab, volumetric Poisson, NAFEMS T1 hollow cylinder, transient lumped capacitance) and optionally exports an HTML QA certificate.",
+            "description": "Runs KThermo's canonical NAFEMS / closed-form analytical heat-transfer Verification & Validation (V&V) benchmarks (convective slab, uniform heat generation, hollow cylinder, lumped cooling, NAFEMS T4, thin-layer stack, convecting cylinder, fin, radiating surface, semi-infinite solid, phase change) and optionally exports an HTML QA certificate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "html_path": { "type": "string", "description": "Optional output path for HTML V&V QA certificate" }
                 }
             },
-            "annotations": { "readOnlyHint": true }
+            "annotations": { "readOnlyHint": false }
         },
         {
             "name": "check_updates",
@@ -647,15 +657,15 @@ pub fn tools() -> Value {
         },
         {
             "name": "run_cfd_3d_navier_stokes",
-            "description": "Runs the true 3D Incompressible Navier-Stokes Chorin Projection solver with Boussinesq natural-convection buoyancy, 3D Pressure Poisson SSOR-PCG (div u = 0), fluid energy transport, and RK2 streamlines.",
+            "description": "Solves the 3D incompressible Navier-Stokes equations (projection method, div u = 0) with Boussinesq natural-convection buoyancy, fluid energy transport, and RK2 streamlines. When `converged` is false the flow is unsteady and the values are time averages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "default": "CpuFinnedHeatsink" },
-                    "inlet_velocity_m_s": { "type": "number", "default": 1.8, "description": "0.0 for pure buoyancy-driven natural convection" },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
+                    "inlet_velocity_m_s": { "type": "number", "minimum": 0.0, "maximum": 80.0, "default": DEFAULT_CFD_INLET_M_S, "description": "0.0 for pure buoyancy-driven natural convection" },
                     "enable_buoyancy": { "type": "boolean", "default": true },
-                    "axis": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY"], "default": "PosY" },
-                    "grid_resolution": { "type": "integer", "default": 24 }
+                    "axis": { "type": "string", "enum": ["PosX", "NegX", "PosY", "NegY"], "default": "PosY", "description": "Flow direction; the fins of the CPU heatsink run along Y" },
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 24 }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -666,8 +676,8 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "default": "MultiChipPcb" },
-                    "grid_resolution": { "type": "integer", "default": 24 },
+                    "preset": preset_schema("MultiChipPcb"),
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 24 },
                     "include_industry_extras": { "type": "boolean", "default": true }
                 }
             },
@@ -680,9 +690,9 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "n_cells": { "type": "integer", "minimum": 3, "maximum": 10, "default": 5 },
-                    "barrier_thickness_mm": { "type": "number", "default": 2.0 },
-                    "barrier_k_w_m_k": { "type": "number", "default": 0.024 },
-                    "cooling_g_w_k": { "type": "number", "default": 1.8 }
+                    "barrier_thickness_mm": { "type": "number", "minimum": 0.2, "default": 2.0 },
+                    "barrier_k_w_m_k": { "type": "number", "minimum": 0.005, "default": battery.barrier_k_w_m_k },
+                    "cooling_g_w_k": { "type": "number", "minimum": 0.1, "default": battery.cooling_g_w_k }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -693,10 +703,10 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "heat_load_w": { "type": "number", "default": 75.0 },
+                    "heat_load_w": { "type": "number", "minimum": 5.0, "default": pareto.heat_load_w },
                     "max_temp_limit_c": { "type": "number", "default": 80.0 },
-                    "population_size": { "type": "integer", "default": 48 },
-                    "generations": { "type": "integer", "default": 28 }
+                    "population_size": { "type": "integer", "minimum": 16, "maximum": 120, "default": 48 },
+                    "generations": { "type": "integer", "minimum": 8, "maximum": 60, "default": pareto.generations }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -707,11 +717,11 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "nominal_power_w": { "type": "number", "default": 65.0 },
-                    "nominal_r_theta_k_w": { "type": "number", "default": 0.62 },
-                    "nominal_r_tim_k_w": { "type": "number", "default": 0.14 },
+                    "nominal_power_w": { "type": "number", "minimum": 0.1, "default": 65.0 },
+                    "nominal_r_theta_k_w": { "type": "number", "minimum": 0.0, "default": uq.nominal_r_theta_k_w },
+                    "nominal_r_tim_k_w": { "type": "number", "minimum": 0.0, "default": 0.14 },
                     "target_max_temp_c": { "type": "number", "default": 85.0 },
-                    "n_samples": { "type": "integer", "default": 1000 }
+                    "n_samples": { "type": "integer", "minimum": 100, "maximum": 5000, "default": uq.n_samples }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -722,12 +732,12 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "volume_fraction": { "type": "number", "default": 0.35 },
-                    "heat_load_w": { "type": "number", "default": 80.0 },
-                    "k_solid_w_m_k": { "type": "number", "default": 200.0 },
-                    "nx": { "type": "integer", "default": 12 },
-                    "ny": { "type": "integer", "default": 12 },
-                    "nz": { "type": "integer", "default": 6 }
+                    "volume_fraction": { "type": "number", "minimum": 0.15, "maximum": 0.7, "default": 0.35 },
+                    "heat_load_w": { "type": "number", "minimum": 5.0, "default": TopologyOptConfig::default().heat_load_w },
+                    "k_solid_w_m_k": { "type": "number", "minimum": 10.0, "default": 200.0 },
+                    "nx": { "type": "integer", "minimum": 6, "maximum": 20, "default": 12 },
+                    "ny": { "type": "integer", "minimum": 6, "maximum": 20, "default": 12 },
+                    "nz": { "type": "integer", "minimum": 4, "maximum": 12, "default": 6 }
                 }
             },
             "annotations": { "readOnlyHint": true }
@@ -738,8 +748,8 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "default": "CpuFinnedHeatsink" },
-                    "grid_resolution": { "type": "integer", "default": 24 },
+                    "preset": preset_schema("CpuFinnedHeatsink"),
+                    "grid_resolution": { "type": "integer", "minimum": 16, "maximum": 80, "default": 24 },
                     "vtk_path": { "type": "string", "description": "Optional output path for ParaView .vtk volume file" },
                     "fmu_dir": { "type": "string", "description": "Optional output directory for FMI 2.0 modelDescription.xml & C FMU source" },
                     "pdf_path": { "type": "string", "description": "Optional output path for native PDF 1.4 approval report" },
@@ -748,7 +758,22 @@ pub fn tools() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    for tool in list.as_array_mut().into_iter().flatten() {
+        tool["inputSchema"]["additionalProperties"] = json!(false);
+        if let Some(items) = tool.pointer_mut("/inputSchema/properties") {
+            for prop in items
+                .as_object_mut()
+                .into_iter()
+                .flat_map(|m| m.values_mut())
+            {
+                if prop["items"]["type"] == "object" {
+                    prop["items"]["additionalProperties"] = json!(false);
+                }
+            }
+        }
+    }
+    list
 }
 
 fn prompts() -> Value {
@@ -787,14 +812,147 @@ fn resources() -> Value {
     ])
 }
 
-/// Handles a single JSON-RPC 2.0 MCP message; returns `None` for notifications.
+/// `tools()` is large and identical for every call.
+fn tool_catalog() -> &'static Value {
+    static CATALOG: OnceLock<Value> = OnceLock::new();
+    CATALOG.get_or_init(tools)
+}
+
+fn error_reply(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() }
+    })
+}
+
+/// Reads newline-delimited JSON-RPC messages until the client closes the stream.
+///
+/// One unusable line (not UTF-8, not JSON, too long) is answered with an error and the session
+/// goes on: an AI client cannot restart the server by itself.
+pub fn serve(mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        let read = input
+            .by_ref()
+            .take(MAX_LINE_BYTES)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(());
+        }
+        let too_long = read as u64 == MAX_LINE_BYTES && !line.ends_with(b"\n");
+        if too_long {
+            skip_line(&mut input)?;
+        }
+        let mut text = line.as_slice();
+        if std::mem::take(&mut first) {
+            text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+        }
+        let text = text.trim_ascii();
+        let reply = if too_long {
+            Some(error_reply(
+                Value::Null,
+                -32600,
+                format!(
+                    "message longer than {} MiB / 메시지가 너무 깁니다",
+                    MAX_LINE_BYTES >> 20
+                ),
+            ))
+        } else if text.is_empty() {
+            None
+        } else {
+            match serde_json::from_slice::<Value>(text) {
+                Ok(msg) => handle_mcp_message(&msg),
+                Err(e) => Some(error_reply(
+                    Value::Null,
+                    -32700,
+                    format!("JSON parse error: {e}"),
+                )),
+            }
+        };
+        if let Some(reply) = reply {
+            writeln!(output, "{reply}")?;
+            output.flush()?;
+        }
+        // Do not keep the memory of one unusually long message for the whole session.
+        line.shrink_to(1 << 20);
+    }
+}
+
+fn skip_line(input: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if let Some(end) = chunk.iter().position(|b| *b == b'\n') {
+            input.consume(end + 1);
+            return Ok(());
+        }
+        let n = chunk.len();
+        input.consume(n);
+    }
+}
+
+/// Handles one JSON-RPC 2.0 MCP message or batch; returns `None` when no reply is due
+/// (notifications, and replies the client sends to us).
 pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
-    let method = msg.get("method").and_then(Value::as_str)?;
-    let id = msg.get("id").cloned();
-    // Notifications have no `id`
-    id.as_ref()?;
-    let id = id.unwrap();
-    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+    match msg {
+        Value::Array(batch) if batch.is_empty() => {
+            Some(error_reply(Value::Null, -32600, "empty batch"))
+        }
+        Value::Array(batch) => {
+            let replies: Vec<Value> = batch.iter().filter_map(handle_single_message).collect();
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
+        single => handle_single_message(single),
+    }
+}
+
+fn handle_single_message(msg: &Value) -> Option<Value> {
+    let Some(fields) = msg.as_object() else {
+        return Some(error_reply(
+            Value::Null,
+            -32600,
+            "a JSON-RPC message must be an object",
+        ));
+    };
+    let id = match fields.get("id") {
+        None => None,
+        Some(id @ (Value::String(_) | Value::Number(_))) => Some(id.clone()),
+        Some(_) => {
+            return Some(error_reply(
+                Value::Null,
+                -32600,
+                "`id` must be a string or a number",
+            ))
+        }
+    };
+    let Some(method) = fields.get("method").and_then(Value::as_str) else {
+        // A reply to a request: this server never sends any, so there is nothing to match it with.
+        if !fields.contains_key("method")
+            && (fields.contains_key("result") || fields.contains_key("error"))
+        {
+            return None;
+        }
+        return Some(error_reply(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "`method` must be a string",
+        ));
+    };
+    // Notifications have no `id` and are never answered.
+    let id = id?;
+    if fields.get("jsonrpc").is_some_and(|v| v != "2.0") {
+        return Some(error_reply(id, -32600, "`jsonrpc` must be \"2.0\""));
+    }
+    let params = match fields.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(p @ Value::Object(_)) => p.clone(),
+        Some(_) => return Some(error_reply(id, -32602, "`params` must be an object")),
+    };
 
     match method {
         "initialize" => {
@@ -838,16 +996,21 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
         })),
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let argument = |key: &str| match params.get("arguments").and_then(|a| a.get(key)) {
+                Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+                Some(Value::Number(n)) => Ok(n.to_string()),
+                _ => Err(error_reply(
+                    id.clone(),
+                    -32602,
+                    format!("missing or invalid prompt argument: {key}"),
+                )),
+            };
             let prompt_text = match name {
                 "kreate_thermal_loop" => {
-                    let limit = args
-                        .get("max_temp_c")
-                        .and_then(Value::as_str)
-                        .unwrap_or("75");
+                    let limit = match argument("max_temp_c") {
+                        Ok(v) => v,
+                        Err(reply) => return Some(reply),
+                    };
                     format!(
                         "Run `pull_kreate_and_solve` to fetch the active 3D model from Kreate and solve its 3D temperature field. \
                          If peak temperature exceeds {limit} °C, run `optimize_heatsink` and `push_heatsink_to_kreate` (or adjust Kreate geometry via kreate-mcp), \
@@ -855,21 +1018,17 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
                     )
                 }
                 "power_cycle_audit" => {
-                    let cyc = args
-                        .get("cycle")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Rankine");
+                    let cyc = match argument("cycle") {
+                        Ok(v) => v,
+                        Err(reply) => return Some(reply),
+                    };
                     format!(
                         "Call `solve_cycle` for `{cyc}` and report: (1) 1st-Law efficiency or COP, (2) 2nd-Law efficiency vs Carnot, \
                          (3) the component with the largest exergy destruction [W], and (4) actionable parameter improvements."
                     )
                 }
                 _ => {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32602, "message": format!("unknown prompt: {name}") }
-                    }));
+                    return Some(error_reply(id, -32602, format!("unknown prompt: {name}")));
                 }
             };
             Some(json!({
@@ -917,11 +1076,11 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
                     json!(list)
                 }
                 _ => {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32602, "message": format!("unknown resource: {uri}") }
-                    }));
+                    return Some(error_reply(
+                        id,
+                        -32002,
+                        format!("Resource not found: {uri}"),
+                    ));
                 }
             };
             Some(json!({
@@ -938,17 +1097,9 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
         }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": "missing tool name" }
-                }));
+                return Some(error_reply(id, -32602, "missing tool name"));
             };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match dispatch_tool(name, &args) {
+            match call_tool(name, params.get("arguments").unwrap_or(&Value::Null)) {
                 Ok(content) => Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -957,11 +1108,9 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
                         "isError": false
                     }
                 })),
-                Err(ProtocolOrToolErr::UnknownTool(t)) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": format!("unknown tool: {t}") }
-                })),
+                Err(ProtocolOrToolErr::UnknownTool(t)) => {
+                    Some(error_reply(id, -32602, format!("unknown tool: {t}")))
+                }
                 Err(ProtocolOrToolErr::ToolFailed(why)) => Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -972,17 +1121,139 @@ pub fn handle_mcp_message(msg: &Value) -> Option<Value> {
                 })),
             }
         }
-        other => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("method not found: {other}") }
-        })),
+        other => Some(error_reply(
+            id,
+            -32601,
+            format!("method not found: {other}"),
+        )),
     }
 }
 
 enum ProtocolOrToolErr {
     UnknownTool(String),
     ToolFailed(String),
+}
+
+/// Checks the arguments against the published schema, then runs the tool.
+fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolErr> {
+    let schema = tool_catalog()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|t| t["name"] == name)
+        .map(|t| &t["inputSchema"])
+        .ok_or_else(|| ProtocolOrToolErr::UnknownTool(name.to_string()))?;
+    let args = args::normalise(schema, args).map_err(ProtocolOrToolErr::ToolFailed)?;
+    survive_panic(|| dispatch_tool(name, &args))
+}
+
+/// A bug in one calculation must fail that call, not end the whole MCP session.
+fn survive_panic<T>(
+    work: impl FnOnce() -> Result<T, ProtocolOrToolErr>,
+) -> Result<T, ProtocolOrToolErr> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let why = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown".into());
+        Err(ProtocolOrToolErr::ToolFailed(format!(
+            "계산 중 내부 오류가 발생했습니다 / Internal error during the calculation: {why}"
+        )))
+    })
+}
+
+fn preset_arg(args: &Value, default: ThermalPreset3D) -> ThermalPreset3D {
+    let name = args.get("preset").and_then(Value::as_str);
+    ThermalPreset3D::ALL
+        .into_iter()
+        .find(|p| name == Some(format!("{p:?}").as_str()))
+        .unwrap_or(default)
+}
+
+fn cycle_kind_arg(args: &Value, default: CycleKind) -> CycleKind {
+    let name = args.get("kind").and_then(Value::as_str);
+    CycleKind::ALL
+        .into_iter()
+        .find(|k| name == Some(format!("{k:?}").as_str()))
+        .unwrap_or(default)
+}
+
+fn colormap_arg(args: &Value) -> ColormapKind {
+    match args.get("colormap").and_then(Value::as_str) {
+        Some("Turbo") => ColormapKind::Turbo,
+        Some("Inferno") => ColormapKind::Inferno,
+        Some("Viridis") => ColormapKind::Viridis,
+        Some("Coolwarm") => ColormapKind::Coolwarm,
+        _ => ColormapKind::Ironbow,
+    }
+}
+
+fn cad_unit_arg(args: &Value) -> CadLengthUnit {
+    match args.get("cad_unit").and_then(Value::as_str) {
+        Some("mm") => CadLengthUnit::Millimeters,
+        Some("m") => CadLengthUnit::Meters,
+        Some("in") => CadLengthUnit::Inches,
+        _ => CadLengthUnit::AutoDetect,
+    }
+}
+
+/// Changes the room temperature. Presets that draw in room air get equally warm inlet air; a
+/// separately conditioned coolant (battery cold plate, turbine cooling air) keeps its own.
+fn set_ambient(scene: &mut ThermalScene3D, t_ambient_k: f64) {
+    if scene.cfd.t_inlet_k == scene.t_ambient_k {
+        scene.cfd.t_inlet_k = t_ambient_k;
+    }
+    scene.t_ambient_k = t_ambient_k;
+}
+
+/// Scene for imported parts: the solver defaults without the sensors of the built-in heatsink.
+fn cad_scene(title: &str, bodies: Vec<BodyPart>) -> ThermalScene3D {
+    let mut scene = ThermalScene3D {
+        title: title.to_string(),
+        bodies,
+        ..ThermalScene3D::default()
+    };
+    let (mn, mx) = scene.bounds();
+    scene.probes = vec![ThermalProbe {
+        name: "TC1_Center".into(),
+        pos_m: std::array::from_fn(|i| 0.5 * (mn[i] + mx[i])),
+    }];
+    scene
+}
+
+/// Sets the heat of the whole assembly, keeping how it is shared between the parts.
+fn set_total_heat(bodies: &mut [BodyPart], q_w: f64) {
+    let total: f64 = bodies.iter().map(|b| b.heat_power_w.max(0.0)).sum();
+    if total > 0.0 {
+        for b in bodies.iter_mut().filter(|b| b.heat_power_w > 0.0) {
+            b.heat_power_w *= q_w / total;
+        }
+    } else if let Some(first) = bodies.first_mut() {
+        first.heat_power_w = q_w;
+    }
+}
+
+/// Path of a file to write, with its folder created.
+fn output_file<'a>(args: &'a Value, key: &str) -> Result<Option<&'a Path>, ProtocolOrToolErr> {
+    let Some(path) = args.get(key).and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if path.trim().is_empty() {
+        return Err(ProtocolOrToolErr::ToolFailed(format!(
+            "`{key}` 경로가 비어 있습니다 / `{key}` is empty"
+        )));
+    }
+    let path = Path::new(path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            ProtocolOrToolErr::ToolFailed(format!(
+                "폴더를 만들 수 없습니다 / Cannot create folder {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    Ok(Some(path))
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolErr> {
@@ -1102,23 +1373,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             text_ok(serde_json::to_value(est).unwrap())
         }
         "solve_cycle" => {
-            let kind_str = args
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("Rankine");
-            let kind = match kind_str.to_ascii_lowercase().as_str() {
-                "rankine" => CycleKind::Rankine,
-                "brayton" => CycleKind::Brayton,
-                "turbojet" | "jet" | "jetengine" => CycleKind::Turbojet,
-                "combinedcycle" | "ccgt" | "combined" => CycleKind::CombinedCycle,
-                "supercriticalco2" | "sco2" => CycleKind::SupercriticalCo2,
-                "organicrankine" | "orc" => CycleKind::OrganicRankine,
-                "vaporcompression" | "vcc" | "heatpump" => CycleKind::VaporCompression,
-                "otto" => CycleKind::Otto,
-                "diesel" => CycleKind::Diesel,
-                "stirling" => CycleKind::Stirling,
-                _ => return fail(format!("지원하지 않는 사이클 종류: {kind_str}")),
-            };
+            let kind = cycle_kind_arg(args, CycleKind::Rankine);
             let mut cfg = CycleConfig::preset(kind);
             if let Some(fl) = args
                 .get("fluid")
@@ -1220,23 +1475,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }))
         }
         "parametric_cycle_sweep" => {
-            let kind_str = args
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("CombinedCycle");
-            let kind = match kind_str.to_ascii_lowercase().as_str() {
-                "rankine" => CycleKind::Rankine,
-                "brayton" => CycleKind::Brayton,
-                "turbojet" | "jet" | "jetengine" => CycleKind::Turbojet,
-                "combinedcycle" | "ccgt" | "combined" => CycleKind::CombinedCycle,
-                "supercriticalco2" | "sco2" => CycleKind::SupercriticalCo2,
-                "organicrankine" | "orc" => CycleKind::OrganicRankine,
-                "vaporcompression" | "vcc" | "heatpump" => CycleKind::VaporCompression,
-                "otto" => CycleKind::Otto,
-                "diesel" => CycleKind::Diesel,
-                "stirling" => CycleKind::Stirling,
-                _ => return fail(format!("지원하지 않는 사이클 종류: {kind_str}")),
-            };
+            let kind = cycle_kind_arg(args, CycleKind::CombinedCycle);
             let param = match args
                 .get("param")
                 .and_then(Value::as_str)
@@ -1443,17 +1682,13 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "set_scene_3d",
                 &serde_json::to_value(&opt.best_scene).unwrap_or(Value::Null),
             );
-            let pushed_kreate = if args
+            let pushed = args
                 .get("push_to_kreate")
                 .and_then(Value::as_bool)
                 .unwrap_or(true)
-            {
-                discover_kreate()
-                    .and_then(|ep| push_heatsink_to_kreate(&ep, &opt.best_params).ok())
-                    .is_some()
-            } else {
-                false
-            };
+                .then(discover_kreate)
+                .flatten()
+                .map(|ep| push_heatsink_to_kreate(&ep, &opt.best_params));
 
             text_ok(json!({
                 "target_met": opt.target_met,
@@ -1463,22 +1698,14 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "best_pressure_drop_pa": opt.best_solution.cfd_result.as_ref().map(|c| c.pressure_drop_pa),
                 "iterations_evaluated": opt.iterations.len(),
                 "iterations": opt.iterations,
-                "pushed_to_kreate": pushed_kreate,
+                "pushed_to_kreate": matches!(pushed, Some(Ok(_))),
+                "kreate_error": pushed.and_then(Result::err),
                 "diagnosis_ko": opt.best_solution.diagnosis_ko
             }))
         }
         "solve_3d_thermal" => {
             let mut scene = if let Some(path_str) = args.get("mesh_path").and_then(Value::as_str) {
-                let cad_unit = match args
-                    .get("cad_unit")
-                    .and_then(Value::as_str)
-                    .unwrap_or("AutoDetect")
-                {
-                    "mm" | "Millimeters" => CadLengthUnit::Millimeters,
-                    "m" | "Meters" => CadLengthUnit::Meters,
-                    "in" | "inch" | "Inches" => CadLengthUnit::Inches,
-                    _ => CadLengthUnit::AutoDetect,
-                };
+                let cad_unit = cad_unit_arg(args);
                 let asm = import_cad_assembly_with_unit(Path::new(path_str), cad_unit)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
                 let default_mat = args
@@ -1518,47 +1745,17 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 if bodies.iter().all(|b| b.heat_power_w <= 0.0) {
                     bodies[0].heat_power_w = q;
                 }
-                ThermalScene3D {
-                    title: path_str.to_string(),
-                    bodies,
-                    ..ThermalScene3D::default()
-                }
+                cad_scene(path_str, bodies)
             } else {
-                let preset = match args
-                    .get("preset")
-                    .and_then(Value::as_str)
-                    .unwrap_or("CpuFinnedHeatsink")
-                {
-                    "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                    "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                    "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                    "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                        ThermalPreset3D::JetEngineTurbineBlade
-                    }
-                    "SealedChargerAdapter" | "charger" | "adapter" => {
-                        ThermalPreset3D::SealedChargerAdapter
-                    }
-                    "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                    "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                        ThermalPreset3D::LaptopHeatpipeCooler
-                    }
-                    "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                        ThermalPreset3D::MotorDriverEnclosure
-                    }
-                    _ => ThermalPreset3D::CpuFinnedHeatsink,
-                };
+                let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
                 ThermalScene3D::from_preset(preset)
             };
 
             if let Some(q) = args.get("heat_power_w").and_then(Value::as_f64) {
-                if let Some(first_src) = scene.bodies.iter_mut().find(|b| b.heat_power_w > 0.0) {
-                    first_src.heat_power_w = q;
-                } else if let Some(first) = scene.bodies.first_mut() {
-                    first.heat_power_w = q;
-                }
+                set_total_heat(&mut scene.bodies, q);
             }
             if let Some(v) = args.get("t_ambient_k").and_then(Value::as_f64) {
-                scene.t_ambient_k = v;
+                set_ambient(&mut scene, v);
             }
             if let Some(v) = args.get("h_conv_w_m2_k").and_then(Value::as_f64) {
                 scene.h_conv_w_m2_k = v;
@@ -1583,7 +1780,6 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }
             if let Some(v) = args.get("enable_cfd").and_then(Value::as_bool) {
                 scene.cfd.enabled = v;
-                scene.cfd.t_inlet_k = scene.t_ambient_k;
             }
             if let Some(f) = args
                 .get("cfd_fluid")
@@ -1604,7 +1800,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 };
             }
             if let Some(arr) = args.get("face_bcs").and_then(Value::as_array) {
-                for item in arr {
+                for (i, item) in arr.iter().enumerate() {
                     let side = match item.get("side").and_then(Value::as_str).unwrap_or("PosZ") {
                         "NegX" => FaceSide::NegX,
                         "PosX" => FaceSide::PosX,
@@ -1613,7 +1809,35 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                         "NegZ" => FaceSide::NegZ,
                         _ => FaceSide::PosZ,
                     };
-                    let val = item.get("value").and_then(Value::as_f64).unwrap_or(0.0);
+                    let body_name = item
+                        .get("body_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    if let Some(name) = body_name.as_deref().map(str::trim) {
+                        let known = name.is_empty()
+                            || name == "*"
+                            || scene
+                                .bodies
+                                .iter()
+                                .any(|b| b.name.eq_ignore_ascii_case(name));
+                        if !known {
+                            let names: Vec<&str> =
+                                scene.bodies.iter().map(|b| b.name.as_str()).collect();
+                            return fail(format!(
+                                "`face_bcs[{i}].body_name` \"{name}\" 부품이 없습니다 / No such body: \"{name}\". (사용 가능 / allowed: *, {})",
+                                names.join(", ")
+                            ));
+                        }
+                    }
+                    let value = item.get("value").and_then(Value::as_f64);
+                    if value.is_none()
+                        && item.get("kind").and_then(Value::as_str) != Some("Adiabatic")
+                    {
+                        return fail(format!(
+                            "`face_bcs[{i}].value` 가 필요합니다 / `face_bcs[{i}].value` is required"
+                        ));
+                    }
+                    let val = value.unwrap_or(0.0);
                     let kind = match item
                         .get("kind")
                         .and_then(Value::as_str)
@@ -1630,10 +1854,6 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                         "Adiabatic" => FaceBoundaryKind::Adiabatic,
                         _ => FaceBoundaryKind::HeatFlux { q_w_m2: val },
                     };
-                    let body_name = item
-                        .get("body_name")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
                     scene.face_bcs.push(FaceBoundaryPatch {
                         body_name,
                         side,
@@ -1651,7 +1871,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
 
             text_ok(json!({
                 "title": scene.title,
+                "boundary": {
+                    "t_ambient_k": scene.t_ambient_k,
+                    "h_conv_w_m2_k": scene.h_conv_w_m2_k,
+                    "insulate_bottom": scene.insulate_bottom,
+                    "radiation": scene.enable_radiation
+                },
                 "grid_dims": sol.dims,
+                "solver_dims": sol.solver_dims,
+                "solver_cells": sol.solver_cells,
                 "t_min_celsius": sol.t_min_k - 273.15,
                 "t_mean_celsius": sol.t_mean_k - 273.15,
                 "t_max_celsius": sol.t_max_k - 273.15,
@@ -1661,6 +1889,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "total_heat_in_w": sol.total_heat_in_w,
                 "q_convection_out_w": sol.q_convection_out_w,
                 "q_radiation_out_w": sol.q_radiation_out_w,
+                "q_fixed_out_w": sol.q_fixed_out_w,
                 "energy_balance_rel_err": sol.energy_balance_rel_err,
                 "max_thermal_stress_mpa": sol.max_thermal_stress_mpa,
                 "linear_iterations": sol.linear_iterations,
@@ -1701,14 +1930,9 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .unwrap_or(SolidMaterialId::Aluminum6063);
             let mut bodies = pull_bodies_from_kreate(&ep, only_sel, mat)
                 .map_err(ProtocolOrToolErr::ToolFailed)?;
-            let q = args
-                .get("heat_power_w")
-                .and_then(Value::as_f64)
-                .unwrap_or(50.0);
-            if bodies.iter().all(|b| b.heat_power_w == 0.0) {
-                if let Some(first) = bodies.first_mut() {
-                    first.heat_power_w = q;
-                }
+            // Pulled parts already carry a load guessed from their names.
+            if let Some(q) = args.get("heat_power_w").and_then(Value::as_f64) {
+                set_total_heat(&mut bodies, q);
             }
             let detect_c = args
                 .get("detect_contacts")
@@ -1718,15 +1942,17 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .get("contact_resistance_m2_k_w")
                 .and_then(Value::as_f64)
                 .unwrap_or(2.5e-5);
-            let contacts = if detect_c {
-                detect_kreate_contacts(&ep, 0.001, only_sel).unwrap_or_default()
+            // Without contacts every joint is solved as perfectly bonded, so a failure must be visible.
+            let (contacts, unchecked_pairs, contact_error) = if detect_c {
+                match scan_kreate_contacts(&ep, 0.001, only_sel) {
+                    Ok((found, unchecked)) => (found, unchecked, None),
+                    Err(e) => (Vec::new(), 0, Some(e)),
+                }
             } else {
-                Vec::new()
+                (Vec::new(), 0, None)
             };
             let contact_interfaces = contacts_to_thermal_interfaces(&contacts, tim_r);
             let scene = ThermalScene3D {
-                title: "Kreate Live Scene".into(),
-                bodies,
                 t_ambient_k: args
                     .get("t_ambient_k")
                     .and_then(Value::as_f64)
@@ -1745,7 +1971,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 transient_dt_s: 2.0,
                 initial_temperature_k: 298.15,
                 contact_interfaces,
-                ..ThermalScene3D::default()
+                ..cad_scene("Kreate Live Scene", bodies)
             };
             let _ = try_call_live_kthermo_gui(
                 "set_scene_3d",
@@ -1754,32 +1980,35 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let sol = solve_thermal_3d(&scene)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
 
-            let mut colored = false;
-            if args
+            let mut color_error = None;
+            let color = args
                 .get("apply_colors_in_kreate")
                 .and_then(Value::as_bool)
-                .unwrap_or(true)
-            {
+                .unwrap_or(true);
+            if color {
                 let pairs: Vec<(String, f64)> = sol
                     .body_summaries
                     .iter()
                     .map(|b| (b.name.clone(), b.t_max_k))
                     .collect();
-                colored = push_thermal_colors_to_kreate(
+                color_error = push_thermal_colors_to_kreate(
                     &ep,
                     &pairs,
                     sol.t_min_k,
                     sol.t_max_k,
                     ColormapKind::Ironbow,
                 )
-                .is_ok();
+                .err();
             }
 
             text_ok(json!({
                 "kreate_port": ep.port,
                 "pulled_bodies": sol.body_summaries.len(),
                 "detected_contacts": contacts,
-                "colored_in_kreate": colored,
+                "unchecked_pairs": unchecked_pairs,
+                "contact_detection_error": contact_error,
+                "colored_in_kreate": color && color_error.is_none(),
+                "color_error": color_error,
                 "t_min_celsius": sol.t_min_k - 273.15,
                 "t_max_celsius": sol.t_max_k - 273.15,
                 "r_theta_ja_k_w": sol.r_theta_ja_k_w,
@@ -1799,8 +2028,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .get("only_selected")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let contacts =
-                detect_kreate_contacts(&ep, tol, sel).map_err(ProtocolOrToolErr::ToolFailed)?;
+            let (contacts, unchecked_pairs) =
+                scan_kreate_contacts(&ep, tol, sel).map_err(ProtocolOrToolErr::ToolFailed)?;
             let touching = contacts
                 .iter()
                 .filter(|c| c.contact_kind == "touching")
@@ -1810,6 +2039,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "kreate_port": ep.port,
                 "touching_count": touching,
                 "crossing_count": crossing,
+                "unchecked_pairs": unchecked_pairs,
                 "contacts": contacts
             }))
         }
@@ -1897,10 +2127,14 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .get("push_to_kreate")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let kreate_reply = if push_flag {
-                discover_kreate().and_then(|ep| push_battery_coldplate_to_kreate(&ep, &spec).ok())
-            } else {
-                None
+            let (kreate_reply, kreate_error) = match push_flag
+                .then(discover_kreate)
+                .flatten()
+                .map(|ep| push_battery_coldplate_to_kreate(&ep, &spec))
+            {
+                Some(Ok(reply)) => (Some(reply), None),
+                Some(Err(e)) => (None, Some(e)),
+                None => (None, None),
             };
             text_ok(json!({
                 "battery_spec": spec,
@@ -1910,7 +2144,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "hotspot_pos_m": sol.hotspot_pos,
                 "bodies": sol.body_summaries,
                 "diagnosis_ko": sol.diagnosis_ko,
-                "kreate_reply": kreate_reply
+                "kreate_reply": kreate_reply,
+                "kreate_error": kreate_error
             }))
         }
         "push_heat_exchanger_to_kreate" => {
@@ -1943,40 +2178,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let Some(ep) = discover_kreate() else {
                 return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
             };
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
-            let cmap = match args
-                .get("colormap")
-                .and_then(Value::as_str)
-                .unwrap_or("Ironbow")
-            {
-                "Turbo" => ColormapKind::Turbo,
-                "Inferno" => ColormapKind::Inferno,
-                "Viridis" => ColormapKind::Viridis,
-                "Coolwarm" => ColormapKind::Coolwarm,
-                _ => ColormapKind::Ironbow,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
+            let cmap = colormap_arg(args);
             let scene = ThermalScene3D::from_preset(preset);
             let sol = solve_thermal_3d(&scene)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
@@ -2018,17 +2221,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .and_then(Value::as_u64)
                 .unwrap_or(14)
                 .clamp(8, 24) as usize;
-            let cmap = match args
-                .get("colormap")
-                .and_then(Value::as_str)
-                .unwrap_or("Ironbow")
-            {
-                "Turbo" => ColormapKind::Turbo,
-                "Inferno" => ColormapKind::Inferno,
-                "Viridis" => ColormapKind::Viridis,
-                "Coolwarm" => ColormapKind::Coolwarm,
-                _ => ColormapKind::Ironbow,
-            };
+            let cmap = colormap_arg(args);
             let cfg = TopologyOptConfig {
                 volume_fraction: vf,
                 iterations: iters,
@@ -2043,6 +2236,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "compliance_reduction_pct": topo.compliance_reduction_pct,
                 "achieved_volume_fraction": topo.achieved_volume_fraction,
                 "t_max_celsius": topo.t_max_c,
+                "solid_shape_t_max_celsius": topo.solid_t_max_c,
                 "triangles": topo.extracted_mesh.indices.len(),
                 "import_reply": imp
             }))
@@ -2051,29 +2245,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let Some(ep) = discover_kreate() else {
                 return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
             };
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let include_cfd = args
                 .get("include_cfd")
                 .and_then(Value::as_bool)
@@ -2108,7 +2280,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let Some(ep) = discover_kreate() else {
                 return fail("실행 중인 Kreate 인스턴스(bridge.json)를 찾을 수 없습니다.".into());
             };
-            let save_p = args.get("path").and_then(Value::as_str).map(Path::new);
+            let save_p = output_file(args, "path")?;
             let val =
                 capture_kreate_viewport(&ep, save_p).map_err(ProtocolOrToolErr::ToolFailed)?;
             if let Some(b64) = val.get("png_base64").and_then(Value::as_str) {
@@ -2133,40 +2305,20 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let Some(out_path) = args.get("output_path").and_then(Value::as_str) else {
                 return fail("output_path 필수 (.glb 또는 .obj)".into());
             };
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
+            let ext = Path::new(out_path)
+                .extension()
+                .map(|e| e.to_ascii_lowercase());
+            let as_obj = match ext.as_ref().and_then(|e| e.to_str()) {
+                Some("obj") => true,
+                Some("glb") => false,
+                _ => {
+                    return fail(format!(
+                        "output_path 는 .glb 또는 .obj 로 끝나야 합니다 / output_path must end in .glb or .obj: {out_path}"
+                    ))
                 }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
             };
-            let cmap = match args
-                .get("colormap")
-                .and_then(Value::as_str)
-                .unwrap_or("Ironbow")
-            {
-                "Turbo" => ColormapKind::Turbo,
-                "Inferno" => ColormapKind::Inferno,
-                "Viridis" => ColormapKind::Viridis,
-                "Coolwarm" => ColormapKind::Coolwarm,
-                _ => ColormapKind::Ironbow,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
+            let cmap = colormap_arg(args);
             let scene = ThermalScene3D::from_preset(preset);
             let sol = solve_thermal_3d(&scene)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
@@ -2176,11 +2328,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .iter()
                 .map(|&tk| cmap.sample((tk - sol.t_min_k as f32) / span))
                 .collect();
-            let path = Path::new(out_path);
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if out_path.to_ascii_lowercase().ends_with(".obj") {
+            let path = output_file(args, "output_path")?.unwrap_or(Path::new(out_path));
+            if as_obj {
                 export_thermal_obj(path, &sol.combined_mesh, &colors, &sol.vertex_temps_k)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             } else {
@@ -2196,33 +2345,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }))
         }
         "export_thermal_report" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let html_path = output_file(args, "html_path")?;
+            let csv_path = output_file(args, "csv_path")?;
+            if html_path.is_none() && csv_path.is_none() {
+                return fail("html_path 또는 csv_path 중 하나 이상을 지정해야 합니다.".into());
+            }
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let mut scene = ThermalScene3D::from_preset(preset);
             if let Some(v) = args.get("enable_cfd").and_then(Value::as_bool) {
                 scene.cfd.enabled = v;
-                scene.cfd.t_inlet_k = scene.t_ambient_k;
             }
             if let Some(v) = args.get("cfd_velocity_m_s").and_then(Value::as_f64) {
                 scene.cfd.inlet_velocity_m_s = v;
@@ -2241,11 +2372,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
 
             let mut written_html = None;
             let mut written_csv = None;
-            if let Some(hp) = args.get("html_path").and_then(Value::as_str) {
-                let p = Path::new(hp);
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+            if let Some(p) = html_path {
                 let png_b64 = try_call_live_kthermo_gui("capture_viewport", &json!({}))
                     .and_then(Result::ok)
                     .and_then(|v| {
@@ -2255,19 +2382,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     });
                 export_thermal_html_report(p, &scene, &sol, png_b64.as_deref())
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
-                written_html = Some(hp.to_string());
+                written_html = Some(p.display().to_string());
             }
-            if let Some(cp) = args.get("csv_path").and_then(Value::as_str) {
-                let p = Path::new(cp);
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
+            if let Some(p) = csv_path {
                 export_thermal_csv(p, &scene, &sol)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
-                written_csv = Some(cp.to_string());
-            }
-            if written_html.is_none() && written_csv.is_none() {
-                return fail("html_path 또는 csv_path 중 하나 이상을 지정해야 합니다.".into());
+                written_csv = Some(p.display().to_string());
             }
             text_ok(json!({
                 "html_path": written_html,
@@ -2310,29 +2430,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }
         }
         "mesh_convergence_study" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let resolutions: Vec<usize> = args
                 .get("resolutions")
                 .and_then(Value::as_array)
@@ -2350,29 +2448,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             text_ok(serde_json::to_value(&study).unwrap_or_default())
         }
         "sample_thermal_probes" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let mut scene = ThermalScene3D::from_preset(preset);
             if let Some(res) = args.get("grid_resolution").and_then(Value::as_u64) {
                 scene.grid_resolution = (res as usize).clamp(16, 72);
@@ -2416,29 +2492,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }))
         }
         "audit_thermal_design" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let mut scene = ThermalScene3D::from_preset(preset);
             if let Some(res) = args.get("grid_resolution").and_then(Value::as_u64) {
                 scene.grid_resolution = (res as usize).clamp(16, 72);
@@ -2457,7 +2511,6 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }
             if let Some(v) = args.get("enable_cfd").and_then(Value::as_bool) {
                 scene.cfd.enabled = v;
-                scene.cfd.t_inlet_k = scene.t_ambient_k;
             }
             if let Some(v) = args.get("cfd_velocity_m_s").and_then(Value::as_f64) {
                 scene.cfd.inlet_velocity_m_s = v;
@@ -2511,23 +2564,18 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     .unwrap_or(false);
                 let thermal_summary = if solve_now {
                     if let Some(q) = args.get("heat_power_w").and_then(Value::as_f64) {
-                        if let Some(first) = bodies.first_mut() {
-                            first.heat_power_w = q.max(0.0);
-                        }
+                        set_total_heat(&mut bodies, q);
                     }
                     let res = args
                         .get("grid_resolution")
                         .and_then(Value::as_u64)
                         .unwrap_or(28) as usize;
-                    let scene = ThermalScene3D {
-                        title: path_str.to_string(),
-                        bodies,
-                        grid_resolution: res.clamp(16, 64),
-                        ..ThermalScene3D::default()
-                    };
+                    let mut scene = cad_scene(path_str, bodies);
+                    scene.grid_resolution = res.clamp(16, 64);
                     let sol = solve_thermal_3d(&scene)
                         .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
                     Some(json!({
+                        "total_heat_in_w": sol.total_heat_in_w,
                         "t_max_celsius": sol.t_max_k - 273.15,
                         "r_theta_ja_k_w": sol.r_theta_ja_k_w,
                         "spec_audit": sol.spec_audit,
@@ -2548,16 +2596,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     "thermal_result": thermal_summary
                 }));
             }
-            let cad_unit = match args
-                .get("cad_unit")
-                .and_then(Value::as_str)
-                .unwrap_or("AutoDetect")
-            {
-                "mm" | "Millimeters" => CadLengthUnit::Millimeters,
-                "m" | "Meters" => CadLengthUnit::Meters,
-                "in" | "inch" | "Inches" => CadLengthUnit::Inches,
-                _ => CadLengthUnit::AutoDetect,
-            };
+            let cad_unit = cad_unit_arg(args);
             let asm = import_cad_assembly_with_unit(Path::new(path_str), cad_unit)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             let solids_meta: Vec<Value> = asm
@@ -2606,15 +2645,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                         load_profile: HeatLoadProfile::Constant,
                     })
                     .collect();
-                let scene = ThermalScene3D {
-                    title: path_str.to_string(),
-                    bodies,
-                    grid_resolution: res.clamp(16, 64),
-                    ..ThermalScene3D::default()
-                };
+                let mut scene = cad_scene(path_str, bodies);
+                scene.grid_resolution = res.clamp(16, 64);
                 let sol = solve_thermal_3d(&scene)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
                 Some(json!({
+                    "total_heat_in_w": sol.total_heat_in_w,
                     "t_max_celsius": sol.t_max_k - 273.15,
                     "r_theta_ja_k_w": sol.r_theta_ja_k_w,
                     "spec_audit": sol.spec_audit,
@@ -2635,29 +2671,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }))
         }
         "run_doe_matrix" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let tpl = DoeTemplate::from_name(
                 args.get("template")
                     .and_then(Value::as_str)
@@ -2671,39 +2685,18 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let scenarios = build_doe_template_scenarios(&scene, tpl);
             let doe = run_doe_matrix(&scene, tpl.label_en(), &scenarios, res)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
-            if let Some(p) = args.get("csv_path").and_then(Value::as_str) {
-                export_doe_csv(Path::new(p), &doe)
+            if let Some(p) = output_file(args, "csv_path")? {
+                export_doe_csv(p, &doe)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             }
-            if let Some(p) = args.get("html_path").and_then(Value::as_str) {
-                export_doe_html(Path::new(p), &doe)
+            if let Some(p) = output_file(args, "html_path")? {
+                export_doe_html(p, &doe)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             }
             text_ok(serde_json::to_value(&doe).unwrap_or_default())
         }
         "jedec_thermal_report" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let mut scene = ThermalScene3D::from_preset(preset);
             if let Some(res) = args.get("grid_resolution").and_then(Value::as_u64) {
                 scene.grid_resolution = (res as usize).clamp(16, 64);
@@ -2714,8 +2707,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 }
             }
             if let Some(ta) = args.get("t_ambient_c").and_then(Value::as_f64) {
-                scene.t_ambient_k = ta + 273.15;
-                scene.cfd.t_inlet_k = scene.t_ambient_k;
+                set_ambient(&mut scene, ta + 273.15);
             }
             if let Some(v) = args.get("enable_cfd").and_then(Value::as_bool) {
                 scene.cfd.enabled = v;
@@ -2728,68 +2720,26 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             let Some(jm) = sol.jedec_metrics.as_ref() else {
                 return fail("발열 부품이 없어 JEDEC 열저항을 계산할 수 없습니다".into());
             };
-            if let Some(p) = args.get("csv_path").and_then(Value::as_str) {
-                export_jedec_csv(Path::new(p), &scene, jm)
+            if let Some(p) = output_file(args, "csv_path")? {
+                export_jedec_csv(p, &scene, jm)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             }
             text_ok(serde_json::to_value(jm).unwrap_or_default())
         }
         "extract_rc_thermal_network" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let n_stages = args.get("n_stages").and_then(Value::as_u64).unwrap_or(4) as usize;
             let scene = ThermalScene3D::from_preset(preset);
-            let rc = extract_rc_thermal_network(&scene, None, n_stages)
+            let rc = extract_rc_thermal_network(&scene, n_stages)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
-            if let Some(p) = args.get("spice_path").and_then(Value::as_str) {
-                export_spice_netlist(Path::new(p), &rc)
+            if let Some(p) = output_file(args, "spice_path")? {
+                export_spice_netlist(p, &rc)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             }
             text_ok(serde_json::to_value(&rc).unwrap_or_default())
         }
         "calibrate_thermal_model" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let Some(arr) = args.get("measured_probes").and_then(Value::as_array) else {
                 return fail("missing required array `measured_probes`".into());
             };
@@ -2828,28 +2778,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             text_ok(serde_json::to_value(&cal).unwrap_or_default())
         }
         "solve_fan_and_flow_network" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" | "JetTurbine" | "TurbineBlade" | "jet" => {
-                    ThermalPreset3D::JetEngineTurbineBlade
-                }
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let fan = FanCurvePreset::from_name(
                 args.get("fan_preset")
                     .and_then(Value::as_str)
@@ -2860,7 +2789,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .and_then(Value::as_f64)
                 .unwrap_or(0.08);
             let scene = ThermalScene3D::from_preset(preset);
-            let fan_op = solve_fan_operating_point(&scene, fan);
+            let fan_op = solve_fan_operating_point(&scene, fan)
+                .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             let branches = default_ev_manifold_branches();
             let net = solve_parallel_flow_network(FluidKind::Water, 295.15, m_flow, &branches)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
@@ -2872,8 +2802,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
         "run_vv_benchmarks" => {
             let res =
                 run_vv_benchmarks().map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
-            if let Some(p) = args.get("html_path").and_then(Value::as_str) {
-                export_vv_certificate_html(Path::new(p), &res)
+            if let Some(p) = output_file(args, "html_path")? {
+                export_vv_certificate_html(p, &res)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
             }
             text_ok(serde_json::to_value(&res).unwrap_or_default())
@@ -2888,27 +2818,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             text_ok(serde_json::to_value(&chk).unwrap_or_default())
         }
         "run_cfd_3d_navier_stokes" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let mut scene = ThermalScene3D::from_preset(preset);
             scene.grid_resolution = args
                 .get("grid_resolution")
@@ -2916,7 +2826,11 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 .unwrap_or(24) as usize;
             let sol = solve_thermal_3d(&scene)
                 .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
-            let mut cfg = Cfd3DConfig::default();
+            let mut cfg = Cfd3DConfig {
+                axis: CfdFlowAxis::PosY,
+                inlet_velocity_m_s: DEFAULT_CFD_INLET_M_S,
+                ..Default::default()
+            };
             if let Some(v) = args.get("inlet_velocity_m_s").and_then(Value::as_f64) {
                 cfg.inlet_velocity_m_s = v.max(0.0);
             }
@@ -2935,6 +2849,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 solve_cfd_3d_navier_stokes(&sol, &cfg).map_err(ProtocolOrToolErr::ToolFailed)?;
             text_ok(json!({
                 "dims": cfd.dims,
+                "converged": cfd.converged,
+                "simulated_time_s": cfd.simulated_time_s,
                 "max_speed_m_s": cfd.max_speed_m_s,
                 "max_buoyancy_w_m_s": cfd.max_buoyancy_w_m_s,
                 "pressure_drop_pa": cfd.pressure_drop_pa,
@@ -2944,27 +2860,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
             }))
         }
         "run_s2s_radiation" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("MultiChipPcb")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "CpuFinnedHeatsink" => ThermalPreset3D::CpuFinnedHeatsink,
-                "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::MultiChipPcb,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::MultiChipPcb);
             let mut scene = ThermalScene3D::from_preset(preset);
             scene.grid_resolution = args
                 .get("grid_resolution")
@@ -3072,31 +2968,11 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "achieved_volume_fraction": res.achieved_volume_fraction,
                 "t_max_c": res.t_max_c,
                 "extracted_vertices": res.extracted_mesh.positions.len(),
-                "extracted_triangles": res.extracted_mesh.indices.len() / 3
+                "extracted_triangles": res.extracted_mesh.indices.len()
             }))
         }
         "export_cae_artifacts" => {
-            let preset = match args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("CpuFinnedHeatsink")
-            {
-                "BatteryPackCooling" => ThermalPreset3D::BatteryPackCooling,
-                "InsulatedSteamPipe" => ThermalPreset3D::InsulatedSteamPipe,
-                "MultiChipPcb" => ThermalPreset3D::MultiChipPcb,
-                "JetEngineTurbineBlade" => ThermalPreset3D::JetEngineTurbineBlade,
-                "SealedChargerAdapter" | "charger" | "adapter" => {
-                    ThermalPreset3D::SealedChargerAdapter
-                }
-                "HighPowerLedLamp" | "led" | "lamp" => ThermalPreset3D::HighPowerLedLamp,
-                "LaptopHeatpipeCooler" | "laptop" | "heatpipe" => {
-                    ThermalPreset3D::LaptopHeatpipeCooler
-                }
-                "MotorDriverEnclosure" | "motor" | "enclosure" => {
-                    ThermalPreset3D::MotorDriverEnclosure
-                }
-                _ => ThermalPreset3D::CpuFinnedHeatsink,
-            };
+            let preset = preset_arg(args, ThermalPreset3D::CpuFinnedHeatsink);
             let mut scene = ThermalScene3D::from_preset(preset);
             scene.grid_resolution = args
                 .get("grid_resolution")
@@ -3110,18 +2986,18 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                 "fmu_exported": Value::Null,
                 "pdf_exported": Value::Null
             });
-            if let Some(vtk) = args.get("vtk_path").and_then(Value::as_str) {
-                export_vtk_volume(&sol, Path::new(vtk)).map_err(ProtocolOrToolErr::ToolFailed)?;
+            if let Some(vtk) = output_file(args, "vtk_path")? {
+                export_vtk_volume(&sol, vtk).map_err(ProtocolOrToolErr::ToolFailed)?;
                 exported["vtk_exported"] = json!(vtk);
             }
             if let Some(fmu_dir) = args.get("fmu_dir").and_then(Value::as_str) {
-                let rc = extract_rc_thermal_network(&scene, Some(&sol), 4)
+                let rc = extract_rc_thermal_network(&scene, 4)
                     .map_err(|e| ProtocolOrToolErr::ToolFailed(e.to_string()))?;
                 let (xml, c_src) = export_fmi2_model(&scene.title, &rc, Path::new(fmu_dir))
                     .map_err(ProtocolOrToolErr::ToolFailed)?;
                 exported["fmu_exported"] = json!({ "xml": xml, "c_source": c_src });
             }
-            if let Some(pdf) = args.get("pdf_path").and_then(Value::as_str) {
+            if let Some(pdf) = output_file(args, "pdf_path")? {
                 let doc = args
                     .get("doc_number")
                     .and_then(Value::as_str)
@@ -3130,7 +3006,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
                     .get("engineer_name")
                     .and_then(Value::as_str)
                     .unwrap_or("Thermal Lead");
-                export_pdf_report(&scene, &sol, doc, eng, Path::new(pdf))
+                export_pdf_report(&scene, &sol, doc, eng, pdf)
                     .map_err(ProtocolOrToolErr::ToolFailed)?;
                 exported["pdf_exported"] = json!(pdf);
             }
@@ -3143,6 +3019,31 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Vec<Value>, ProtocolOrToolE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_calculation_becomes_a_tool_error() {
+        let failed = survive_panic::<()>(|| panic!("index {} out of range", 7));
+        match failed {
+            Err(ProtocolOrToolErr::ToolFailed(why)) => {
+                assert!(why.contains("index 7 out of range"), "{why}")
+            }
+            _ => panic!("the panic was not reported"),
+        }
+        assert!(matches!(survive_panic(|| Ok(3)), Ok(3)));
+    }
+
+    #[test]
+    fn a_separately_conditioned_coolant_keeps_its_temperature() {
+        let mut fan = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        set_ambient(&mut fan, 283.15);
+        assert_eq!((fan.t_ambient_k, fan.cfd.t_inlet_k), (283.15, 283.15));
+
+        let mut blade = ThermalScene3D::from_preset(ThermalPreset3D::JetEngineTurbineBlade);
+        let gas = blade.cfd.t_inlet_k;
+        assert_ne!(gas, blade.t_ambient_k);
+        set_ambient(&mut blade, 1300.0);
+        assert_eq!((blade.t_ambient_k, blade.cfd.t_inlet_k), (1300.0, gas));
+    }
 
     #[test]
     fn mcp_initialize_and_headless_solver_tools_work() {

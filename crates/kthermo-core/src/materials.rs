@@ -743,20 +743,119 @@ impl SolidMaterial {
         self.cp_j_kg_k + self.latent_heat_j_kg * gauss
     }
 
-    /// Smooth liquid melt fraction `f_L(T)` in `0.0..=1.0` (`0` = solid, `1` = fully melted).
+    /// Smooth liquid melt fraction `f_L(T)` in `0.0..=1.0` (`0` = solid, `1` = fully melted):
+    /// the integral of the latent peak in [`Self::effective_cp_at`].
     #[inline]
     pub fn melt_fraction_at(&self, t_k: f64) -> f64 {
         if !self.is_phase_change() {
             return 0.0;
         }
-        let dt_m = self.melt_band_k.max(0.5);
-        let x = (t_k - self.melt_temp_k) / (dt_m * 0.7);
-        1.0 / (1.0 + (-x).exp())
+        0.5 * (1.0 + erf((t_k - self.melt_temp_k) / self.melt_band_k.max(0.5)))
+    }
+
+    /// Specific enthalpy `H(T) = cp T + L f_L(T)` [J/kg]; `dH/dT` is [`Self::effective_cp_at`].
+    #[inline]
+    pub fn enthalpy_at(&self, t_k: f64) -> f64 {
+        self.cp_j_kg_k * t_k + self.latent_heat_j_kg.max(0.0) * self.melt_fraction_at(t_k)
+    }
+
+    /// Inverse of [`Self::enthalpy_at`].
+    pub fn temperature_from_enthalpy(&self, h_j_kg: f64) -> f64 {
+        let cp = self.cp_j_kg_k.max(1e-6);
+        if !self.is_phase_change() {
+            return h_j_kg / cp;
+        }
+        // Sensible heat alone bounds the root from above, the full latent heat from below.
+        let (mut lo, mut hi) = ((h_j_kg - self.latent_heat_j_kg) / cp, h_j_kg / cp);
+        let mut t = self.melt_temp_k.clamp(lo, hi);
+        for _ in 0..100 {
+            let f = self.enthalpy_at(t) - h_j_kg;
+            if f > 0.0 {
+                hi = t;
+            } else {
+                lo = t;
+            }
+            let newton = t - f / self.effective_cp_at(t);
+            let next = if newton > lo && newton < hi {
+                newton
+            } else {
+                0.5 * (lo + hi)
+            };
+            if (next - t).abs() < 1e-10 * t.abs().max(1.0) {
+                return next;
+            }
+            t = next;
+        }
+        t
     }
 
     /// Thermal diffusivity `\alpha = k / (\rho * cp)` [m^2/s].
     #[inline]
     pub fn diffusivity_at(&self, t_k: f64) -> f64 {
         self.conductivity_at(t_k) / (self.rho_kg_m3 * self.effective_cp_at(t_k)).max(1.0)
+    }
+}
+
+/// Error function, fractional error below 1.2e-7 (Press et al., *Numerical Recipes*, `erfcc`).
+pub(crate) fn erf(x: f64) -> f64 {
+    let z = x.abs();
+    let t = 1.0 / (1.0 + 0.5 * z);
+    let poly = [
+        0.170_872_77,
+        -0.822_152_23,
+        1.488_515_87,
+        -1.135_203_98,
+        0.278_868_07,
+        -0.186_288_06,
+        0.096_784_18,
+        0.374_091_96,
+        1.000_023_68,
+        -1.265_512_23,
+    ]
+    .iter()
+    .fold(0.0, |acc, c| acc * t + c);
+    let erfc = t * (-z * z + poly).exp();
+    if x >= 0.0 {
+        1.0 - erfc
+    } else {
+        erfc - 1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enthalpy_is_the_integral_of_effective_cp_and_inverts() {
+        let pcm = SolidMaterial::preset(SolidMaterialId::ParaffinPcm55);
+        let (t0, t1, n) = (280.0, 380.0, 20_000);
+        let dt = (t1 - t0) / n as f64;
+        let integral: f64 = (0..n)
+            .map(|i| pcm.effective_cp_at(t0 + (i as f64 + 0.5) * dt) * dt)
+            .sum();
+        let dh = pcm.enthalpy_at(t1) - pcm.enthalpy_at(t0);
+        assert!((integral / dh - 1.0).abs() < 1e-5, "{integral} vs {dh}");
+        // The full latent heat is absorbed across the band.
+        let latent = dh - pcm.cp_j_kg_k * (t1 - t0);
+        assert!((latent / pcm.latent_heat_j_kg - 1.0).abs() < 1e-5);
+        for t in [250.0, 320.0, 327.9, 328.15, 329.0, 360.0] {
+            let back = pcm.temperature_from_enthalpy(pcm.enthalpy_at(t));
+            assert!((back - t).abs() < 1e-6, "{t} -> {back}");
+        }
+    }
+
+    #[test]
+    fn erf_matches_tabulated_values() {
+        // Abramowitz & Stegun, table 7.1.
+        for (x, v) in [
+            (0.0, 0.0),
+            (0.5, 0.520_499_88),
+            (1.0, 0.842_700_79),
+            (2.0, 0.995_322_27),
+        ] {
+            assert!((erf(x) - v).abs() < 2e-7, "erf({x})={}", erf(x));
+            assert!((erf(-x) + v).abs() < 2e-7);
+        }
     }
 }

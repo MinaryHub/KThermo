@@ -246,7 +246,8 @@ impl TriMesh {
     ) -> Self {
         let nc = n_chord.max(10);
         let ns = n_span.max(4);
-        // Build closed 2D airfoil loop (upper LE->TE, then lower TE->LE, excluding duplicate endpoints)
+        // Closed 2D loop: upper LE->TE, then lower TE->LE. The profile has a blunt trailing edge, so
+        // both trailing-edge points are distinct; only the leading edge is shared.
         let mut base_loop: Vec<[f32; 2]> = Vec::with_capacity(nc * 2);
         let profile_pt = |s: f32, upper: bool| -> [f32; 2] {
             // Cosine spacing concentrates resolution near the rounded leading edge
@@ -263,7 +264,7 @@ impl TriMesh {
             let s = i as f32 / nc as f32;
             base_loop.push(profile_pt(s, true));
         }
-        for i in (1..nc).rev() {
+        for i in (1..=nc).rev() {
             let s = i as f32 / nc as f32;
             base_loop.push(profile_pt(s, false));
         }
@@ -395,6 +396,38 @@ impl HeatLoadProfile {
                 } else {
                     low_fraction.clamp(0.0, 1.0)
                 }
+            }
+        }
+    }
+
+    /// Mean multiplier over `[t0_s, t1_s]`, integrated exactly so that pulses shorter than a time
+    /// step still deliver the right energy.
+    pub fn mean_scale(&self, t0_s: f64, t1_s: f64) -> f64 {
+        let (t0, t1) = (t0_s.max(0.0), t1_s.max(0.0));
+        if t1 - t0 < 1e-12 {
+            return self.scale_at(t1);
+        }
+        match *self {
+            Self::Constant => 1.0,
+            Self::StepPulse {
+                t_on_s,
+                t_off_s,
+                off_fraction,
+            } => {
+                let on = ((t1.min(t_off_s) - t0.max(t_on_s)) / (t1 - t0)).max(0.0);
+                on + (1.0 - on) * off_fraction.clamp(0.0, 1.0)
+            }
+            Self::PeriodicPwm {
+                period_s,
+                duty_cycle,
+                low_fraction,
+            } => {
+                let p = period_s.max(0.1);
+                let duty = duty_cycle.clamp(0.0, 1.0);
+                // Accumulated on-time since t = 0.
+                let on_time = |t: f64| (t / p).floor() * duty * p + (t % p).min(duty * p);
+                let on = ((on_time(t1) - on_time(t0)) / (t1 - t0)).clamp(0.0, 1.0);
+                on + (1.0 - on) * low_fraction.clamp(0.0, 1.0)
             }
         }
     }
@@ -781,6 +814,16 @@ impl Default for ThermalScene3D {
 }
 
 impl ThermalScene3D {
+    /// Temperature that thermal resistances refer to: the coolant inlet when the flow channel is
+    /// solved, the ambient otherwise [K].
+    pub fn coolant_reference_k(&self) -> f64 {
+        if self.cfd.enabled {
+            self.cfd.t_inlet_k
+        } else {
+            self.t_ambient_k
+        }
+    }
+
     pub fn from_preset(preset: ThermalPreset3D) -> Self {
         match preset {
             ThermalPreset3D::CpuFinnedHeatsink => Self::from_heatsink(&HeatsinkParams::default()),
@@ -882,6 +925,9 @@ impl ThermalScene3D {
             });
         }
 
+        // With an even fin count the centre line runs through a gap, so probe the fin next to it.
+        let mid_fin_x = -hw + (n / 2) as f32 * pitch + 0.5 * ft;
+
         let rating = crate::hx::evaluate_heatsink(hp);
         Self {
             title: "CPU + Finned Heatsink".into(),
@@ -916,7 +962,7 @@ impl ThermalScene3D {
                 },
                 ThermalProbe {
                     name: "TC3_Fin_Tip".into(),
-                    pos_m: [0.0, 0.0, bt + 0.9 * fh],
+                    pos_m: [mid_fin_x, 0.0, bt + 0.9 * fh],
                 },
             ],
             criteria: EngineeringCriteria::default(),
@@ -2062,7 +2108,7 @@ impl ThermalScene3D {
                 },
                 ThermalProbe {
                     name: "TC3_Chassis_Rib".into(),
-                    pos_m: [0.0, 0.0, 0.052],
+                    pos_m: [0.0, 0.008, 0.052],
                 },
             ],
             criteria: EngineeringCriteria {
@@ -2073,12 +2119,14 @@ impl ThermalScene3D {
     }
 
     pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
-        if self.bodies.is_empty() {
-            return ([-0.05; 3], [0.05; 3]);
-        }
         let mut mn = Vec3::splat(f32::INFINITY);
         let mut mx = Vec3::splat(f32::NEG_INFINITY);
-        for b in &self.bodies {
+        // A body without vertices has no extent and must not pull the bounds to the origin.
+        let solid = |b: &&BodyPart| !b.mesh.positions.is_empty();
+        if !self.bodies.iter().any(|b| solid(&b)) {
+            return ([-0.05; 3], [0.05; 3]);
+        }
+        for b in self.bodies.iter().filter(solid) {
             let (b0, b1) = b.mesh.bounds();
             mn = mn.min(Vec3::from_array(b0));
             mx = mx.max(Vec3::from_array(b1));
@@ -2120,10 +2168,7 @@ pub fn import_cad_assembly_with_unit(
         "obj" => crate::cad_step_iges::ParsedCadAssembly {
             format: crate::cad_step_iges::CadFormat::Obj,
             detected_unit: None,
-            solids: vec![crate::cad_step_iges::ImportedCadSolid {
-                name: stem,
-                mesh: parse_obj(&String::from_utf8_lossy(&bytes))?,
-            }],
+            solids: parse_obj_objects(&String::from_utf8_lossy(&bytes), &stem)?,
             entity_count: 1,
         },
         "stl" => crate::cad_step_iges::ParsedCadAssembly {
@@ -2142,6 +2187,18 @@ pub fn import_cad_assembly_with_unit(
             path.display()
         ),
     };
+    if matches!(ext.as_str(), "obj") {
+        parsed.entity_count = parsed.solids.len();
+    }
+    for s in &parsed.solids {
+        if s.mesh.positions.iter().flatten().any(|v| !v.is_finite()) {
+            anyhow::bail!(
+                "'{}' 형상에 유효하지 않은 좌표(NaN/무한대)가 있습니다 / Non-finite coordinates in '{}'",
+                s.name,
+                s.name
+            );
+        }
+    }
 
     let mut mn = Vec3::splat(f32::INFINITY);
     let mut mx = Vec3::splat(f32::NEG_INFINITY);
@@ -2214,105 +2271,140 @@ pub fn import_cad_mesh(path: &Path) -> anyhow::Result<TriMesh> {
     Ok(import_cad_mesh_with_unit(path, CadLengthUnit::AutoDetect)?.mesh)
 }
 
+/// Parses an OBJ file into one mesh.
 pub fn parse_obj(text: &str) -> anyhow::Result<TriMesh> {
-    let mut raw_pos: Vec<[f32; 3]> = Vec::new();
     let mut mesh = TriMesh::new();
-
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("v ") {
-            let mut it = rest
-                .split_whitespace()
-                .filter_map(|t| t.parse::<f32>().ok());
-            if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
-                raw_pos.push([x, y, z]);
-            }
-        } else if let Some(rest) = line.strip_prefix("f ") {
-            let verts: Vec<u32> = rest
-                .split_whitespace()
-                .filter_map(|tok| {
-                    let v_str = tok.split('/').next()?;
-                    let idx: isize = v_str.parse().ok()?;
-                    let resolved = if idx > 0 {
-                        (idx - 1) as usize
-                    } else {
-                        raw_pos.len().checked_sub((-idx) as usize)?
-                    };
-                    if resolved < raw_pos.len() {
-                        Some(resolved as u32)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if verts.len() >= 3 {
-                for k in 1..(verts.len() - 1) {
-                    mesh.indices.push([verts[0], verts[k], verts[k + 1]]);
-                }
-            }
-        }
+    for solid in parse_obj_objects(text, "")? {
+        mesh.append(&solid.mesh);
     }
-    mesh.positions = raw_pos;
-    if mesh.positions.is_empty() || mesh.indices.is_empty() {
-        anyhow::bail!("OBJ 파일에 유효한 삼각형 메쉬가 없습니다");
-    }
-    mesh.recompute_normals();
     Ok(mesh)
 }
 
-pub fn parse_stl(bytes: &[u8]) -> anyhow::Result<TriMesh> {
-    // Check binary STL: 80-byte header + u32 tri_count + 50 * tri_count bytes
-    if bytes.len() >= 84 {
-        let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
-        let expected = 84usize.saturating_add(count.saturating_mul(50));
-        if count > 0 && expected == bytes.len() {
-            let mut mesh = TriMesh::new();
-            mesh.positions.reserve(count * 3);
-            mesh.normals.reserve(count * 3);
-            mesh.indices.reserve(count);
-            for i in 0..count {
-                let off = 84 + i * 50;
-                let f = |k: usize| -> f32 {
-                    f32::from_le_bytes(bytes[off + k * 4..off + k * 4 + 4].try_into().unwrap())
+/// Parses an OBJ file into one solid per `o` statement. Groups (`g`) are not split: exporters also
+/// use them for the individual faces of a single solid.
+fn parse_obj_objects(
+    text: &str,
+    default_name: &str,
+) -> anyhow::Result<Vec<crate::cad_step_iges::ImportedCadSolid>> {
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    let mut objects: Vec<(String, Vec<[u32; 3]>)> = vec![(default_name.to_string(), Vec::new())];
+
+    for (line_no, line) in text.lines().enumerate() {
+        let mut tokens = line.split_whitespace();
+        match tokens.next() {
+            Some("v") => {
+                let mut it = tokens.map_while(|t| t.parse::<f32>().ok());
+                match (it.next(), it.next(), it.next()) {
+                    (Some(x), Some(y), Some(z)) => points.push([x, y, z]),
+                    // Skipping the vertex would shift every index after it.
+                    _ => anyhow::bail!(
+                        "OBJ {}번째 줄의 정점 좌표를 읽을 수 없습니다 / Invalid vertex on OBJ line {}",
+                        line_no + 1,
+                        line_no + 1
+                    ),
+                }
+            }
+            Some("f") => {
+                let corners: Option<Vec<u32>> = tokens
+                    .take_while(|t| !t.starts_with('#'))
+                    .map(|t| {
+                        let index: i64 = t.split('/').next()?.parse().ok()?;
+                        let resolved = match index {
+                            1.. => index - 1,
+                            0 => return None,
+                            _ => points.len() as i64 + index,
+                        };
+                        (0..points.len() as i64)
+                            .contains(&resolved)
+                            .then_some(resolved as u32)
+                    })
+                    .collect();
+                let Some(c) = corners else {
+                    anyhow::bail!(
+                        "OBJ {}번째 줄의 면이 없는 정점을 참조합니다 / Invalid vertex index on OBJ line {}",
+                        line_no + 1,
+                        line_no + 1
+                    );
                 };
-                let nrm = [f(0), f(1), f(2)];
-                let v0 = [f(3), f(4), f(5)];
-                let v1 = [f(6), f(7), f(8)];
-                let v2 = [f(9), f(10), f(11)];
-                let b = mesh.positions.len() as u32;
-                mesh.positions.extend_from_slice(&[v0, v1, v2]);
-                mesh.normals.extend_from_slice(&[nrm, nrm, nrm]);
-                mesh.indices.push([b, b + 1, b + 2]);
+                if let Some((_, triangles)) = objects.last_mut() {
+                    triangles.extend((2..c.len()).map(|k| [c[0], c[k - 1], c[k]]));
+                }
             }
-            if mesh
-                .normals
-                .iter()
-                .any(|n| n[0] == 0.0 && n[1] == 0.0 && n[2] == 0.0)
-            {
-                mesh.recompute_normals();
+            Some("o") => {
+                let name = line.trim()[1..].trim();
+                let name = if name.is_empty() { default_name } else { name };
+                objects.push((name.to_string(), Vec::new()));
             }
-            return Ok(mesh);
+            _ => {}
         }
     }
 
-    // ASCII STL fallback
-    let text = String::from_utf8_lossy(bytes);
+    let solids: Vec<_> = objects
+        .into_iter()
+        .filter(|(_, triangles)| !triangles.is_empty())
+        .map(|(name, triangles)| {
+            // Vertices are shared by the whole file; keep only the ones this object uses.
+            let mut local = std::collections::HashMap::new();
+            let mut mesh = TriMesh::new();
+            for t in triangles {
+                mesh.indices.push(t.map(|v| {
+                    *local.entry(v).or_insert_with(|| {
+                        mesh.positions.push(points[v as usize]);
+                        mesh.positions.len() as u32 - 1
+                    })
+                }));
+            }
+            mesh.recompute_normals();
+            crate::cad_step_iges::ImportedCadSolid { name, mesh }
+        })
+        .collect();
+    if solids.is_empty() {
+        anyhow::bail!("OBJ 파일에 유효한 삼각형 메쉬가 없습니다");
+    }
+    Ok(solids)
+}
+
+pub fn parse_stl(bytes: &[u8]) -> anyhow::Result<TriMesh> {
     let mut mesh = TriMesh::new();
-    let mut tri_verts: Vec<[f32; 3]> = Vec::with_capacity(3);
-    for line in text.lines() {
-        let l = line.trim();
-        if let Some(rest) = l.strip_prefix("vertex ") {
-            let mut it = rest
-                .split_whitespace()
-                .filter_map(|t| t.parse::<f32>().ok());
-            if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
-                tri_verts.push([x, y, z]);
-                if tri_verts.len() == 3 {
-                    let b = mesh.positions.len() as u32;
-                    mesh.positions.extend_from_slice(&tri_verts);
-                    mesh.indices.push([b, b + 1, b + 2]);
-                    tri_verts.clear();
+    // Triangle normals follow from the winding; the ones stored in the file are often zero.
+    let mut push_triangle = |v: [[f32; 3]; 3]| {
+        let b = mesh.positions.len() as u32;
+        mesh.positions.extend_from_slice(&v);
+        mesh.indices.push([b, b + 1, b + 2]);
+    };
+
+    // Binary: 80-byte header, u32 triangle count, 50 bytes per triangle. Some exporters append
+    // extra bytes. In an ASCII file these four bytes are text and give an impossibly large count.
+    let binary_count = bytes
+        .get(80..84)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .filter(|&n| n > 0 && n <= (bytes.len() - 84) / 50);
+    if let Some(count) = binary_count {
+        for record in bytes[84..].as_chunks::<50>().0.iter().take(count) {
+            let f = |k: usize| {
+                let o = k * 4;
+                f32::from_le_bytes([record[o], record[o + 1], record[o + 2], record[o + 3]])
+            };
+            push_triangle([3, 6, 9].map(|k| [f(k), f(k + 1), f(k + 2)]));
+        }
+    } else {
+        let mut corners: Vec<[f32; 3]> = Vec::with_capacity(3);
+        for line in String::from_utf8_lossy(bytes).lines() {
+            let mut tokens = line.split_whitespace();
+            let Some(keyword) = tokens.next() else {
+                continue;
+            };
+            if keyword.eq_ignore_ascii_case("vertex") {
+                let mut it = tokens.map_while(|t| t.parse::<f32>().ok());
+                if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
+                    corners.push([x, y, z]);
                 }
+            } else if keyword.eq_ignore_ascii_case("endloop") {
+                // A damaged facet must not shift the vertices of the ones after it.
+                if let [a, b, c] = corners[..] {
+                    push_triangle([a, b, c]);
+                }
+                corners.clear();
             }
         }
     }
@@ -2341,7 +2433,7 @@ pub fn export_thermal_obj(
         let tk = temps_k.get(i).copied().unwrap_or(298.15);
         writeln!(
             out,
-            "v {:.6} {:.6} {:.6} {:.4} {:.4} {:.4} # {:.2}C",
+            "v {} {} {} {:.4} {:.4} {:.4} # {:.2}C",
             pos[0],
             pos[1],
             pos[2],
@@ -2351,15 +2443,38 @@ pub fn export_thermal_obj(
             tk - 273.15
         )?;
     }
-    for n in &mesh.normals {
-        writeln!(out, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2])?;
+    let has_normals = mesh.normals.len() == mesh.positions.len();
+    if has_normals {
+        for n in &mesh.normals {
+            writeln!(out, "vn {:.6} {:.6} {:.6}", n[0], n[1], n[2])?;
+        }
     }
     for &[a, b, c] in &mesh.indices {
         let (i0, i1, i2) = (a + 1, b + 1, c + 1);
-        writeln!(out, "f {i0}//{i0} {i1}//{i1} {i2}//{i2}")?;
+        if has_normals {
+            writeln!(out, "f {i0}//{i0} {i1}//{i1} {i2}//{i2}")?;
+        } else {
+            writeln!(out, "f {i0} {i1} {i2}")?;
+        }
     }
     std::fs::write(path, out)?;
     Ok(())
+}
+
+/// KThermo is Z-up and glTF is Y-up. Viewers and Kreate convert back on import, so coordinates that
+/// are written unchanged end up lying on their side.
+fn to_gltf_axes([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x, z, -y]
+}
+
+/// Exact sRGB decoding, as glTF vertex colours are linear.
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// Exports a self-contained Binary glTF 2.0 (`.glb`) with `POSITION`, `NORMAL`, `COLOR_0` (thermal colormap) and `INDICES`,
@@ -2374,12 +2489,20 @@ pub fn export_thermal_glb(
     }
     let v_count = mesh.positions.len();
     let i_count = mesh.indices.len() * 3;
-    let (min_p, max_p) = mesh.bounds();
+    let positions: Vec<[f32; 3]> = mesh.positions.iter().map(|&p| to_gltf_axes(p)).collect();
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for p in &positions {
+        for a in 0..3 {
+            min_p[a] = min_p[a].min(p[a]);
+            max_p[a] = max_p[a].max(p[a]);
+        }
+    }
 
     let mut bin: Vec<u8> = Vec::new();
     // 0: POSITION (VEC3 f32)
     let pos_offset = bin.len();
-    for p in &mesh.positions {
+    for p in &positions {
         for &c in p {
             bin.extend_from_slice(&c.to_le_bytes());
         }
@@ -2389,8 +2512,11 @@ pub fn export_thermal_glb(
     // 1: NORMAL (VEC3 f32)
     let nrm_offset = bin.len();
     for i in 0..v_count {
-        let n = mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
-        for &c in &n {
+        // glTF requires unit normals.
+        let n = mesh.normals.get(i).map_or(Vec3::Z, |&n| {
+            Vec3::from_array(n).try_normalize().unwrap_or(Vec3::Z)
+        });
+        for c in to_gltf_axes(n.to_array()) {
             bin.extend_from_slice(&c.to_le_bytes());
         }
     }
@@ -2401,9 +2527,9 @@ pub fn export_thermal_glb(
     for i in 0..v_count {
         let srgb = colors_rgb.get(i).copied().unwrap_or([0.8, 0.8, 0.8]);
         let lin = [
-            srgb[0].clamp(0.0, 1.0).powf(2.2),
-            srgb[1].clamp(0.0, 1.0).powf(2.2),
-            srgb[2].clamp(0.0, 1.0).powf(2.2),
+            srgb_to_linear(srgb[0]),
+            srgb_to_linear(srgb[1]),
+            srgb_to_linear(srgb[2]),
             1.0_f32,
         ];
         for &c in &lin {
@@ -2425,7 +2551,7 @@ pub fn export_thermal_glb(
     }
 
     let gltf_json = serde_json::json!({
-        "asset": { "version": "2.0", "generator": "KThermo 0.1.0 (Kreate Thermal Companion)" },
+        "asset": { "version": "2.0", "generator": concat!("KThermo ", env!("CARGO_PKG_VERSION")) },
         "scene": 0,
         "scenes": [{ "name": "KThermo_Result", "nodes": [0] }],
         "nodes": [{ "name": "ThermalFieldMesh", "mesh": 0 }],
@@ -2482,4 +2608,139 @@ pub fn export_thermal_glb(
 
     std::fs::write(path, glb)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TWO_PARTS: &str = "\
+o Base plate
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+f 1/1/1 2/2/1 3/3/1 4/4/1
+o Fin
+v 0 0 5
+v\t1 0 5
+v 0 1 5
+f -3 -2 -1 # relative indices
+";
+
+    #[test]
+    fn obj_objects_become_separate_solids() {
+        let solids = parse_obj_objects(TWO_PARTS, "file").expect("valid OBJ");
+        let summary: Vec<_> = solids
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.mesh.positions.len(),
+                    s.mesh.indices.len(),
+                )
+            })
+            .collect();
+        assert_eq!(summary, [("Base plate", 4, 2), ("Fin", 3, 1)]);
+        assert_eq!(solids[1].mesh.bounds().0[2], 5.0);
+        let merged = parse_obj(TWO_PARTS).expect("valid OBJ");
+        assert_eq!((merged.positions.len(), merged.indices.len()), (7, 3));
+    }
+
+    #[test]
+    fn damaged_obj_files_are_rejected_with_the_line() {
+        let missing = parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 9\n").unwrap_err();
+        assert!(missing.to_string().contains("line 4"), "{missing}");
+        let garbled = parse_obj("v 0 0 0\nv 1 x 0\n").unwrap_err();
+        assert!(garbled.to_string().contains("line 2"), "{garbled}");
+        assert!(parse_obj("# empty\n").is_err());
+    }
+
+    fn binary_stl(mesh: &TriMesh) -> Vec<u8> {
+        let mut out = vec![0_u8; 80];
+        out.extend((mesh.indices.len() as u32).to_le_bytes());
+        for t in &mesh.indices {
+            out.extend([0_u8; 12]);
+            for &v in t {
+                for c in mesh.positions[v as usize] {
+                    out.extend(c.to_le_bytes());
+                }
+            }
+            out.extend([0_u8; 2]);
+        }
+        out
+    }
+
+    #[test]
+    fn stl_files_from_real_exporters_are_read() {
+        let cube = TriMesh::box_solid([0.0; 3], [1.0, 2.0, 3.0]);
+        let mut bytes = binary_stl(&cube);
+        bytes.extend(b"trailing colour block");
+        let mesh = parse_stl(&bytes).expect("binary STL with trailing data");
+        assert_eq!(mesh.indices.len(), 12);
+        assert_eq!(mesh.bounds(), cube.bounds());
+        // Zero normals in the file are replaced by the ones that follow from the winding.
+        assert_eq!(mesh.normals[0], [0.0, 0.0, 1.0]);
+
+        let ascii = "solid a\nfacet normal 0 0 1\nouter loop\n\
+            vertex\t0 0 0\nVERTEX 1 0 0\nendloop\nendfacet\n\
+            facet normal 0 0 1\nouter loop\n\
+            vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid a\n";
+        let mesh = parse_stl(ascii.as_bytes()).expect("ASCII STL");
+        assert_eq!(
+            mesh.indices.len(),
+            1,
+            "the facet with two vertices is dropped"
+        );
+        assert_eq!(mesh.bounds().1, [1.0, 1.0, 0.0]);
+
+        // A truncated binary file must not be read past its end.
+        assert!(parse_stl(&bytes[..200]).is_err());
+    }
+
+    #[test]
+    fn mean_load_matches_the_integral_of_the_instantaneous_load() {
+        let profiles = [
+            HeatLoadProfile::StepPulse {
+                t_on_s: 1.3,
+                t_off_s: 4.1,
+                off_fraction: 0.2,
+            },
+            HeatLoadProfile::PeriodicPwm {
+                period_s: 0.9,
+                duty_cycle: 0.35,
+                low_fraction: 0.1,
+            },
+        ];
+        for p in profiles {
+            for (t0, t1) in [(0.0, 7.0), (1.0, 1.5), (3.9, 4.4), (0.2, 0.3)] {
+                let n = 20_000;
+                let sum: f64 = (0..n)
+                    .map(|i| p.scale_at(t0 + (t1 - t0) * (i as f64 + 0.5) / n as f64))
+                    .sum();
+                let numeric = sum / n as f64;
+                let exact = p.mean_scale(t0, t1);
+                assert!(
+                    (exact - numeric).abs() < 1e-3,
+                    "{p:?} {t0}..{t1}: {exact} {numeric}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fin_tip_probe_lies_inside_a_fin_for_any_fin_count() {
+        for fin_count in 2..24 {
+            let scene = ThermalScene3D::from_heatsink(&HeatsinkParams {
+                fin_count,
+                ..Default::default()
+            });
+            let p = scene.probes[2].pos_m;
+            let inside = scene.bodies.iter().any(|b| {
+                let (lo, hi) = b.mesh.bounds();
+                (0..3).all(|a| lo[a] <= p[a] && p[a] <= hi[a])
+            });
+            assert!(inside, "{fin_count} fins");
+        }
+    }
 }

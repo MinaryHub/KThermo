@@ -126,9 +126,11 @@ pub fn extract_isosurface(sol: &ThermalSolution3D, iso_temp_c: f32) -> TriMesh {
         p0.lerp(p1, t)
     };
 
+    // Lengths are measured in cells so that slivers are recognised on parts of any size
+    let inv_cell = 1.0 / dx.min(dy).min(dz).max(f32::MIN_POSITIVE);
     let mut push_tri = |a: Vec3, b: Vec3, c: Vec3, grad_hint: Vec3| {
-        let mut n = (b - a).cross(c - a);
-        if n.length_squared() < 1e-14 {
+        let mut n = ((b - a) * inv_cell).cross((c - a) * inv_cell);
+        if n.length_squared() < 1e-12 {
             return;
         }
         let (p0, p1, p2) = if n.dot(grad_hint) < 0.0 {
@@ -176,7 +178,8 @@ pub fn extract_isosurface(sol: &ThermalSolution3D, iso_temp_c: f32) -> TriMesh {
                 }
                 let lo = vals.iter().copied().fold(f32::INFINITY, f32::min);
                 let hi = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                if iso_k <= lo || iso_k >= hi {
+                // `>= iso` counts as inside below, so `hi == iso` still has a surface
+                if iso_k <= lo || iso_k > hi {
                     continue;
                 }
                 let pts: [Vec3; 8] = std::array::from_fn(|k| {
@@ -427,5 +430,52 @@ mod tests {
         let slice = extract_cut_plane_2d(&sol_base, 2, 0.25);
         assert_eq!(slice.temps_c.len(), slice.nu * slice.nv);
         assert!(slice.t_max_c >= slice.t_min_c);
+    }
+
+    #[test]
+    fn isosurface_does_not_depend_on_part_size_or_exact_grid_values() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        scene.grid_resolution = 24;
+        let mut sol = solve_thermal_3d(&scene).unwrap();
+        let mid_c = 0.5 * ((sol.t_min_k + sol.t_max_k) as f32 - 546.30);
+        let want = extract_isosurface(&sol, mid_c).indices.len();
+        assert!(want > 30, "{want}");
+        // Same field on a chip-scale part (cells of a few micrometres)
+        for v in sol
+            .cell_size
+            .iter_mut()
+            .chain(&mut sol.grid_min)
+            .chain(&mut sol.grid_max)
+        {
+            *v *= 2e-3;
+        }
+        let small = extract_isosurface(&sol, mid_c);
+        assert!(
+            small.indices.len() * 100 >= want * 98,
+            "{} of {want}",
+            small.indices.len()
+        );
+        assert!(small.normals.iter().flatten().all(|v| v.is_finite()));
+
+        // Linear field along x whose iso value coincides with a grid plane
+        let [nx, ny, nz] = sol.dims;
+        for (i, t) in sol.grid_temps_k.iter_mut().enumerate() {
+            *t = 300.0 + (i % nx) as f32;
+        }
+        let iso = extract_isosurface(&sol, 303.0 - 273.15);
+        let quads = (ny - 1) * (nz - 1);
+        let area: f32 = iso
+            .indices
+            .iter()
+            .map(|t| {
+                let p = t.map(|i| Vec3::from_array(iso.positions[i as usize]));
+                (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5
+            })
+            .sum();
+        let want = quads as f32 * sol.cell_size[1] * sol.cell_size[2];
+        assert!(
+            (area - want).abs() < 1e-3 * want,
+            "area {area:e} vs {want:e}"
+        );
     }
 }

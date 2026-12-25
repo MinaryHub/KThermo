@@ -13,6 +13,7 @@ use glam::Vec3;
 #[cfg(not(target_os = "android"))]
 use kthermo_core::benchmarks::export_vv_certificate_html;
 use kthermo_core::benchmarks::{run_vv_benchmarks, BenchmarkSuiteResult};
+use kthermo_core::cfd3d::{solve_cfd_3d_navier_stokes, Cfd3DSolution};
 use kthermo_core::cfd_channel::CfdFlowAxis;
 use kthermo_core::cycles::{
     solve_cycle, sweep_cycle_parameter, CycleConfig, CycleKind, CycleResult, CycleSweepParam,
@@ -39,9 +40,9 @@ use kthermo_core::materials::{SolidMaterial, SolidMaterialId};
 #[cfg(not(target_os = "android"))]
 use kthermo_core::mesh3d::export_thermal_glb;
 use kthermo_core::mesh3d::{
-    import_cad_assembly_with_unit, BatteryColdplateSpec, BodyPart, CadLengthUnit, FaceBoundaryKind,
-    FaceBoundaryPatch, FaceSide, HeatLoadProfile, ThermalPreset3D, ThermalProbe, ThermalScene3D,
-    TriMesh, VolumeShape,
+    import_cad_assembly_with_unit, BatteryColdplateSpec, BodyPart, CadLengthUnit, ContactInterface,
+    FaceBoundaryKind, FaceBoundaryPatch, FaceSide, HeatLoadProfile, ThermalPreset3D, ThermalProbe,
+    ThermalScene3D, TriMesh, VolumeShape,
 };
 use kthermo_core::project::{
     autosave_path, load_autosave, write_autosave, KThermoProject, KreateThermalAssignment,
@@ -62,8 +63,8 @@ use kthermo_core::reliability::{
 use kthermo_core::report::export_thermal_csv;
 use kthermo_core::solver3d::{
     closed_loop_heatsink_optimize, run_mesh_convergence_study, sample_line_profile,
-    solve_thermal_3d, solve_thermal_3d_with_progress, AuditVerdict, MeshConvergenceStudy,
-    ThermalSolution3D,
+    solve_thermal_3d, solve_thermal_3d_with_progress, AuditVerdict, ClosedLoopOptResult,
+    MeshConvergenceStudy, ThermalSolution3D,
 };
 #[cfg(not(target_os = "android"))]
 use kthermo_core::updater::open_path_in_os;
@@ -80,16 +81,20 @@ use kthermo_kreate::bridge_client::{
     push_battery_coldplate_to_kreate, push_flow_overlay_to_kreate, push_heat_exchanger_to_kreate,
     push_heatsink_to_kreate, push_hotspot_markers_to_kreate, push_thermal_colors_to_kreate,
     push_thermal_glb_to_kreate, push_topology_to_kreate, push_warped_glb_to_kreate,
-    KreateContactPair, KreateEndpoint, KreateObjectSummary,
+    KreateContactPair, KreateEndpoint, KreateObjectSummary, KreateSceneSnapshot,
 };
 use kthermo_kreate::collab_link::{
     KreateSessionEvent, KreateSessionLink, KREATE_COLLAB_DEFAULT_PORT,
 };
 use kthermo_kreate::native_io::{is_kreate_native_extension, load_kreate_or_cad_file};
 
+use crate::design_advice::{
+    lost_heat_w, propose_designs, quick_scene, rebuild_heatsink_scene, steady_peak_c,
+    AutoTuneCandidate, AutoTuneOutcome, AutoTuneRequest, CoolingFix,
+};
 use crate::i18n::{
-    ContactConditionPreset, CoolingEnvironmentPreset, CycleMachineGradePreset, Lang,
-    SolverAccuracyPreset, SurfaceFinishPreset, UxLevel, WorkspaceTab,
+    colormap_label, ContactConditionPreset, CoolingEnvironmentPreset, CycleMachineGradePreset,
+    Lang, SolverAccuracyPreset, SurfaceFinishPreset, UxLevel, WorkspaceTab,
 };
 use crate::plots::{
     draw_colorbar_overlay, draw_cycle_diagram, draw_doe_comparison_chart, draw_exergy_bars,
@@ -102,8 +107,8 @@ use crate::renderer3d::{
 };
 use crate::smart_controls::{PresetChip, SmartChange, SmartParam, SmartUsizeParam, UnitDomain};
 use crate::ui_commercial::{
-    draw_3d_commercial_toolbar_extras, draw_commercial_cae_tab, draw_picked_face_bc_bar,
-    CommercialCaeState,
+    cfd_state_text, draw_3d_commercial_toolbar_extras, draw_commercial_cae_tab,
+    draw_picked_face_bc_bar, CommercialCaeState,
 };
 use crate::ui_guided::{
     capture_design_snapshot, draw_assistant_bar, draw_cad_import_wizard_modal,
@@ -111,20 +116,6 @@ use crate::ui_guided::{
     draw_home_launcher_modal, draw_plain_language_diagnosis_card, AssistantMessage,
     CadImportWizardState, DesignSnapshot, HelpTopic,
 };
-use kthermo_core::optimize_uq::{
-    pareto_to_heatsink_params, run_pareto_optimization, ParetoOptConfig,
-};
-
-#[derive(Clone, Debug)]
-pub struct AutoTuneCandidate {
-    pub badge_ko: String,
-    pub badge_en: String,
-    pub summary_ko: String,
-    pub summary_en: String,
-    pub t_max_c: f64,
-    pub scene: ThermalScene3D,
-    pub heatsink_override: Option<HeatsinkParams>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlashPairUi {
@@ -149,9 +140,219 @@ pub enum AsyncJobOutput {
     DoeMatrix(Result<DoeMatrixResult, String>),
     RcNetwork(Result<ThermalRcNetwork, String>),
     VvBenchmarks(Result<BenchmarkSuiteResult, String>),
+    Airflow3d(Result<Box<Cfd3DSolution>, String>),
+    AutoTune(Result<Box<AutoTuneOutcome>, String>),
+    ClosedLoop(Result<Box<ClosedLoopOptResult>, String>),
+}
+
+/// Model files the app can open.
+pub const CAD_EXTENSIONS: &[&str] = &[
+    "kreate", "glb", "gltf", "3mf", "ply", "fbx", "step", "stp", "iges", "igs", "stl", "obj",
+];
+
+/// Background studies started by the user on top of the plain 3D solve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudyKind {
+    MeshConvergence,
+    DoeMatrix,
+    RcNetwork,
+    VvBenchmarks,
+    Airflow3d,
+}
+
+/// Everything Undo / Redo has to restore together: the scene alone is not enough, because the
+/// heatsink wizard and auto-tune rebuild geometry from the parameters next to it.
+#[derive(Clone, Debug)]
+pub struct SceneSnapshot {
+    pub scene: ThermalScene3D,
+    pub heatsink_params: HeatsinkParams,
+    pub battery_spec: BatteryColdplateSpec,
+    pub preset: ThermalPreset3D,
+    pub from_preset: bool,
+    pub target_temp_goal_c: f64,
+}
+
+impl SceneSnapshot {
+    fn approx_bytes(&self) -> usize {
+        self.scene
+            .bodies
+            .iter()
+            .map(|b| {
+                256 + 12 * (b.mesh.positions.len() + b.mesh.normals.len() + b.mesh.indices.len())
+            })
+            .sum()
+    }
+}
+
+const UNDO_MAX_STEPS: usize = 25;
+/// CAD assemblies can hold tens of megabytes of triangles, so history is bounded by size as well.
+const UNDO_MAX_BYTES: usize = if cfg!(target_os = "android") {
+    48 << 20
+} else {
+    256 << 20
+};
+
+/// Drops the oldest entries until the history fits, always keeping the latest step.
+fn trim_history(stack: &mut Vec<SceneSnapshot>, max_steps: usize, max_bytes: usize) {
+    let mut kept = 0usize;
+    let mut bytes = 0usize;
+    for snap in stack.iter().rev() {
+        bytes += snap.approx_bytes();
+        if kept > 0 && (kept >= max_steps || bytes > max_bytes) {
+            break;
+        }
+        kept += 1;
+    }
+    stack.drain(..stack.len() - kept);
+}
+
+/// Identifies the inputs a solution was computed from.
+fn scene_fingerprint(scene: &ThermalScene3D) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut json = |v: Vec<u8>| v.hash(&mut h);
+    let to_vec = |v: serde_json::Result<Vec<u8>>| v.unwrap_or_default();
+    json(to_vec(serde_json::to_vec(&(
+        scene.t_ambient_k,
+        scene.h_conv_w_m2_k,
+        scene.enable_radiation,
+        scene.insulate_bottom,
+        scene.grid_resolution,
+        scene.transient_duration_s,
+        scene.transient_dt_s,
+        scene.initial_temperature_k,
+        scene.default_contact_resistance_m2_k_w,
+    ))));
+    json(to_vec(serde_json::to_vec(&(
+        &scene.contact_interfaces,
+        &scene.face_bcs,
+        &scene.cfd,
+        &scene.probes,
+        &scene.criteria,
+    ))));
+    for b in &scene.bodies {
+        json(to_vec(serde_json::to_vec(&(
+            &b.name,
+            &b.material,
+            &b.shape,
+            b.heat_power_w,
+            b.fixed_temperature_k,
+            &b.custom_material,
+            &b.load_profile,
+        ))));
+        json(bytemuck::cast_slice(&b.mesh.positions).to_vec());
+        json(bytemuck::cast_slice(&b.mesh.indices).to_vec());
+    }
+    h.finish()
+}
+
+/// Predicted effect of each one-click remedy, filled in by a worker thread.
+pub struct FixAdvice {
+    scene_fp: u64,
+    pub fixes: Vec<CoolingFix>,
+    pub deltas: Vec<Option<Result<f64, String>>>,
+    rx: Option<mpsc::Receiver<(usize, Result<f64, String>)>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for FixAdvice {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Background solve that follows a slider while it is being dragged.
+struct LivePreview {
+    rx: mpsc::Receiver<Option<Box<ThermalSolution3D>>>,
+    cancel: Arc<AtomicBool>,
+    outdated: bool,
+}
+
+impl Drop for LivePreview {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+struct JobHandle {
+    progress: Arc<AtomicU8>,
+    stage: Arc<Mutex<String>>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct JobSpec {
+    is_solve: bool,
+    scene_fp: u64,
+    label: (&'static str, &'static str),
+    stage: (&'static str, &'static str),
+    start_pct: u8,
+}
+
+/// Whether a status message reports a problem, in either language.
+fn is_warning_text(msg: &str) -> bool {
+    const KO: [&str; 8] = [
+        "경고",
+        "주의",
+        "오류",
+        "실패",
+        "위험",
+        "초과",
+        "없습니다",
+        "않습니다",
+    ];
+    const EN: [&str; 9] = [
+        "warning",
+        "error",
+        "failed",
+        "cannot",
+        "exceed",
+        "danger",
+        "caution",
+        "not running",
+        "no running",
+    ];
+    let lower = msg.to_lowercase();
+    KO.iter().any(|w| msg.contains(w)) || EN.iter().any(|w| lower.contains(w))
+}
+
+/// The core solver reports its stage in Korean only; give the English UI an equivalent.
+fn solver_stage_text(lang: Lang, pct: u8, msg: &str) -> String {
+    if lang == Lang::Ko {
+        return msg.to_string();
+    }
+    if let Some((_, step)) = msg.split_once("스텝 ") {
+        return format!("Transient step {}", step.trim_end_matches('.'));
+    }
+    match pct {
+        0..=9 => "Building the grid...",
+        90..=99 => "Post-processing...",
+        100 => "Done",
+        _ => "Solving...",
+    }
+    .to_string()
+}
+
+/// True when `scene` still has the bodies `ThermalScene3D::from_heatsink(hp)` generates.
+fn is_heatsink_built_from(scene: &ThermalScene3D, hp: &HeatsinkParams) -> bool {
+    let built = ThermalScene3D::from_heatsink(hp);
+    let same = |a: f32, b: f32| (a - b).abs() < 1e-6;
+    built.bodies.len() == scene.bodies.len()
+        && built.bodies.iter().zip(&scene.bodies).all(|(a, b)| {
+            a.name == b.name
+                && a.mesh.positions.len() == b.mesh.positions.len()
+                && a.mesh
+                    .positions
+                    .iter()
+                    .zip(&b.mesh.positions)
+                    .all(|(p, q)| (0..3).all(|i| same(p[i], q[i])))
+        })
 }
 
 pub struct ActiveAsyncJob {
+    /// True for the plain 3D solve whose result replaces `solution_3d`.
+    pub is_solve: bool,
+    /// Fingerprint of the scene the job works on.
+    pub scene_fp: u64,
     pub label_ko: String,
     pub label_en: String,
     pub progress_pct: Arc<AtomicU8>,
@@ -207,12 +408,21 @@ pub struct AppState {
 
     // --- 3D Thermal FEA/FVM State ---
     pub active_preset_3d: ThermalPreset3D,
+    /// False once the scene comes from CAD, Kreate or a project instead of `active_preset_3d`.
+    pub scene_from_preset: bool,
     pub heatsink_params: HeatsinkParams,
     pub battery_spec: BatteryColdplateSpec,
     pub cooling_preset: CoolingEnvironmentPreset,
     pub scene_3d: ThermalScene3D,
-    pub solution_3d: Option<ThermalSolution3D>,
+    pub solution_3d: Option<Arc<ThermalSolution3D>>,
+    /// The scene changed but its solve failed or was stopped: `solution_3d` shows older inputs.
+    pub solution_stale: bool,
+    solution_fp: Option<u64>,
+    fix_advice: Option<FixAdvice>,
+    queued_study: Option<StudyKind>,
     pub mesh_dirty_gpu: bool,
+    /// Only colours changed; the geometry on the GPU is still right.
+    pub recolor_dirty_gpu: bool,
     pub camera: OrbitCamera,
     pub colormap: ColormapKind,
     pub field_mode: FieldMode3D,
@@ -245,8 +455,8 @@ pub struct AppState {
 
     // Async background solver & Undo/Redo history (v0.8.0)
     pub active_job: Option<ActiveAsyncJob>,
-    pub undo_stack: Vec<ThermalScene3D>,
-    pub redo_stack: Vec<ThermalScene3D>,
+    pub undo_stack: Vec<SceneSnapshot>,
+    pub redo_stack: Vec<SceneSnapshot>,
 
     // Face BC builder UI state
     pub new_bc_side: FaceSide,
@@ -263,6 +473,7 @@ pub struct AppState {
     pub convergence_study: Option<MeshConvergenceStudy>,
     pub doe_template: DoeTemplate,
     pub doe_result: Option<DoeMatrixResult>,
+    doe_fp: u64,
     pub warpage_scale: f32,
     pub last_warpage_um: f64,
     pub picked_point: Option<PickedSurfacePoint>,
@@ -314,6 +525,9 @@ pub struct AppState {
     pub kreate_auto_push_colors: bool,
     pub kreate_last_fingerprint: Option<u64>,
     pub kreate_last_poll: Option<Instant>,
+    kreate_poll_rx: Option<mpsc::Receiver<Option<(KreateEndpoint, KreateSceneSnapshot)>>>,
+    /// Kreate instance that wants the colours of the solve in progress.
+    kreate_colors_for: Option<KreateEndpoint>,
     pub kreate_contact_tim_r_mm2: f64,
     // --- Kreate Remote / Mobile Collaborative Session (`kreate-collab` TCP 7878) ---
     pub kreate_collab_address: String,
@@ -336,10 +550,9 @@ pub struct AppState {
     pub restart_requested: bool,
 
     // --- Adaptive White-Box UX, 2-Stage Live Drag Preview & 3D Direct Manipulation (v1.2.0) ---
-    pub surface_finish_preset: SurfaceFinishPreset,
-    pub last_committed_scene_3d: ThermalScene3D,
+    pub last_committed: SceneSnapshot,
     pub drag_undo_captured: bool,
-    pub last_preview_solve: Option<Instant>,
+    preview: Option<LivePreview>,
     pub is_preview_solution: bool,
     pub prev_t_max_c: Option<f64>,
     pub prev_r_theta_k_w: Option<f64>,
@@ -364,6 +577,8 @@ pub struct AppState {
     pub autosave_enabled: bool,
     pub has_autosave: bool,
     pub last_autosave_at: Option<Instant>,
+    autosave_dirty: bool,
+    autosave_worker: Option<std::thread::JoinHandle<bool>>,
     pub recent_projects: Vec<RecentProjectEntry>,
 }
 
@@ -372,9 +587,17 @@ impl Default for AppState {
         let heatsink_params = HeatsinkParams::default();
         let battery_spec = BatteryColdplateSpec::default();
         let scene_3d = ThermalScene3D::from_heatsink(&heatsink_params);
-        let last_committed_scene_3d = scene_3d.clone();
+        let last_committed = SceneSnapshot {
+            scene: scene_3d.clone(),
+            heatsink_params: heatsink_params.clone(),
+            battery_spec: battery_spec.clone(),
+            preset: ThermalPreset3D::CpuFinnedHeatsink,
+            from_preset: true,
+            target_temp_goal_c: 75.0,
+        };
         let hidden_bodies = vec![false; scene_3d.bodies.len()];
-        let solution_3d = solve_thermal_3d(&scene_3d).ok();
+        let solution_3d = solve_thermal_3d(&scene_3d).ok().map(Arc::new);
+        let solution_fp = solution_3d.is_some().then(|| scene_fingerprint(&scene_3d));
         let mut camera = OrbitCamera::default();
         let (init_min_c, init_max_c) = if let Some(ref sol) = solution_3d {
             camera.fit_bounds(sol.grid_min, sol.grid_max);
@@ -411,12 +634,18 @@ impl Default for AppState {
             mobile_touch_tool: MobileTouchTool::Orbit,
             mobile_ui_preview: false,
             active_preset_3d: ThermalPreset3D::CpuFinnedHeatsink,
+            scene_from_preset: true,
             heatsink_params,
             battery_spec,
             cooling_preset: CoolingEnvironmentPreset::StandardCoolingFan,
             scene_3d,
             solution_3d,
+            solution_stale: false,
+            solution_fp,
+            fix_advice: None,
+            queued_study: None,
             mesh_dirty_gpu: true,
+            recolor_dirty_gpu: false,
             camera,
             colormap: ColormapKind::Ironbow,
             field_mode: FieldMode3D::Temperature,
@@ -461,6 +690,7 @@ impl Default for AppState {
             convergence_study: None,
             doe_template: DoeTemplate::MaterialVsAirflow,
             doe_result: None,
+            doe_fp: 0,
             warpage_scale: 0.0,
             last_warpage_um: 0.0,
             picked_point: None,
@@ -504,6 +734,8 @@ impl Default for AppState {
             kreate_auto_push_colors: true,
             kreate_last_fingerprint,
             kreate_last_poll: None,
+            kreate_poll_rx: None,
+            kreate_colors_for: None,
             kreate_contact_tim_r_mm2: 25.0,
             kreate_collab_address: format!("127.0.0.1:{KREATE_COLLAB_DEFAULT_PORT}"),
             kreate_collab_room: "main".to_string(),
@@ -512,7 +744,7 @@ impl Default for AppState {
             kreate_collab_link: None,
             kreate_collab_status: String::new(),
             local_bridge_port: None,
-            status_toast: "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.".into(),
+            status_toast: ready_text(Lang::Ko).into(),
             update_settings: load_settings(),
             update_modal_open: false,
             update_status: UpdateUiStatus::Idle,
@@ -521,10 +753,9 @@ impl Default for AppState {
             update_progress: None,
             update_rx: None,
             restart_requested: false,
-            surface_finish_preset: SurfaceFinishPreset::BlackAnodizedHeatsink,
-            last_committed_scene_3d,
+            last_committed,
             drag_undo_captured: false,
-            last_preview_solve: None,
+            preview: None,
             is_preview_solution: false,
             prev_t_max_c: None,
             prev_r_theta_k_w: None,
@@ -547,6 +778,8 @@ impl Default for AppState {
             autosave_enabled: false,
             has_autosave: false,
             last_autosave_at: None,
+            autosave_dirty: false,
+            autosave_worker: None,
             recent_projects: Vec::new(),
         }
     }
@@ -574,7 +807,7 @@ impl AppState {
     }
 
     pub fn load_from_project(&mut self, proj: KThermoProject) {
-        self.scene_3d = proj.scene_3d;
+        self.push_undo_snapshot();
         self.heatsink_params = proj.heatsink_params;
         self.battery_spec = proj.battery_spec;
         self.cycle_cfg = proj.cycle_cfg;
@@ -589,177 +822,367 @@ impl AppState {
         self.recompute_psychrometrics();
         self.colormap = proj.colormap;
         self.kreate_assignments = proj.kreate_assignments;
-        let (mn, mx) = self.scene_3d.bounds();
-        self.camera.fit_bounds(mn, mx);
+        // Projects do not record which preset they started from; only the parametric heatsink
+        // matters, because its wizard regenerates the geometry from `heatsink_params`.
+        let preset = is_heatsink_built_from(&proj.scene_3d, &self.heatsink_params)
+            .then_some(ThermalPreset3D::CpuFinnedHeatsink);
+        self.install_scene(proj.scene_3d, preset);
         self.run_cycle_solver();
-        self.run_3d_solver();
+        self.start_3d_solver_async();
+    }
+
+    /// Restores the crash-recovery slot; a damaged file is reported instead of being ignored.
+    pub fn restore_autosave(&mut self) -> bool {
+        match load_autosave() {
+            Some(proj) => {
+                self.load_from_project(proj);
+                self.has_autosave = false;
+                self.status_toast = self
+                    .lang
+                    .pick(
+                        "자동저장 작업을 복원했습니다.",
+                        "Restored autosaved session.",
+                    )
+                    .into();
+                true
+            }
+            None => {
+                self.has_autosave = false;
+                self.status_toast = format!(
+                    "{}: {}",
+                    self.lang.pick(
+                        "자동저장 파일이 손상되어 복원할 수 없습니다",
+                        "The autosave file is damaged and cannot be restored",
+                    ),
+                    autosave_path().display()
+                );
+                false
+            }
+        }
     }
 
     pub fn load_mesh_file(&mut self, path: &std::path::Path) {
-        if is_kreate_native_extension(path) {
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ImportedCAD")
+            .to_string();
+        let (bodies, toast) = if is_kreate_native_extension(path) {
             match load_kreate_or_cad_file(
                 path,
                 SolidMaterialId::Aluminum6063,
                 &self.kreate_assignments,
             ) {
                 Ok(bodies) => {
-                    self.push_undo_snapshot();
-                    let title = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("KreateScene")
-                        .to_string();
                     let ext = path
                         .extension()
                         .and_then(|s| s.to_str())
                         .unwrap_or("kreate")
                         .to_ascii_uppercase();
                     let count = bodies.len();
-                    self.scene_3d = ThermalScene3D {
-                        title,
-                        bodies,
-                        ..ThermalScene3D::default()
-                    };
-                    self.sync_hidden_bodies_len();
-                    let (mn, mx) = self.scene_3d.bounds();
-                    self.scene_3d.probes = vec![ThermalProbe {
-                        name: "TC1_Center".into(),
-                        pos_m: [
-                            0.5 * (mn[0] + mx[0]),
-                            0.5 * (mn[1] + mx[1]),
-                            0.5 * (mn[2] + mx[2]),
-                        ],
-                    }];
-                    self.convergence_study = None;
-                    self.doe_result = None;
-                    self.camera.fit_bounds(mn, mx);
-                    self.run_3d_solver();
-                    self.tab = WorkspaceTab::Thermal3D;
-                    if self.ux_level == UxLevel::Beginner {
-                        self.cad_import_wizard =
-                            Some(CadImportWizardState::from_scene(&self.scene_3d));
-                    }
-                    self.status_toast = format!(
-                        "Kreate 네이티브({ext}) 불러오기 완료 ({count}개 부품 · 3D 열해석 완료)"
-                    );
-                }
-                Err(e) => self.status_toast = e,
-            }
-            return;
-        }
-        match import_cad_assembly_with_unit(path, self.cad_import_unit) {
-            Ok(asm) => {
-                let title = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("ImportedCAD")
-                    .to_string();
-                let solid_count = asm.solids.len();
-                let mut bodies: Vec<BodyPart> = asm
-                    .solids
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, s)| {
-                        let mat = infer_material_from_name(&s.name)
-                            .unwrap_or(SolidMaterialId::Aluminum6063);
-                        let is_die = s.name.to_ascii_lowercase().contains("die")
-                            || s.name.to_ascii_lowercase().contains("cpu")
-                            || s.name.to_ascii_lowercase().contains("chip")
-                            || s.name.to_ascii_lowercase().contains("cell");
-                        BodyPart {
-                            name: s.name,
-                            material: mat,
-                            mesh: s.mesh,
-                            shape: VolumeShape::CustomMesh,
-                            heat_power_w: if is_die || (solid_count == 1 && idx == 0) {
-                                45.0
-                            } else {
-                                0.0
-                            },
-                            fixed_temperature_k: None,
-                            custom_material: None,
-                            load_profile: HeatLoadProfile::Constant,
+                    let toast = match self.lang {
+                        Lang::Ko => format!(
+                            "Kreate 네이티브({ext}) 불러오기 완료 ({count}개 부품 · 열해석 시작)"
+                        ),
+                        Lang::En => {
+                            format!("Loaded native Kreate {ext} ({count} bodies · solving)")
                         }
-                    })
-                    .collect();
-                if bodies.iter().all(|b| b.heat_power_w <= 0.0) {
-                    if let Some(first) = bodies.first_mut() {
-                        first.heat_power_w = 45.0;
-                    }
+                    };
+                    (bodies, toast)
                 }
-                self.scene_3d = ThermalScene3D {
-                    title,
-                    bodies,
-                    ..ThermalScene3D::default()
-                };
-                let (mn, mx) = self.scene_3d.bounds();
-                self.scene_3d.probes = vec![ThermalProbe {
-                    name: "TC1_Center".into(),
-                    pos_m: [
-                        0.5 * (mn[0] + mx[0]),
-                        0.5 * (mn[1] + mx[1]),
-                        0.5 * (mn[2] + mx[2]),
-                    ],
-                }];
-                self.convergence_study = None;
-                self.doe_result = None;
-                self.camera.fit_bounds(mn, mx);
-                self.run_3d_solver();
-                if self.ux_level == UxLevel::Beginner {
-                    self.cad_import_wizard = Some(CadImportWizardState::from_scene(&self.scene_3d));
+                Err(e) => {
+                    self.status_toast = e;
+                    return;
                 }
-                self.status_toast = format!(
-                    "{} 불러오기 완료 ({}개 솔리드 | 단위: {}, ×{:.4}, 원본 최대 {:.1})",
-                    asm.format.label(),
-                    solid_count,
-                    asm.applied_unit.label_ko(),
-                    asm.scale_factor,
-                    asm.raw_max_dim
-                );
             }
-            Err(e) => self.status_toast = format!("{e}"),
+        } else {
+            match import_cad_assembly_with_unit(path, self.cad_import_unit) {
+                Ok(asm) => {
+                    let solid_count = asm.solids.len();
+                    let mut bodies: Vec<BodyPart> = asm
+                        .solids
+                        .into_iter()
+                        .map(|s| {
+                            let low = s.name.to_ascii_lowercase();
+                            let is_source = ["die", "cpu", "chip", "cell"]
+                                .iter()
+                                .any(|k| low.contains(k));
+                            BodyPart {
+                                material: infer_material_from_name(&s.name)
+                                    .unwrap_or(SolidMaterialId::Aluminum6063),
+                                name: s.name,
+                                mesh: s.mesh,
+                                shape: VolumeShape::CustomMesh,
+                                heat_power_w: if is_source { 45.0 } else { 0.0 },
+                                fixed_temperature_k: None,
+                                custom_material: None,
+                                load_profile: HeatLoadProfile::Constant,
+                            }
+                        })
+                        .collect();
+                    if bodies.iter().all(|b| b.heat_power_w <= 0.0) {
+                        if let Some(first) = bodies.first_mut() {
+                            first.heat_power_w = 45.0;
+                        }
+                    }
+                    let toast = match self.lang {
+                        Lang::Ko => format!(
+                            "{} 불러오기 완료 ({}개 솔리드 | 단위: {}, ×{:.4}, 원본 최대 {:.1} | 발열원당 45 W 가정)",
+                            asm.format.label(),
+                            solid_count,
+                            asm.applied_unit.label_ko(),
+                            asm.scale_factor,
+                            asm.raw_max_dim
+                        ),
+                        Lang::En => format!(
+                            "Loaded {} ({} solids | unit: {}, ×{:.4}, raw max {:.1} | assuming 45 W per heat source)",
+                            asm.format.label(),
+                            solid_count,
+                            asm.applied_unit.label_en(),
+                            asm.scale_factor,
+                            asm.raw_max_dim
+                        ),
+                    };
+                    (bodies, toast)
+                }
+                Err(e) => {
+                    self.status_toast = format!("{e}");
+                    return;
+                }
+            }
+        };
+        let mut scene = ThermalScene3D {
+            title,
+            bodies,
+            ..ThermalScene3D::default()
+        };
+        let (mn, mx) = scene.bounds();
+        scene.probes = vec![ThermalProbe {
+            name: "TC1_Center".into(),
+            pos_m: [
+                0.5 * (mn[0] + mx[0]),
+                0.5 * (mn[1] + mx[1]),
+                0.5 * (mn[2] + mx[2]),
+            ],
+        }];
+        self.replace_scene(scene, None);
+        self.start_3d_solver_async();
+        self.tab = WorkspaceTab::Thermal3D;
+        if self.ux_level == UxLevel::Beginner {
+            self.cad_import_wizard = Some(CadImportWizardState::from_scene(&self.scene_3d));
         }
+        self.status_toast = toast;
     }
 
     /// Switches the active 3D preset, fits camera bounds, resets target temp goal, and solves asynchronously.
     pub fn select_3d_preset(&mut self, p: ThermalPreset3D) {
-        self.push_undo_snapshot();
-        self.active_preset_3d = p;
-        self.scene_3d = if p == ThermalPreset3D::CpuFinnedHeatsink {
+        let scene = if p == ThermalPreset3D::CpuFinnedHeatsink {
             ThermalScene3D::from_heatsink(&self.heatsink_params)
         } else {
             ThermalScene3D::from_preset(p)
         };
+        self.replace_scene(scene, Some(p));
         self.target_temp_goal_c = p.default_target_temp_c();
-        self.autotune_candidates.clear();
-        self.last_committed_scene_3d = self.scene_3d.clone();
-        self.sync_hidden_bodies_len();
-        let (mn, mx) = self.scene_3d.bounds();
-        self.camera.fit_bounds(mn, mx);
-        self.convergence_study = None;
-        self.doe_result = None;
-        self.mesh_dirty_gpu = true;
         self.start_3d_solver_async();
     }
 
-    /// Atomically writes the crash-recovery autosave slot (throttled to at most once per 15s).
-    pub fn maybe_write_autosave(&mut self) {
-        if !self.autosave_enabled {
-            return;
+    /// True while the scene is the parametric heatsink, i.e. while regenerating it from
+    /// `heatsink_params` cannot destroy a model the user brought in.
+    pub fn is_parametric_heatsink(&self) -> bool {
+        self.scene_from_preset && self.active_preset_3d == ThermalPreset3D::CpuFinnedHeatsink
+    }
+
+    /// Replaces the model with a different one (undoable) and forgets what was computed for the
+    /// old one. The caller starts the solve.
+    pub fn replace_scene(&mut self, scene: ThermalScene3D, preset: Option<ThermalPreset3D>) {
+        self.push_undo_snapshot();
+        self.install_scene(scene, preset);
+    }
+
+    fn install_scene(&mut self, scene: ThermalScene3D, preset: Option<ThermalPreset3D>) {
+        self.stop_active_job();
+        if let Some(p) = preset {
+            self.active_preset_3d = p;
+        }
+        self.scene_from_preset = preset.is_some();
+        self.scene_3d = scene;
+        self.cooling_preset = CoolingEnvironmentPreset::from_h(self.scene_3d.h_conv_w_m2_k);
+        self.forget_model_state();
+        let (mn, mx) = self.scene_3d.bounds();
+        self.camera.fit_bounds(mn, mx);
+        self.commit_scene();
+    }
+
+    /// Watts of the heat load that the grid failed to resolve, as `(expected, resolved)`.
+    pub fn unresolved_heat_w(&self) -> Option<(f64, f64)> {
+        if self.is_preview_solution || self.solution_stale || self.active_job.is_some() {
+            return None;
+        }
+        let sol = self.solution_3d.as_ref()?;
+        lost_heat_w(&self.scene_3d, sol)
+    }
+
+    /// Why the numbers on screen must not be read as the answer for the current inputs:
+    /// `(chip, explanation)`. A verdict badge is not shown next to it.
+    pub fn solution_warning(&self) -> Option<(String, String)> {
+        let lang = self.lang;
+        if self.solution_stale {
+            return Some((
+                lang.pick("⚠ 변경 전 조건", "⚠ Previous inputs").into(),
+                lang.pick(
+                    "마지막 변경의 해석이 끝나지 않아 이전 조건의 결과를 보여주고 있습니다. [▶ 해석]을 다시 누르세요.",
+                    "The solve for the last change did not finish, so these results belong to the previous inputs. Press Solve again.",
+                )
+                .into(),
+            ));
+        }
+        let (want, got) = self.unresolved_heat_w()?;
+        Some((
+            lang.pick("⚠ 격자 부족", "⚠ Grid too coarse").into(),
+            match lang {
+                Lang::Ko => format!(
+                    "발열 {want:.1} W 중 {got:.1} W만 격자에 반영되어 온도가 실제보다 낮게 나옵니다. FVM 격자 해상도를 높이세요."
+                ),
+                Lang::En => format!(
+                    "Only {got:.1} of {want:.1} W reached the grid, so temperatures are too low. Increase the FVM grid resolution."
+                ),
+            },
+        ))
+    }
+
+    /// Switches Korean/English. The status line is a finished sentence, so it is written anew.
+    pub fn switch_language(&mut self) {
+        self.lang = match self.lang {
+            Lang::Ko => Lang::En,
+            Lang::En => Lang::Ko,
+        };
+        self.status_toast = match self.solution_3d {
+            Some(ref sol) if !self.solution_stale && !self.is_preview_solution => {
+                diagnosis(self.lang, sol)
+            }
+            _ => ready_text(self.lang).into(),
+        };
+    }
+
+    /// The solution if it belongs to the inputs on screen; otherwise tells the user why reports,
+    /// exports and follow-up analyses have to wait.
+    pub fn current_solution(&mut self) -> Option<Arc<ThermalSolution3D>> {
+        let lang = self.lang;
+        let solving = self.active_job.as_ref().is_some_and(|j| j.is_solve);
+        let reason = if solving {
+            lang.pick(
+                "3D 해석이 진행 중입니다 — 끝난 뒤 다시 시도해 주세요",
+                "Cannot continue yet — the 3D solve is still running",
+            )
+        } else if self.solution_3d.is_none() {
+            lang.pick(
+                "3D 해석 결과가 없습니다 — 먼저 [▶ 해석]을 실행하세요",
+                "Cannot continue without a 3D result — press Solve first",
+            )
+        } else if self.solution_stale
+            || self.is_preview_solution
+            || self.solution_fp != Some(scene_fingerprint(&self.scene_3d))
+        {
+            lang.pick(
+                "입력이 바뀌어 화면의 결과와 맞지 않습니다 — [▶ 해석]을 다시 실행하세요",
+                "Cannot continue: the inputs changed since the last result — press Solve again",
+            )
+        } else {
+            return self.solution_3d.clone();
+        };
+        self.status_toast = reason.into();
+        None
+    }
+
+    /// Drops every result and selection that belongs to the previous model.
+    fn forget_model_state(&mut self) {
+        self.preview = None;
+        self.hidden_bodies = vec![false; self.scene_3d.bodies.len()];
+        self.solution_3d = None;
+        self.solution_fp = None;
+        self.solution_stale = false;
+        self.is_preview_solution = false;
+        self.transient_frame_idx = None;
+        self.transient_playing = false;
+        self.cached_display_mesh = None;
+        self.prev_t_max_c = None;
+        self.prev_r_theta_k_w = None;
+        self.prev_dp_pa = None;
+        self.autotune_candidates.clear();
+        self.doe_result = None;
+        self.fan_op = None;
+        self.queued_study = None;
+        self.selected_body_3d = None;
+        self.cae.picked_face = None;
+        self.cae.topo_preview_active = false;
+        self.new_bc_body_idx = 0;
+        self.forget_derived_results();
+        self.mesh_dirty_gpu = true;
+    }
+
+    /// Drops analyses derived from one particular solution once the inputs differ.
+    fn forget_derived_results(&mut self) {
+        self.convergence_study = None;
+        self.rc_network = None;
+        self.fix_advice = None;
+        self.hover_point = None;
+        self.picked_point = None;
+        self.cae.ab_diff = None;
+        self.cae.cut_plane_2d = None;
+        self.cae.flir_result = None;
+        self.cae.cfd3d_result = None;
+        self.cae.s2s_result = None;
+        self.cae.delphi_ctm = None;
+        self.cae.uq_result = None;
+        self.cae.stretched_grid_info = None;
+    }
+
+    /// Writes the crash-recovery slot on a worker thread, at most once per 15 s.
+    ///
+    /// Returns the time until the next write is due, or `None` when nothing is waiting. While a
+    /// previous session can still be restored its file is left alone.
+    pub fn tick_autosave(&mut self) -> Option<std::time::Duration> {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+        if !self.autosave_pending() {
+            return None;
+        }
+        if let Some(t) = self.last_autosave_at {
+            let left = INTERVAL.saturating_sub(t.elapsed());
+            if !left.is_zero() {
+                return Some(left);
+            }
         }
         if self
-            .last_autosave_at
-            .is_some_and(|t| t.elapsed().as_secs_f32() < 15.0)
+            .autosave_worker
+            .as_ref()
+            .is_some_and(|w| !w.is_finished())
         {
-            return;
+            return Some(std::time::Duration::from_secs(1));
         }
-        if write_autosave(&self.to_project()).is_ok() {
-            self.has_autosave = true;
-            self.last_autosave_at = Some(Instant::now());
+        self.autosave_dirty = false;
+        self.last_autosave_at = Some(Instant::now());
+        let project = self.to_project();
+        self.autosave_worker = Some(std::thread::spawn(move || write_autosave(&project).is_ok()));
+        None
+    }
+
+    fn autosave_pending(&self) -> bool {
+        let previous_session_on_offer = self.has_autosave && self.undo_stack.is_empty();
+        self.autosave_enabled && self.autosave_dirty && !previous_session_on_offer
+    }
+
+    /// Writes unsaved changes immediately; called before the process may end.
+    pub fn flush_autosave(&mut self) {
+        if let Some(w) = self.autosave_worker.take() {
+            let _ = w.join();
+        }
+        if self.autosave_pending() && write_autosave(&self.to_project()).is_ok() {
+            self.autosave_dirty = false;
         }
     }
 
     pub fn recompute_psychrometrics(&mut self) {
+        self.autosave_dirty = true;
         let inlet = psychro_from_tdb_rh(
             self.psychro_tdb_c + 273.15,
             self.psychro_rh_pct * 0.01,
@@ -828,7 +1251,7 @@ impl AppState {
             let cur = self.transient_frame_idx.unwrap_or(0);
             let next = (cur + steps) % n_frames;
             self.transient_frame_idx = Some(next);
-            self.mesh_dirty_gpu = true;
+            self.recolor_dirty_gpu = true;
         }
         true
     }
@@ -837,25 +1260,70 @@ impl AppState {
         self.hidden_bodies.resize(self.scene_3d.bodies.len(), false);
     }
 
-    pub fn push_undo_snapshot(&mut self) {
-        self.capture_delta_reference();
-        if self.undo_stack.len() >= 25 {
-            self.undo_stack.remove(0);
+    pub(crate) fn scene_snapshot(&self) -> SceneSnapshot {
+        SceneSnapshot {
+            scene: self.scene_3d.clone(),
+            heatsink_params: self.heatsink_params.clone(),
+            battery_spec: self.battery_spec.clone(),
+            preset: self.active_preset_3d,
+            from_preset: self.scene_from_preset,
+            target_temp_goal_c: self.target_temp_goal_c,
         }
-        self.undo_stack.push(self.scene_3d.clone());
+    }
+
+    /// Remembers the current scene as the state the next Undo step returns to.
+    pub fn commit_scene(&mut self) {
+        self.last_committed = self.scene_snapshot();
+        self.autosave_dirty = true;
+    }
+
+    fn push_history(&mut self, snap: SceneSnapshot) {
+        self.capture_delta_reference();
+        self.undo_stack.push(snap);
+        trim_history(&mut self.undo_stack, UNDO_MAX_STEPS, UNDO_MAX_BYTES);
         self.redo_stack.clear();
+    }
+
+    /// Records the current scene; call this *before* changing it.
+    pub fn push_undo_snapshot(&mut self) {
+        let snap = self.scene_snapshot();
+        self.push_history(snap);
+    }
+
+    /// Records the last committed scene; for widgets that have already changed `scene_3d`.
+    pub fn push_undo_before_edit(&mut self) {
+        let snap = self.last_committed.clone();
+        self.push_history(snap);
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, snap: SceneSnapshot) {
+        let other_model = snap.preset != self.active_preset_3d
+            || snap.from_preset != self.scene_from_preset
+            || snap.scene.title != self.scene_3d.title;
+        self.stop_active_job();
+        self.scene_3d = snap.scene;
+        self.heatsink_params = snap.heatsink_params;
+        self.battery_spec = snap.battery_spec;
+        self.active_preset_3d = snap.preset;
+        self.scene_from_preset = snap.from_preset;
+        self.target_temp_goal_c = snap.target_temp_goal_c;
+        self.drag_undo_captured = false;
+        self.selected_body_3d = None;
+        if other_model {
+            self.forget_model_state();
+            let (mn, mx) = self.scene_3d.bounds();
+            self.camera.fit_bounds(mn, mx);
+        }
+        self.sync_hidden_bodies_len();
+        self.start_3d_solver_async();
     }
 
     pub fn undo_3d(&mut self) {
         if let Some(prev) = self.undo_stack.pop() {
             self.capture_delta_reference();
-            self.redo_stack.push(self.scene_3d.clone());
-            self.scene_3d = prev;
-            self.last_committed_scene_3d = self.scene_3d.clone();
-            self.drag_undo_captured = false;
-            self.selected_body_3d = None;
-            self.sync_hidden_bodies_len();
-            self.start_3d_solver_async();
+            self.redo_stack.push(self.scene_snapshot());
+            trim_history(&mut self.redo_stack, UNDO_MAX_STEPS, UNDO_MAX_BYTES);
+            self.restore_snapshot(prev);
             self.status_toast = self
                 .lang
                 .pick("실행 취소(Undo) 적용", "Undid last 3D scene change")
@@ -866,13 +1334,9 @@ impl AppState {
     pub fn redo_3d(&mut self) {
         if let Some(next) = self.redo_stack.pop() {
             self.capture_delta_reference();
-            self.undo_stack.push(self.scene_3d.clone());
-            self.scene_3d = next;
-            self.last_committed_scene_3d = self.scene_3d.clone();
-            self.drag_undo_captured = false;
-            self.selected_body_3d = None;
-            self.sync_hidden_bodies_len();
-            self.start_3d_solver_async();
+            self.undo_stack.push(self.scene_snapshot());
+            trim_history(&mut self.undo_stack, UNDO_MAX_STEPS, UNDO_MAX_BYTES);
+            self.restore_snapshot(next);
             self.status_toast = self
                 .lang
                 .pick("다시 실행(Redo) 적용", "Redid 3D scene change")
@@ -929,57 +1393,91 @@ impl AppState {
         }
     }
 
-    /// Fast (<15ms) 14³ steady-state live preview executed at ~18–20 Hz while actively dragging a slider.
-    /// Zero compromise on accuracy: the moment the user releases the slider, `start_3d_solver_async` runs at 100% full resolution!
+    /// Solves the scene being dragged on a worker thread and shows it as a preview.
+    ///
+    /// One preview runs at a time; changes made meanwhile are picked up by the next one, so the
+    /// UI thread never waits for the solver and the newest slider position always wins.
     pub fn run_3d_fast_preview(&mut self) {
-        if self
-            .last_preview_solve
-            .is_some_and(|t| t.elapsed().as_millis() < 48)
-        {
+        self.stop_active_job();
+        if let Some(ref mut p) = self.preview {
+            p.outdated = true;
             return;
         }
-        if let Some(ref prev) = self.active_job {
-            prev.cancel_flag.store(true, Ordering::Relaxed);
-        }
-        self.active_job = None;
+        let scene = quick_scene(&self.scene_3d);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let sol = solve_thermal_3d_with_progress(&scene, Some(&stop), &|_, _| {}).ok();
+            let sol = sol.filter(|s| lost_heat_w(&scene, s).is_none());
+            let _ = tx.send(sol.map(Box::new));
+        });
+        self.preview = Some(LivePreview {
+            rx,
+            cancel,
+            outdated: false,
+        });
+    }
 
-        let mut preview_scene = self.scene_3d.clone();
-        preview_scene.grid_resolution = preview_scene.grid_resolution.min(14);
-        preview_scene.transient_duration_s = 0.0;
+    pub fn preview_running(&self) -> bool {
+        self.preview.is_some()
+    }
 
-        if let Ok(sol) = solve_thermal_3d(&preview_scene) {
+    pub fn fix_advice_running(&self) -> bool {
+        self.fix_advice.as_ref().is_some_and(|a| a.rx.is_some())
+    }
+
+    /// Everything has to be uploaded again because the GPU device is new.
+    pub fn mark_gpu_dirty(&mut self) {
+        self.mesh_dirty_gpu = true;
+        self.cae.iso_dirty_gpu = self.cae.show_isosurface;
+        self.cae.cfd3d_dirty_gpu = self.cae.cfd3d_result.is_some();
+    }
+
+    /// Shows a finished preview and starts the next one if the slider moved on. Returns `true`
+    /// while a preview is running.
+    pub fn poll_preview(&mut self) -> bool {
+        let Some(ref p) = self.preview else {
+            return false;
+        };
+        let sol = match p.rx.try_recv() {
+            Ok(sol) => sol,
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        let outdated = p.outdated;
+        self.preview = None;
+        if let Some(sol) = sol {
             if !self.lock_color_range {
                 self.manual_color_min = (sol.t_min_k - 273.15) as f32;
                 self.manual_color_max = (sol.t_max_k - 273.15) as f32;
             }
-            self.solution_3d = Some(sol);
+            self.transient_frame_idx = None;
+            self.transient_playing = false;
+            self.solution_3d = Some(Arc::from(sol));
             self.is_preview_solution = true;
-            self.sync_hidden_bodies_len();
             self.mesh_dirty_gpu = true;
-            self.last_preview_solve = Some(Instant::now());
         }
+        if outdated {
+            self.run_3d_fast_preview();
+        }
+        self.preview.is_some()
     }
 
     /// Unified 2-stage handler for [`SmartChange`]:
-    /// - Captures a single coalesced Undo snapshot (`last_committed_scene_3d`) on drag start
-    /// - Updates 3D heatmap live in `<15ms` while dragging (`preview_changed`)
+    /// - Captures a single coalesced Undo snapshot (`last_committed`) on drag start
+    /// - Updates 3D heatmap live while dragging (`preview_changed`)
     /// - Launches full-precision background 3D FVM+CFD+Transient solve on release/button (`committed`).
     pub fn apply_3d_smart_change(&mut self, ch: SmartChange) {
         if !ch.any() {
             return;
         }
         if !self.drag_undo_captured {
-            self.capture_delta_reference();
-            if self.undo_stack.len() >= 25 {
-                self.undo_stack.remove(0);
-            }
-            self.undo_stack.push(self.last_committed_scene_3d.clone());
-            self.redo_stack.clear();
+            self.push_undo_before_edit();
             self.drag_undo_captured = true;
         }
         if ch.committed {
             self.drag_undo_captured = false;
-            self.last_committed_scene_3d = self.scene_3d.clone();
             self.cooling_preset = CoolingEnvironmentPreset::from_h(self.scene_3d.h_conv_w_m2_k);
             self.start_3d_solver_async();
         } else if ch.preview_changed {
@@ -988,342 +1486,290 @@ impl AppState {
     }
 
     /// Goal-Driven Reverse Thermal Design ("몇 도 이하로 낮추고 싶으신가요?"):
-    /// Generates 3 physics-verified candidate solutions (Balanced/Lightweight, Quiet/Low-Flow, Max-Cooling)
-    /// for BOTH parametric heatsinks (via NSGA-II + 3D FVM verification) and arbitrary 3D CAD assemblies!
+    /// searches three alternatives on a worker thread, each verified by a coarse 3D solve.
     pub fn run_goal_driven_autotune(&mut self) {
         if self.cae.baseline_solution.is_none() {
             self.pin_current_as_baseline();
-        } else {
-            self.capture_delta_reference();
         }
-        self.push_undo_snapshot();
-
-        let goal_c = self.target_temp_goal_c.clamp(35.0, 600.0);
-        let mut cands = Vec::new();
-
-        if self.active_preset_3d == ThermalPreset3D::CpuFinnedHeatsink {
-            let q_w = self
-                .scene_3d
-                .bodies
-                .iter()
-                .filter(|b| b.fixed_temperature_k.is_none())
-                .map(|b| b.heat_power_w)
-                .sum::<f64>()
-                .max(10.0);
-            let p_cfg = ParetoOptConfig {
-                heat_load_w: q_w,
-                t_ambient_c: self.scene_3d.t_ambient_k - 273.15,
-                max_temp_limit_c: goal_c,
-                fin_count_range: (6, 26),
-                fin_height_mm_range: (12.0, 60.0),
-                velocity_m_s_range: (1.0, 7.5),
-                ..self.cae.pareto_cfg.clone()
-            };
-            let pr = run_pareto_optimization(&p_cfg);
-
-            // Pick 3 distinct options: 1) Knee/Lightweight meeting goal, 2) Quietest fan meeting goal+2°C, 3) Coolest Copper/Max
-            let light_pt = pr
-                .pareto_front
-                .iter()
-                .filter(|p| p.t_max_c <= goal_c)
-                .min_by(|a, b| a.mass_g.total_cmp(&b.mass_g))
-                .cloned()
-                .unwrap_or_else(|| pr.knee_design.clone());
-            let quiet_pt = pr
-                .pareto_front
-                .iter()
-                .filter(|p| p.t_max_c <= goal_c + 2.0)
-                .min_by(|a, b| a.air_velocity_m_s.total_cmp(&b.air_velocity_m_s))
-                .cloned()
-                .unwrap_or_else(|| pr.knee_design.clone());
-            let cool_pt = pr
-                .pareto_front
-                .iter()
-                .min_by(|a, b| a.t_max_c.total_cmp(&b.t_max_c))
-                .cloned()
-                .unwrap_or_else(|| pr.knee_design.clone());
-
-            self.cae.pareto_cfg = p_cfg.clone();
-            self.cae.pareto_result = Some(pr);
-
-            for (idx, (pt, b_ko, b_en, use_cu)) in [
-                (&light_pt, "경량·균형 추천", "Balanced Light", false),
-                (&quiet_pt, "● 저소음·저풍속", "● Quiet Fan", false),
-                (&cool_pt, "❄ 최대냉각(구리)", "❄ Max Cool (Cu)", true),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let mut hp = pareto_to_heatsink_params(&p_cfg, pt);
-                if use_cu {
-                    hp.material = SolidMaterialId::CopperC10200;
-                }
-                let mut sc = ThermalScene3D::from_heatsink(&hp);
-                sc.grid_resolution = self.scene_3d.grid_resolution;
-                sc.cfd.enabled = true;
-                sc.cfd.inlet_velocity_m_s = pt.air_velocity_m_s;
-                sc.h_conv_w_m2_k = (14.0 + 16.0 * pt.air_velocity_m_s).clamp(18.0, 180.0);
-
-                let mut eval_sc = sc.clone();
-                eval_sc.grid_resolution = 16;
-                eval_sc.transient_duration_s = 0.0;
-                let t_est = solve_thermal_3d(&eval_sc)
-                    .map(|s| s.t_max_k - 273.15)
-                    .unwrap_or(pt.t_max_c);
-                let mat_ko = if use_cu { "구리" } else { "Al6063" };
-                let mat_en = if use_cu { "Cu" } else { "Al6063" };
-                cands.push(AutoTuneCandidate {
-                    badge_ko: if idx == 0 {
-                        format!("★ {b_ko}")
-                    } else {
-                        b_ko.to_string()
-                    },
-                    badge_en: if idx == 0 {
-                        format!("★ {b_en}")
-                    } else {
-                        b_en.to_string()
-                    },
-                    summary_ko: format!(
-                        "{mat_ko} 핀 {}개 · 높이 {:.0}mm · {:.1}m/s → {:.1}°C ({:.0}g)",
-                        hp.fin_count,
-                        hp.fin_height_m * 1e3,
-                        pt.air_velocity_m_s,
-                        t_est,
-                        pt.mass_g * if use_cu { 3.3 } else { 1.0 }
-                    ),
-                    summary_en: format!(
-                        "{mat_en} {} fins · {:.0}mm · {:.1}m/s → {:.1}°C",
-                        hp.fin_count,
-                        hp.fin_height_m * 1e3,
-                        pt.air_velocity_m_s,
-                        t_est
-                    ),
-                    t_max_c: t_est,
-                    scene: sc,
-                    heatsink_override: Some(hp),
+        self.autotune_candidates.clear();
+        self.commit_scene();
+        let req = AutoTuneRequest {
+            scene: self.scene_3d.clone(),
+            heatsink: self
+                .is_parametric_heatsink()
+                .then(|| self.heatsink_params.clone()),
+            pareto_cfg: self.cae.pareto_cfg.clone(),
+            goal_c: self.target_temp_goal_c,
+        };
+        let fp = scene_fingerprint(&req.scene);
+        self.spawn_job(
+            JobSpec {
+                is_solve: false,
+                scene_fp: fp,
+                label: ("목표 온도 역설계 중", "Auto-Tuning to Goal"),
+                stage: (
+                    "후보 설계를 실제 해석으로 비교하는 중...",
+                    "Comparing candidate designs by solving them...",
+                ),
+                start_pct: 1,
+            },
+            move |job| {
+                let res = propose_designs(&req, &job.cancel, &|pct| {
+                    job.progress.store(pct, Ordering::Relaxed)
                 });
-            }
-        } else if self.scene_3d.t_ambient_k - 273.15 > goal_c + 20.0
-            && self
-                .scene_3d
-                .bodies
-                .iter()
-                .any(|b| b.fixed_temperature_k.is_some())
-        {
-            // Hot-gas turbine / heat-shield regime (T_ambient > T_goal with internal cooled channels):
-            // Bisection search on internal cooling channel temperature + TBC film-cooling h reduction.
-            let eval_temp = |mut sc: ThermalScene3D| -> f64 {
-                sc.grid_resolution = 15;
-                sc.transient_duration_s = 0.0;
-                solve_thermal_3d(&sc)
-                    .map(|s| s.t_max_k - 273.15)
-                    .unwrap_or(goal_c + 15.0)
-            };
-            let mut lo_tc = 150.0_f64;
-            let mut hi_tc = (goal_c - 30.0).max(200.0);
-            for _ in 0..8 {
-                let mid_c = 0.5 * (lo_tc + hi_tc);
-                let mut test_sc = self.scene_3d.clone();
-                for b in &mut test_sc.bodies {
-                    if b.fixed_temperature_k.is_some() {
-                        b.fixed_temperature_k = Some(mid_c + 273.15);
-                    }
-                }
-                if eval_temp(test_sc) > goal_c {
-                    hi_tc = mid_c;
-                } else {
-                    lo_tc = mid_c;
-                }
-            }
-            let req_bleed_c = lo_tc.clamp(150.0, 900.0);
-            let mut sc1 = self.scene_3d.clone();
-            for b in &mut sc1.bodies {
-                if b.fixed_temperature_k.is_some() {
-                    b.fixed_temperature_k = Some(req_bleed_c + 273.15);
-                }
-            }
-            let t1 = eval_temp(sc1.clone());
-            cands.push(AutoTuneCandidate {
-                badge_ko: "★ ❄ 내부 블리드 냉각 최적화".into(),
-                badge_en: "★ ❄ Internal Bleed Cooling".into(),
-                summary_ko: format!("내부 냉각채널 {req_bleed_c:.0}°C 설정 → 예상 최고 {t1:.1}°C"),
-                summary_en: format!("Coolant channels {req_bleed_c:.0}°C → Est. {t1:.1}°C"),
-                t_max_c: t1,
-                scene: sc1,
-                heatsink_override: None,
-            });
+                AsyncJobOutput::AutoTune(res.map(Box::new))
+            },
+        );
+    }
 
-            let mut sc2 = self.scene_3d.clone();
-            sc2.h_conv_w_m2_k = (sc2.h_conv_w_m2_k * 0.72).max(180.0);
-            let t2 = eval_temp(sc2.clone());
-            cands.push(AutoTuneCandidate {
-                badge_ko: "◎ 열차폐·막냉각(TBC) 강화".into(),
-                badge_en: "◎ Enhanced TBC / Film Cool".into(),
-                summary_ko: format!(
-                    "외부 고온가스 유효 h={:.0} W/m²K 저감 → 예상 {t2:.1}°C",
-                    sc2.h_conv_w_m2_k
-                ),
-                summary_en: format!(
-                    "Film-cooled gas h={:.0} W/m²K → Est. {t2:.1}°C",
-                    sc2.h_conv_w_m2_k
-                ),
-                t_max_c: t2,
-                scene: sc2,
-                heatsink_override: None,
-            });
-
-            let mut sc3 = self.scene_3d.clone();
-            sc3.h_conv_w_m2_k = (sc3.h_conv_w_m2_k * 0.78).max(200.0);
-            for b in &mut sc3.bodies {
-                if let Some(tf) = b.fixed_temperature_k {
-                    b.fixed_temperature_k = Some((tf - 60.0).max(423.15));
-                }
-            }
-            let t3 = eval_temp(sc3.clone());
-            cands.push(AutoTuneCandidate {
-                badge_ko: "⚡ 복합 고수명 터빈 냉각안".into(),
-                badge_en: "⚡ Combined High-Life Blade".into(),
-                summary_ko: format!("블리드 -60°C + 막냉각 복합 적용 → 예상 {t3:.1}°C"),
-                summary_en: format!("Bleed -60°C + Film cooling → Est. {t3:.1}°C"),
-                t_max_c: t3,
-                scene: sc3,
-                heatsink_override: None,
-            });
-        } else {
-            // Arbitrary 3D CAD / Battery / PCB Assembly: solve for required cooling h, TIM+Material, and High-Margin cooling
-            let eval_temp = |mut sc: ThermalScene3D| -> f64 {
-                sc.grid_resolution = 15;
-                sc.transient_duration_s = 0.0;
-                solve_thermal_3d(&sc)
-                    .map(|s| s.t_max_k - 273.15)
-                    .unwrap_or(goal_c + 10.0)
-            };
-
-            // Option 1: Bisection search for minimum required convection h (and CFD velocity) to achieve goal_c
-            let mut lo_h = 8.5_f64;
-            let mut hi_h = 2400.0_f64;
-            for _ in 0..8 {
-                let mid = (lo_h * hi_h).sqrt();
-                let mut test_sc = self.scene_3d.clone();
-                test_sc.h_conv_w_m2_k = mid;
-                if test_sc.cfd.enabled {
-                    test_sc.cfd.inlet_velocity_m_s = ((mid - 10.0) / 18.0).clamp(0.5, 14.0);
-                }
-                if eval_temp(test_sc) > goal_c {
-                    lo_h = mid;
-                } else {
-                    hi_h = mid;
-                }
-            }
-            let req_h = hi_h.clamp(8.5, 2400.0);
-            let mut sc1 = self.scene_3d.clone();
-            sc1.h_conv_w_m2_k = req_h;
-            if sc1.cfd.enabled {
-                sc1.cfd.inlet_velocity_m_s = ((req_h - 10.0) / 18.0).clamp(0.5, 14.0);
-            }
-            let t1 = eval_temp(sc1.clone());
-            cands.push(AutoTuneCandidate {
-                badge_ko: "★ 🌀 최소 필요 냉각안".into(),
-                badge_en: "★ 🌀 Min Required Cooling".into(),
-                summary_ko: format!("대류 h = {req_h:.0} W/m²K 적용 → 예상 {t1:.1}°C"),
-                summary_en: format!("Set h = {req_h:.0} W/m²K → Est. {t1:.1}°C"),
-                t_max_c: t1,
-                scene: sc1,
-                heatsink_override: None,
-            });
-
-            // Option 2: Upgrade TIM + Spreader/Sink material to Copper + moderate cooling
-            let mut sc2 = self.scene_3d.clone();
-            sc2.default_contact_resistance_m2_k_w =
-                sc2.default_contact_resistance_m2_k_w.min(15e-6);
-            for b in &mut sc2.bodies {
-                if b.heat_power_w <= 0.0
-                    && matches!(
-                        b.material,
-                        SolidMaterialId::Aluminum6063
-                            | SolidMaterialId::Stainless304
-                            | SolidMaterialId::Fr4Pcb
+    fn finish_autotune(&mut self, out: AutoTuneOutcome) {
+        if let Some((cfg, res)) = out.pareto {
+            self.cae.pareto_cfg = cfg;
+            self.cae.pareto_result = Some(res);
+        }
+        let best = out
+            .candidates
+            .iter()
+            .find(|c| c.meets_goal)
+            .or_else(|| {
+                out.candidates
+                    .iter()
+                    .min_by(|a, b| a.t_max_c.total_cmp(&b.t_max_c))
+            })
+            .cloned();
+        self.autotune_candidates = out.candidates;
+        if let Some(c) = best {
+            let met = c.meets_goal;
+            self.apply_autotune_candidate(c);
+            self.status_toast = if met {
+                self.lang
+                    .pick(
+                        "목표 온도를 만족하는 설계를 적용했습니다 — 정밀 해석 중",
+                        "Applied a design that meets the goal — running the full solve",
                     )
-                {
-                    b.material = SolidMaterialId::CopperC10200;
-                    b.custom_material = None;
-                }
-            }
-            sc2.h_conv_w_m2_k = sc2.h_conv_w_m2_k.max(req_h * 0.65).max(45.0);
-            let t2 = eval_temp(sc2.clone());
-            cands.push(AutoTuneCandidate {
-                badge_ko: "⚙ TIM·구리 전도 개선안".into(),
-                badge_en: "⚙ TIM + Copper Upgrade".into(),
-                summary_ko: format!(
-                    "구리 방열부 + 고성능 TIM(15) + h={:.0} → 예상 {t2:.1}°C",
-                    sc2.h_conv_w_m2_k
-                ),
-                summary_en: format!(
-                    "Copper sink + TIM(15) + h={:.0} → Est. {t2:.1}°C",
-                    sc2.h_conv_w_m2_k
-                ),
-                t_max_c: t2,
-                scene: sc2,
-                heatsink_override: None,
-            });
+                    .into()
+            } else {
+                self.lang
+                    .pick(
+                        "목표에 도달하는 안이 없어 가장 낮은 온도의 안을 적용했습니다",
+                        "No candidate reaches the goal; applied the coolest one",
+                    )
+                    .into()
+            };
+        }
+    }
 
-            // Option 3: High-margin liquid/blower cooling
-            let mut sc3 = self.scene_3d.clone();
-            sc3.default_contact_resistance_m2_k_w =
-                sc3.default_contact_resistance_m2_k_w.min(25e-6);
-            sc3.h_conv_w_m2_k = (req_h * 1.8).clamp(135.0, 2200.0);
-            if sc3.cfd.enabled {
-                sc3.cfd.inlet_velocity_m_s = sc3.cfd.inlet_velocity_m_s.max(6.5);
+    /// Searches the lightest heatsink that meets the goal with full 3D solves on a worker thread.
+    pub fn start_closed_loop_async(&mut self) {
+        self.commit_scene();
+        let mut hp = self.heatsink_params.clone();
+        // The search builds its own scenes from the parameters, so they have to carry the
+        // conditions the user set on the scene.
+        hp.t_ambient_k = self.scene_3d.t_ambient_k;
+        let load: f64 = self.scene_3d.bodies.iter().map(|b| b.heat_power_w).sum();
+        if load > 0.0 {
+            hp.heat_load_w = load;
+        }
+        let goal_k = self.target_temp_goal_c + 273.15;
+        let cfd = self.scene_3d.cfd.enabled;
+        let fp = scene_fingerprint(&self.scene_3d);
+        self.spawn_job(
+            JobSpec {
+                is_solve: false,
+                scene_fp: fp,
+                label: ("3D 폐루프 최적화 중", "3D Closed-Loop Optimisation"),
+                stage: (
+                    "핀 개수·높이 조합을 3D로 해석하는 중...",
+                    "Solving fin count / height combinations in 3D...",
+                ),
+                start_pct: 10,
+            },
+            move |_| {
+                AsyncJobOutput::ClosedLoop(
+                    closed_loop_heatsink_optimize(&hp, goal_k, None, cfd)
+                        .map(Box::new)
+                        .map_err(|e| e.to_string()),
+                )
+            },
+        );
+    }
+
+    fn finish_closed_loop(&mut self, opt: ClosedLoopOptResult) {
+        let hp = opt.best_params;
+        let mut scene = rebuild_heatsink_scene(&self.scene_3d, &hp);
+        scene.h_conv_w_m2_k = opt.best_scene.h_conv_w_m2_k;
+        scene.cfd = opt.best_scene.cfd;
+        let toast = format!(
+            "{} ({}×): {}={}, H={:.0} mm — {}",
+            self.lang
+                .pick("3D 폐루프 최적화 완료", "3D closed-loop search done"),
+            opt.iterations.len(),
+            self.lang.pick("핀", "fins"),
+            hp.fin_count,
+            hp.fin_height_m * 1e3,
+            if opt.target_met {
+                self.lang.pick("목표 달성", "goal met")
+            } else {
+                self.lang.pick("목표 미달", "goal not met")
             }
-            let t3 = eval_temp(sc3.clone());
-            cands.push(AutoTuneCandidate {
-                badge_ko: "❄ 최대 안전여유 냉각안".into(),
-                badge_en: "❄ Max Safety Margin".into(),
-                summary_ko: format!(
-                    "고강도 냉각 h = {:.0} W/m²K → 예상 {t3:.1}°C",
-                    sc3.h_conv_w_m2_k
-                ),
-                summary_en: format!(
-                    "High-margin h = {:.0} W/m²K → Est. {t3:.1}°C",
-                    sc3.h_conv_w_m2_k
-                ),
-                t_max_c: t3,
-                scene: sc3,
-                heatsink_override: None,
+        );
+        self.apply_autotune_candidate(AutoTuneCandidate {
+            badge_ko: String::new(),
+            badge_en: String::new(),
+            summary_ko: String::new(),
+            summary_en: String::new(),
+            t_max_c: opt.best_solution.t_max_k - 273.15,
+            meets_goal: opt.target_met,
+            scene,
+            heatsink_override: Some(hp),
+        });
+        self.status_toast = toast;
+    }
+
+    /// Makes one auto-tune candidate the current design (undoable) and solves it.
+    pub fn apply_autotune_candidate(&mut self, c: AutoTuneCandidate) {
+        self.push_undo_snapshot();
+        if let Some(hp) = c.heatsink_override {
+            self.heatsink_params = hp.clone();
+            std::thread::spawn(move || {
+                if let Some(ep) = discover_kreate() {
+                    let _ = push_heatsink_to_kreate(&ep, &hp);
+                }
             });
         }
+        self.scene_3d = c.scene;
+        self.cooling_preset = CoolingEnvironmentPreset::from_h(self.scene_3d.h_conv_w_m2_k);
+        self.sync_hidden_bodies_len();
+        self.selected_body_3d = None;
+        let (mn, mx) = self.scene_3d.bounds();
+        self.camera.fit_bounds(mn, mx);
+        self.start_3d_solver_async();
+    }
 
-        if let Some(first) = cands.first().cloned() {
-            if let Some(hp) = first.heatsink_override {
-                self.heatsink_params = hp;
-                let _ = discover_kreate()
-                    .and_then(|ep| push_heatsink_to_kreate(&ep, &self.heatsink_params).ok());
-            }
-            self.scene_3d = first.scene;
-            self.cooling_preset = CoolingEnvironmentPreset::from_h(self.scene_3d.h_conv_w_m2_k);
-            self.last_committed_scene_3d = self.scene_3d.clone();
-            self.sync_hidden_bodies_len();
+    /// Applies one remedy from the overheat card (undoable) and solves it.
+    pub fn apply_cooling_fix(&mut self, fix: CoolingFix) {
+        self.push_undo_snapshot();
+        let parametric = self.is_parametric_heatsink();
+        fix.apply(
+            &mut self.scene_3d,
+            parametric.then_some(&mut self.heatsink_params),
+        );
+        self.cooling_preset = CoolingEnvironmentPreset::from_h(self.scene_3d.h_conv_w_m2_k);
+        self.sync_hidden_bodies_len();
+        self.selected_body_3d = None;
+        if matches!(fix, CoolingFix::BiggerFins { .. }) {
             let (mn, mx) = self.scene_3d.bounds();
             self.camera.fit_bounds(mn, mx);
-            self.start_3d_solver_async();
         }
-        self.autotune_candidates = cands;
+        self.start_3d_solver_async();
+    }
+
+    /// Remedies for the current scene with the temperature change a coarse solve predicts for
+    /// each (`None` while that solve is still running).
+    pub fn cooling_fix_advice(&mut self) -> Vec<(CoolingFix, Option<Result<f64, String>>)> {
+        let hp = self
+            .is_parametric_heatsink()
+            .then(|| self.heatsink_params.clone());
+        let settled = !self.is_preview_solution && self.active_job.is_none();
+        let fp = match self.solution_fp {
+            Some(fp) if settled && !self.solution_stale => fp,
+            _ => {
+                return CoolingFix::applicable(&self.scene_3d, hp.as_ref())
+                    .into_iter()
+                    .map(|f| (f, None))
+                    .collect();
+            }
+        };
+        if self.fix_advice.as_ref().is_none_or(|a| a.scene_fp != fp) {
+            let fixes = CoolingFix::applicable(&self.scene_3d, hp.as_ref());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let (scene, todo, stop) = (self.scene_3d.clone(), fixes.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                let base = steady_peak_c(&scene, &stop);
+                for (i, fix) in todo.into_iter().enumerate() {
+                    let d = base
+                        .clone()
+                        .and_then(|b| fix.estimate_delta_c(&scene, hp.as_ref(), b, &stop));
+                    if tx.send((i, d)).is_err() {
+                        return;
+                    }
+                }
+            });
+            self.fix_advice = Some(FixAdvice {
+                scene_fp: fp,
+                deltas: vec![None; fixes.len()],
+                fixes,
+                rx: Some(rx),
+                cancel,
+            });
+        }
+        self.poll_fix_advice();
+        let adv = self.fix_advice.as_ref().expect("just created");
+        adv.fixes
+            .iter()
+            .copied()
+            .zip(adv.deltas.iter().cloned())
+            .collect()
+    }
+
+    /// Collects finished remedy estimates; returns `true` while more are coming.
+    pub fn poll_fix_advice(&mut self) -> bool {
+        let Some(ref mut adv) = self.fix_advice else {
+            return false;
+        };
+        let Some(ref rx) = adv.rx else {
+            return false;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok((i, d)) => adv.deltas[i] = Some(d),
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    for d in &mut adv.deltas {
+                        d.get_or_insert_with(|| Err("worker stopped".into()));
+                    }
+                    adv.rx = None;
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Abandons the running job; its result can no longer reach the UI.
+    fn stop_active_job(&mut self) {
+        if let Some(job) = self.active_job.take() {
+            job.cancel_flag.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn cancel_active_job(&mut self) {
-        if let Some(ref job) = self.active_job {
-            job.cancel_flag.store(true, Ordering::Relaxed);
+        let Some(job) = self.active_job.take() else {
+            return;
+        };
+        job.cancel_flag.store(true, Ordering::Relaxed);
+        self.queued_study = None;
+        if job.is_solve && self.solution_fp != Some(job.scene_fp) {
+            self.solution_stale = self.solution_3d.is_some();
             self.status_toast = self
                 .lang
                 .pick(
-                    "해석 중단 요청 전송됨...",
-                    "Cancelling active solver job...",
+                    "해석을 중단했습니다 — 표시된 결과는 변경 전 조건입니다",
+                    "Solve cancelled — the results shown are for the previous inputs",
                 )
+                .into();
+        } else {
+            self.status_toast = self
+                .lang
+                .pick("작업을 중단했습니다", "Job cancelled")
                 .into();
         }
     }
 
-    fn apply_3d_solution(&mut self, sol: ThermalSolution3D) {
+    fn apply_3d_solution(&mut self, sol: ThermalSolution3D, scene_fp: u64) {
+        if self.solution_fp != Some(scene_fp) {
+            self.forget_derived_results();
+        }
         if sol.transient_frames.len() >= 2 {
             self.transient_frame_idx = Some(sol.transient_frames.len() - 1);
         } else {
@@ -1334,190 +1780,246 @@ impl AppState {
             self.manual_color_min = (sol.t_min_k - 273.15) as f32;
             self.manual_color_max = (sol.t_max_k - 273.15) as f32;
         }
-        self.status_toast = if self.lang == Lang::Ko {
-            sol.diagnosis_ko.clone()
-        } else {
-            sol.diagnosis_en.clone()
-        };
+        self.status_toast = diagnosis(self.lang, &sol);
         self.is_preview_solution = false;
-        self.last_committed_scene_3d = self.scene_3d.clone();
         self.cooling_preset = CoolingEnvironmentPreset::from_h(self.scene_3d.h_conv_w_m2_k);
-        self.solution_3d = Some(sol);
+        if let Some(ep) = self.kreate_colors_for.take() {
+            let peaks: Vec<(String, f64)> = sol
+                .body_summaries
+                .iter()
+                .map(|b| (b.name.clone(), b.t_max_k))
+                .collect();
+            let (lo, hi, map) = (sol.t_min_k, sol.t_max_k, self.colormap);
+            std::thread::spawn(move || {
+                let _ = push_thermal_colors_to_kreate(&ep, &peaks, lo, hi, map);
+            });
+        }
+        self.solution_3d = Some(Arc::new(sol));
+        self.solution_fp = Some(scene_fp);
+        self.solution_stale = false;
         self.sync_hidden_bodies_len();
         self.mesh_dirty_gpu = true;
-        self.maybe_write_autosave();
+    }
+
+    /// The solve for the current inputs did not finish: whatever is on screen is older.
+    fn solve_failed(&mut self, reason: &str) {
+        self.queued_study = None;
+        self.solution_stale = self.solution_3d.is_some();
+        self.status_toast = format!(
+            "{}: {reason}",
+            self.lang.pick("3D 해석 오류", "3D solve failed")
+        );
     }
 
     /// Synchronous 3D solve (used for MCP live bridge & headless showcase).
-    pub fn run_3d_solver(&mut self) {
+    ///
+    /// Returns `false`, leaving the previous solution marked as outdated, when the solve fails.
+    pub fn run_3d_solver(&mut self) -> bool {
+        self.stop_active_job();
+        self.queued_study = None;
+        self.preview = None;
+        self.commit_scene();
+        let fp = scene_fingerprint(&self.scene_3d);
         match solve_thermal_3d(&self.scene_3d) {
-            Ok(sol) => self.apply_3d_solution(sol),
+            Ok(sol) => {
+                self.apply_3d_solution(sol, fp);
+                true
+            }
             Err(e) => {
-                self.status_toast = format!("3D 해석 오류: {e}");
+                self.solve_failed(&e.to_string());
+                false
             }
         }
     }
 
-    /// Non-blocking background 3D FVM/CFD/Transient solver with live progress & cancel support.
-    pub fn start_3d_solver_async(&mut self) {
-        if let Some(ref prev) = self.active_job {
-            prev.cancel_flag.store(true, Ordering::Relaxed);
-        }
-        let scene = self.scene_3d.clone();
-        let progress_pct = Arc::new(AtomicU8::new(2));
-        let stage_text = Arc::new(Mutex::new("3D FVM 솔버 시작 중...".to_string()));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+    /// Runs `work` on a worker thread as the single active job, replacing any previous one.
+    fn spawn_job(
+        &mut self,
+        spec: JobSpec,
+        work: impl FnOnce(&JobHandle) -> AsyncJobOutput + Send + 'static,
+    ) {
+        self.stop_active_job();
+        let handle = JobHandle {
+            progress: Arc::new(AtomicU8::new(spec.start_pct)),
+            stage: Arc::new(Mutex::new(
+                self.lang.pick(spec.stage.0, spec.stage.1).to_string(),
+            )),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
         let (tx, rx) = mpsc::channel();
-
-        let p_cl = Arc::clone(&progress_pct);
-        let s_cl = Arc::clone(&stage_text);
-        let c_cl = Arc::clone(&cancel_flag);
-        std::thread::spawn(move || {
-            let res = solve_thermal_3d_with_progress(&scene, Some(c_cl.as_ref()), &|pct, msg| {
-                p_cl.store(pct, Ordering::Relaxed);
-                if let Ok(mut guard) = s_cl.lock() {
-                    *guard = msg.to_string();
-                }
-            })
-            .map(Box::new)
-            .map_err(|e| e.to_string());
-            let _ = tx.send(AsyncJobOutput::Thermal3D(res));
-        });
-
         self.active_job = Some(ActiveAsyncJob {
-            label_ko: "3D 열해석 실행 중".into(),
-            label_en: "Solving 3D Thermal Field".into(),
-            progress_pct,
-            stage_text,
-            cancel_flag,
+            is_solve: spec.is_solve,
+            scene_fp: spec.scene_fp,
+            label_ko: spec.label.0.into(),
+            label_en: spec.label.1.into(),
+            progress_pct: Arc::clone(&handle.progress),
+            stage_text: Arc::clone(&handle.stage),
+            cancel_flag: Arc::clone(&handle.cancel),
             rx,
             started_at: Instant::now(),
         });
+        std::thread::spawn(move || {
+            let _ = tx.send(work(&handle));
+        });
+    }
+
+    /// Non-blocking background 3D FVM/CFD/Transient solver with live progress & cancel support.
+    pub fn start_3d_solver_async(&mut self) {
+        self.commit_scene();
+        self.preview = None;
+        self.kreate_colors_for = None;
+        let scene = self.scene_3d.clone();
+        let lang = self.lang;
+        self.spawn_job(
+            JobSpec {
+                is_solve: true,
+                scene_fp: scene_fingerprint(&scene),
+                label: ("3D 열해석 실행 중", "Solving 3D Thermal Field"),
+                stage: ("3D FVM 솔버 시작 중...", "Starting 3D FVM solver..."),
+                start_pct: 2,
+            },
+            move |job| {
+                let res = solve_thermal_3d_with_progress(
+                    &scene,
+                    Some(job.cancel.as_ref()),
+                    &|pct, msg| {
+                        job.progress.store(pct, Ordering::Relaxed);
+                        if let Ok(mut guard) = job.stage.lock() {
+                            *guard = solver_stage_text(lang, pct, msg);
+                        }
+                    },
+                );
+                AsyncJobOutput::Thermal3D(res.map(Box::new).map_err(|e| e.to_string()))
+            },
+        );
+    }
+
+    /// Starts a study, or queues it until the running solve has delivered the solution it needs.
+    pub fn request_study(&mut self, kind: StudyKind) {
+        let solving = self.active_job.as_ref().is_some_and(|j| j.is_solve);
+        if solving {
+            self.queued_study = Some(kind);
+            self.status_toast = self
+                .lang
+                .pick(
+                    "진행 중인 3D 해석이 끝나면 이어서 실행합니다",
+                    "Queued — starts as soon as the running solve finishes",
+                )
+                .into();
+            return;
+        }
+        let scene = self.scene_3d.clone();
+        let spec = |label, stage, start_pct| JobSpec {
+            is_solve: false,
+            scene_fp: scene_fingerprint(&scene),
+            label,
+            stage,
+            start_pct,
+        };
+        match kind {
+            StudyKind::MeshConvergence => self.spawn_job(
+                spec(
+                    ("격자 수렴성 GCI 분석 중", "Running Mesh GCI Study"),
+                    (
+                        "ASME V&V 20 격자 수렴성 (20/30/42) 계산 중...",
+                        "ASME V&V 20 mesh convergence (20/30/42)...",
+                    ),
+                    10,
+                ),
+                move |_| {
+                    AsyncJobOutput::MeshConvergence(
+                        run_mesh_convergence_study(&scene, &[20, 30, 42])
+                            .map_err(|e| e.to_string()),
+                    )
+                },
+            ),
+            StudyKind::DoeMatrix => {
+                let template = self.doe_template;
+                self.spawn_job(
+                    spec(
+                        (
+                            "다중 시나리오 DOE 병렬 해석 중",
+                            "Running Parallel DOE Matrix",
+                        ),
+                        (
+                            "병렬 DOE 파레토 매트릭스 실행 중...",
+                            "Running the DOE matrix in parallel...",
+                        ),
+                        12,
+                    ),
+                    move |_| {
+                        let scenarios = build_doe_template_scenarios(&scene, template);
+                        AsyncJobOutput::DoeMatrix(
+                            run_doe_matrix(&scene, template.label_en(), &scenarios, 22)
+                                .map_err(|e| e.to_string()),
+                        )
+                    },
+                )
+            }
+            StudyKind::RcNetwork => self.spawn_job(
+                spec(
+                    ("Foster/Cauer RC 추출 중", "Extracting Foster/Cauer RC"),
+                    (
+                        "Foster/Cauer 4단 RC 열회로망 & SPICE 추출 중...",
+                        "Extracting 4-stage Foster/Cauer network & SPICE...",
+                    ),
+                    15,
+                ),
+                move |_| {
+                    AsyncJobOutput::RcNetwork(
+                        extract_rc_thermal_network(&scene, 4).map_err(|e| e.to_string()),
+                    )
+                },
+            ),
+            StudyKind::VvBenchmarks => self.spawn_job(
+                spec(
+                    ("NAFEMS V&V 검증 중", "Running NAFEMS V&V Suite"),
+                    (
+                        "NAFEMS / 해석해 V&V 벤치마크 검증 중...",
+                        "NAFEMS / analytic V&V benchmarks...",
+                    ),
+                    15,
+                ),
+                |_| AsyncJobOutput::VvBenchmarks(run_vv_benchmarks().map_err(|e| e.to_string())),
+            ),
+            StudyKind::Airflow3d => {
+                let Some(sol) = self.solution_3d.clone() else {
+                    return;
+                };
+                let cfg = self.cae.cfd3d_cfg.clone();
+                self.spawn_job(
+                    spec(
+                        ("3D 공기 유동 해석 중", "Solving 3D Airflow"),
+                        (
+                            "3D Navier-Stokes 유동 해석 중...",
+                            "Solving 3D Navier-Stokes airflow...",
+                        ),
+                        15,
+                    ),
+                    move |_| {
+                        AsyncJobOutput::Airflow3d(
+                            solve_cfd_3d_navier_stokes(&sol, &cfg).map(Box::new),
+                        )
+                    },
+                )
+            }
+        }
     }
 
     pub fn start_mesh_convergence_async(&mut self) {
-        if let Some(ref prev) = self.active_job {
-            prev.cancel_flag.store(true, Ordering::Relaxed);
-        }
-        let scene = self.scene_3d.clone();
-        let progress_pct = Arc::new(AtomicU8::new(10));
-        let stage_text = Arc::new(Mutex::new(
-            "ASME V&V 20 격자 수렴성 (20/30/42) 계산 중...".to_string(),
-        ));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-
-        let p_cl = Arc::clone(&progress_pct);
-        std::thread::spawn(move || {
-            let res = run_mesh_convergence_study(&scene, &[20, 30, 42]).map_err(|e| e.to_string());
-            p_cl.store(100, Ordering::Relaxed);
-            let _ = tx.send(AsyncJobOutput::MeshConvergence(res));
-        });
-
-        self.active_job = Some(ActiveAsyncJob {
-            label_ko: "격자 수렴성 GCI 분석 중".into(),
-            label_en: "Running Mesh GCI Study".into(),
-            progress_pct,
-            stage_text,
-            cancel_flag,
-            rx,
-            started_at: Instant::now(),
-        });
+        self.request_study(StudyKind::MeshConvergence);
     }
 
     pub fn start_doe_matrix_async(&mut self) {
-        if let Some(ref prev) = self.active_job {
-            prev.cancel_flag.store(true, Ordering::Relaxed);
-        }
-        let scene = self.scene_3d.clone();
-        let template = self.doe_template;
-        let progress_pct = Arc::new(AtomicU8::new(12));
-        let stage_text = Arc::new(Mutex::new(
-            "병렬 DOE 파레토 매트릭스 실행 중...".to_string(),
-        ));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-
-        let p_cl = Arc::clone(&progress_pct);
-        std::thread::spawn(move || {
-            let scenarios = build_doe_template_scenarios(&scene, template);
-            let res = run_doe_matrix(&scene, template.label_en(), &scenarios, 22)
-                .map_err(|e| e.to_string());
-            p_cl.store(100, Ordering::Relaxed);
-            let _ = tx.send(AsyncJobOutput::DoeMatrix(res));
-        });
-
-        self.active_job = Some(ActiveAsyncJob {
-            label_ko: "다중 시나리오 DOE 병렬 해석 중".into(),
-            label_en: "Running Parallel DOE Matrix".into(),
-            progress_pct,
-            stage_text,
-            cancel_flag,
-            rx,
-            started_at: Instant::now(),
-        });
+        self.request_study(StudyKind::DoeMatrix);
     }
 
     pub fn start_rc_network_async(&mut self) {
-        let Some(sol) = self.solution_3d.clone() else {
-            return;
-        };
-        if let Some(ref prev) = self.active_job {
-            prev.cancel_flag.store(true, Ordering::Relaxed);
-        }
-        let scene = self.scene_3d.clone();
-        let progress_pct = Arc::new(AtomicU8::new(15));
-        let stage_text = Arc::new(Mutex::new(
-            "Foster/Cauer 4단 RC 열회로망 & SPICE 추출 중...".to_string(),
-        ));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-
-        let p_cl = Arc::clone(&progress_pct);
-        std::thread::spawn(move || {
-            let res = extract_rc_thermal_network(&scene, Some(&sol), 4).map_err(|e| e.to_string());
-            p_cl.store(100, Ordering::Relaxed);
-            let _ = tx.send(AsyncJobOutput::RcNetwork(res));
-        });
-
-        self.active_job = Some(ActiveAsyncJob {
-            label_ko: "Foster/Cauer RC 추출 중".into(),
-            label_en: "Extracting Foster/Cauer RC".into(),
-            progress_pct,
-            stage_text,
-            cancel_flag,
-            rx,
-            started_at: Instant::now(),
-        });
+        self.request_study(StudyKind::RcNetwork);
     }
 
     pub fn start_vv_benchmarks_async(&mut self) {
-        if let Some(ref prev) = self.active_job {
-            prev.cancel_flag.store(true, Ordering::Relaxed);
-        }
-        let progress_pct = Arc::new(AtomicU8::new(15));
-        let stage_text = Arc::new(Mutex::new(
-            "NAFEMS / 해석해 V&V 4종 벤치마크 검증 중...".to_string(),
-        ));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-
-        let p_cl = Arc::clone(&progress_pct);
-        std::thread::spawn(move || {
-            let res = run_vv_benchmarks().map_err(|e| e.to_string());
-            p_cl.store(100, Ordering::Relaxed);
-            let _ = tx.send(AsyncJobOutput::VvBenchmarks(res));
-        });
-
-        self.active_job = Some(ActiveAsyncJob {
-            label_ko: "NAFEMS V&V 4종 검증 중".into(),
-            label_en: "Running NAFEMS V&V Suite".into(),
-            progress_pct,
-            stage_text,
-            cancel_flag,
-            rx,
-            started_at: Instant::now(),
-        });
+        self.request_study(StudyKind::VvBenchmarks);
     }
 
     /// Polls any background solver job; returns `true` while a job is running or just finished (so UI redraws).
@@ -1525,66 +2027,112 @@ impl AppState {
         let Some(ref job) = self.active_job else {
             return false;
         };
-        match job.rx.try_recv() {
-            Ok(out) => {
-                let elapsed = job.started_at.elapsed().as_secs_f32();
-                self.active_job = None;
-                match out {
-                    AsyncJobOutput::Thermal3D(Ok(sol)) => {
-                        self.apply_3d_solution(*sol);
-                    }
-                    AsyncJobOutput::Thermal3D(Err(e)) => {
-                        self.status_toast = format!("3D 해석: {e}");
-                    }
-                    AsyncJobOutput::MeshConvergence(Ok(study)) => {
-                        self.status_toast = format!(
-                            "[GCI {elapsed:.1}s] {}",
-                            self.lang.pick(&study.summary_ko, &study.summary_en)
-                        );
-                        self.convergence_study = Some(study);
-                    }
-                    AsyncJobOutput::MeshConvergence(Err(e)) => {
-                        self.status_toast = format!("격자 수렴성 오류: {e}");
-                    }
-                    AsyncJobOutput::DoeMatrix(Ok(res)) => {
-                        self.status_toast = format!(
-                            "[DOE {elapsed:.1}s] {}",
-                            self.lang.pick(&res.summary_ko, &res.summary_en)
-                        );
-                        self.doe_result = Some(res);
-                    }
-                    AsyncJobOutput::DoeMatrix(Err(e)) => {
-                        self.status_toast = format!("DOE 오류: {e}");
-                    }
-                    AsyncJobOutput::RcNetwork(Ok(rc)) => {
-                        self.status_toast = format!(
-                            "[RC {elapsed:.1}s] {}",
-                            self.lang.pick(&rc.summary_ko, &rc.summary_en)
-                        );
-                        self.rc_network = Some(rc);
-                    }
-                    AsyncJobOutput::RcNetwork(Err(e)) => {
-                        self.status_toast = format!("RC 추출 오류: {e}");
-                    }
-                    AsyncJobOutput::VvBenchmarks(Ok(suite)) => {
-                        self.status_toast = format!(
-                            "[V&V {elapsed:.1}s] {}",
-                            self.lang.pick(&suite.summary_ko, &suite.summary_en)
-                        );
-                        self.vv_benchmarks = Some(suite);
-                    }
-                    AsyncJobOutput::VvBenchmarks(Err(e)) => {
-                        self.status_toast = format!("V&V 오류: {e}");
-                    }
-                }
-                true
-            }
-            Err(mpsc::TryRecvError::Empty) => true,
+        let (is_solve, scene_fp) = (job.is_solve, job.scene_fp);
+        let elapsed = job.started_at.elapsed().as_secs_f32();
+        let out = match job.rx.try_recv() {
+            Ok(out) => out,
+            Err(mpsc::TryRecvError::Empty) => return true,
             Err(mpsc::TryRecvError::Disconnected) => {
+                // The worker died without an answer (panic): say so instead of going quiet.
                 self.active_job = None;
-                true
+                let reason = self.lang.pick(
+                    "내부 오류로 작업이 중단되었습니다",
+                    "the worker stopped because of an internal error",
+                );
+                if is_solve {
+                    self.solve_failed(reason);
+                } else {
+                    self.status_toast =
+                        format!("{}: {reason}", self.lang.pick("작업 실패", "Job failed"));
+                }
+                return true;
+            }
+        };
+        self.active_job = None;
+        let lang = self.lang;
+        let failed = |what_ko: &str, what_en: &str, e: String| {
+            format!("{}: {e}", lang.pick(what_ko, what_en))
+        };
+        match out {
+            AsyncJobOutput::Thermal3D(Ok(sol)) => {
+                self.apply_3d_solution(*sol, scene_fp);
+                if let Some(kind) = self.queued_study.take() {
+                    self.request_study(kind);
+                }
+            }
+            AsyncJobOutput::Thermal3D(Err(e)) => self.solve_failed(&e),
+            AsyncJobOutput::MeshConvergence(Ok(study)) => {
+                self.status_toast = format!(
+                    "[GCI {elapsed:.1}s] {}",
+                    lang.pick(&study.summary_ko, &study.summary_en)
+                );
+                self.convergence_study = Some(study);
+            }
+            AsyncJobOutput::MeshConvergence(Err(e)) => {
+                self.status_toast = failed("격자 수렴성 오류", "Mesh convergence failed", e);
+            }
+            AsyncJobOutput::DoeMatrix(Ok(res)) => {
+                self.status_toast = format!(
+                    "[DOE {elapsed:.1}s] {}",
+                    lang.pick(&res.summary_ko, &res.summary_en)
+                );
+                self.doe_result = Some(res);
+                self.doe_fp = scene_fp;
+            }
+            AsyncJobOutput::DoeMatrix(Err(e)) => {
+                self.status_toast = failed("DOE 오류", "DOE failed", e);
+            }
+            AsyncJobOutput::RcNetwork(Ok(rc)) => {
+                self.status_toast = format!(
+                    "[RC {elapsed:.1}s] {}",
+                    lang.pick(&rc.summary_ko, &rc.summary_en)
+                );
+                self.rc_network = Some(rc);
+            }
+            AsyncJobOutput::RcNetwork(Err(e)) => {
+                self.status_toast = failed("RC 추출 오류", "RC extraction failed", e);
+            }
+            AsyncJobOutput::VvBenchmarks(Ok(suite)) => {
+                self.status_toast = format!(
+                    "[V&V {elapsed:.1}s] {}",
+                    lang.pick(&suite.summary_ko, &suite.summary_en)
+                );
+                self.vv_benchmarks = Some(suite);
+            }
+            AsyncJobOutput::VvBenchmarks(Err(e)) => {
+                self.status_toast = failed("V&V 오류", "V&V failed", e);
+            }
+            AsyncJobOutput::Airflow3d(Ok(flow)) => {
+                self.status_toast = format!(
+                    "{} | {}",
+                    lang.pick(
+                        "3D 유동 해석 완료 — 3D 뷰포트에서 유선·부력 플룸을 확인하세요",
+                        "3D airflow done — inspect streamlines & plume in the 3D tab",
+                    ),
+                    cfd_state_text(&flow, lang)
+                );
+                self.cae.cfd3d_result = Some(*flow);
+                self.cae.cfd3d_dirty_gpu = true;
+                self.show_cfd_arrows = true;
+            }
+            AsyncJobOutput::Airflow3d(Err(e)) => {
+                self.status_toast = failed("3D 유동 해석 오류", "3D airflow failed", e);
+            }
+            AsyncJobOutput::AutoTune(Ok(out)) => self.finish_autotune(*out),
+            AsyncJobOutput::ClosedLoop(Ok(out)) => self.finish_closed_loop(*out),
+            AsyncJobOutput::ClosedLoop(Err(e)) => {
+                self.status_toast = failed("폐루프 최적화 오류", "Closed-loop search failed", e);
+            }
+            AsyncJobOutput::AutoTune(Err(e)) => {
+                self.status_toast = failed("자동 설계 오류", "Auto-tune failed", e);
             }
         }
+        true
+    }
+
+    /// The DOE table was computed for other inputs than the ones on screen.
+    pub fn doe_is_outdated(&self) -> bool {
+        self.doe_result.is_some() && self.solution_fp.is_some_and(|fp| fp != self.doe_fp)
     }
 
     /// Triggers a silent startup update check if enabled and interval has elapsed.
@@ -1707,7 +2255,10 @@ impl AppState {
                         Err(e) => {
                             if manual {
                                 self.update_status = UpdateUiStatus::Error(e.clone());
-                                self.status_toast = format!("업데이트 확인 오류: {e}");
+                                self.status_toast = format!(
+                                    "{}: {e}",
+                                    self.lang.pick("업데이트 확인 오류", "Update check failed")
+                                );
                             } else {
                                 // Silent startup failure (e.g. offline) — stay unobtrusive
                                 self.update_status = UpdateUiStatus::Idle;
@@ -1726,7 +2277,11 @@ impl AppState {
                                 self.update_status = UpdateUiStatus::Installed;
                             }
                             Err(e) => {
-                                self.status_toast = format!("업데이트 설치 오류: {e}");
+                                self.status_toast = format!(
+                                    "{}: {e}",
+                                    self.lang
+                                        .pick("업데이트 설치 오류", "Update install failed")
+                                );
                                 self.update_status = UpdateUiStatus::Error(e);
                             }
                         }
@@ -1756,37 +2311,79 @@ impl AppState {
             .unwrap_or("")
             .to_ascii_lowercase();
         match ext.as_str() {
-            "kreate" | "glb" | "gltf" | "3mf" | "ply" | "fbx" | "step" | "stp" | "iges" | "igs"
-            | "stl" | "obj" => {
-                self.push_undo_snapshot();
+            e if CAD_EXTENSIONS.contains(&e) => {
                 self.load_mesh_file(path);
-                self.tab = WorkspaceTab::Thermal3D;
                 self.sidebar_3d_tab = Sidebar3DTab::Geometry;
             }
             #[cfg(not(target_os = "android"))]
-            "kthermo" | "json" => match load_project(path) {
-                Ok(proj) => {
-                    let nm = proj.name.clone();
-                    self.push_undo_snapshot();
-                    self.load_from_project(proj);
-                    record_recent_project(path, &nm);
-                    self.recent_projects = load_recent_projects();
-                    self.status_toast = format!("프로젝트 로드 완료: {}", path.display());
-                }
-                Err(e) => {
-                    self.status_toast = format!("프로젝트 열기 실패: {e}");
-                }
-            },
+            "kthermo" | "json" => {
+                self.open_project_file(path);
+            }
             _ => {
                 self.status_toast = format!(
-                    "지원하지 않는 파일 형식입니다 (.kreate/.glb/.3mf/.step/.iges/.stl/.obj/.kthermo 지원): {}",
+                    "{}: {}",
+                    self.lang.pick(
+                        "지원하지 않는 파일 형식입니다 (.kreate/.glb/.gltf/.3mf/.ply/.fbx/.step/.iges/.stl/.obj/.kthermo 지원)",
+                        "Unsupported file type (.kreate/.glb/.gltf/.3mf/.ply/.fbx/.step/.iges/.stl/.obj/.kthermo)",
+                    ),
                     path.display()
                 );
             }
         }
     }
 
+    /// Opens a `.kthermo` project; a file that cannot be read leaves the workspace untouched.
+    #[cfg(not(target_os = "android"))]
+    pub fn open_project_file(&mut self, path: &std::path::Path) -> bool {
+        match load_project(path) {
+            Ok(proj) => {
+                let name = proj.name.clone();
+                self.load_from_project(proj);
+                record_recent_project(path, &name);
+                self.recent_projects = load_recent_projects();
+                self.tab = WorkspaceTab::Thermal3D;
+                self.status_toast = format!(
+                    "{}: {name}",
+                    self.lang.pick("프로젝트 불러오기 완료", "Project opened")
+                );
+                true
+            }
+            Err(e) => {
+                self.status_toast = format!(
+                    "{}: {e}",
+                    self.lang.pick("프로젝트 열기 오류", "Cannot open project")
+                );
+                false
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn save_project_file(&mut self, path: &std::path::Path) -> bool {
+        match save_project(path, &self.to_project()) {
+            Ok(()) => {
+                record_recent_project(path, &self.scene_3d.title);
+                self.recent_projects = load_recent_projects();
+                self.last_exported_path = Some(path.to_path_buf());
+                self.status_toast = format!(
+                    "{}: {}",
+                    self.lang.pick("프로젝트 저장 완료", "Project saved"),
+                    path.display()
+                );
+                true
+            }
+            Err(e) => {
+                self.status_toast = format!(
+                    "{}: {e}",
+                    self.lang.pick("프로젝트 저장 오류", "Cannot save project")
+                );
+                false
+            }
+        }
+    }
+
     pub fn run_cycle_solver(&mut self) {
+        self.autosave_dirty = true;
         match solve_cycle(&self.cycle_cfg) {
             Ok(res) => {
                 self.status_toast = if self.lang == Lang::Ko {
@@ -1798,7 +2395,13 @@ impl AppState {
                 self.sweep_result = sweep_cycle_parameter(&self.cycle_cfg, self.sweep_param, 11);
             }
             Err(e) => {
-                self.status_toast = format!("사이클 해석 오류: {e}");
+                // Keep no numbers of the previous inputs next to the new ones.
+                self.cycle_result = None;
+                self.sweep_result.points.clear();
+                self.status_toast = format!(
+                    "{}: {e}",
+                    self.lang.pick("사이클 해석 오류", "Cycle solve failed")
+                );
             }
         }
     }
@@ -1842,15 +2445,18 @@ impl AppState {
                                 }
                             });
                     }
-                    self.status_toast = format!(
-                        "Kreate 연결됨 (포트 {}, 메쉬 {}개 감지)",
-                        ep.port,
-                        snap.objects.len()
-                    );
+                    let (port, n) = (ep.port, snap.objects.len());
+                    self.status_toast = match self.lang {
+                        Lang::Ko => format!("Kreate 연결됨 (포트 {port}, 메쉬 {n}개 감지)"),
+                        Lang::En => format!("Kreate connected (port {port}, {n} meshes)"),
+                    };
                     self.kreate_objects = snap.objects;
                 }
                 Err(e) => {
-                    self.status_toast = format!("Kreate 조회 실패: {e}");
+                    self.status_toast = format!(
+                        "{}: {e}",
+                        self.lang.pick("Kreate 조회 실패", "Kreate query failed")
+                    );
                 }
             }
         } else {
@@ -1869,7 +2475,10 @@ impl AppState {
     pub fn detect_kreate_contacts_now(&mut self, only_selected: bool) {
         self.kreate_endpoint = discover_kreate();
         let Some(ep) = self.kreate_endpoint.clone() else {
-            self.status_toast = "Kreate가 실행 중이지 않습니다.".into();
+            self.status_toast = self
+                .lang
+                .pick("Kreate가 실행 중이지 않습니다.", "Kreate is not running.")
+                .into();
             return;
         };
         match detect_kreate_contacts(&ep, 0.001, only_selected) {
@@ -1882,12 +2491,22 @@ impl AppState {
                 self.scene_3d.contact_interfaces =
                     contacts_to_thermal_interfaces(&pairs, self.kreate_contact_tim_r_mm2 * 1e-6);
                 self.kreate_contacts = pairs;
-                self.status_toast = format!(
-                    "Kreate 접촉/간섭 자동감지 완료: 접촉쌍 {n_touch}개(TIM R''_c={:.0} mm²·K/W 적용), 간섭 {n_cross}건",
-                    self.kreate_contact_tim_r_mm2
-                );
+                let r = self.kreate_contact_tim_r_mm2;
+                self.status_toast = match self.lang {
+                    Lang::Ko => format!(
+                        "Kreate 접촉/간섭 자동감지 완료: 접촉쌍 {n_touch}개(TIM R''_c={r:.0} mm²·K/W 적용), 간섭 {n_cross}건"
+                    ),
+                    Lang::En => format!(
+                        "Kreate contacts detected: {n_touch} touching pairs (TIM R''_c={r:.0} mm²·K/W), {n_cross} interferences"
+                    ),
+                };
             }
-            Err(e) => self.status_toast = format!("접촉 감지 실패: {e}"),
+            Err(e) => {
+                self.status_toast = format!(
+                    "{}: {e}",
+                    self.lang.pick("접촉 감지 실패", "Contact detection failed")
+                )
+            }
         }
     }
 
@@ -1919,28 +2538,9 @@ impl AppState {
                 let ifaces =
                     contacts_to_thermal_interfaces(&contacts, self.kreate_contact_tim_r_mm2 * 1e-6);
                 self.kreate_contacts = contacts;
-                self.scene_3d.title = "Kreate Live CAD".into();
-                self.scene_3d.bodies = bodies;
-                self.scene_3d.contact_interfaces = ifaces;
-                let (mn, mx) = self.scene_3d.bounds();
-                self.camera.fit_bounds(mn, mx);
-                self.run_3d_solver();
-                if self.kreate_auto_push_colors {
-                    if let Some(ref sol) = self.solution_3d {
-                        let pairs: Vec<(String, f64)> = sol
-                            .body_summaries
-                            .iter()
-                            .map(|b| (b.name.clone(), b.t_max_k))
-                            .collect();
-                        let _ = push_thermal_colors_to_kreate(
-                            &ep,
-                            &pairs,
-                            sol.t_min_k,
-                            sol.t_max_k,
-                            self.colormap,
-                        );
-                    }
-                }
+                self.adopt_kreate_bodies("Kreate Live CAD".into(), bodies, Some(ifaces));
+                self.start_3d_solver_async();
+                self.kreate_colors_for = self.kreate_auto_push_colors.then_some(ep);
                 self.tab = WorkspaceTab::Thermal3D;
             }
             Err(e) => {
@@ -1949,14 +2549,52 @@ impl AppState {
         }
     }
 
+    /// Puts bodies received from Kreate into the scene, keeping ambient, cooling and criteria.
+    ///
+    /// A repeated sync of the same document only updates geometry; the first one replaces the
+    /// model, so it is undoable and drops everything computed for the old bodies.
+    fn adopt_kreate_bodies(
+        &mut self,
+        title: String,
+        bodies: Vec<BodyPart>,
+        contacts: Option<Vec<ContactInterface>>,
+    ) {
+        let same_document = !self.scene_from_preset && self.scene_3d.title == title;
+        let mut scene = self.scene_3d.clone();
+        scene.bodies = bodies;
+        scene.title = title;
+        if let Some(c) = contacts {
+            scene.contact_interfaces = c;
+        }
+        if same_document {
+            self.scene_3d = scene;
+            self.sync_hidden_bodies_len();
+            self.selected_body_3d = None;
+        } else {
+            self.replace_scene(scene, None);
+        }
+    }
+
     /// Applies the currently synced `kreate-collab` remote/mobile document into `scene_3d` and solves.
     pub fn apply_kreate_collab_scene(&mut self, refit_camera: bool) {
         let Some(ref link) = self.kreate_collab_link else {
-            self.status_toast = "연결된 Kreate 협업 세션이 없습니다.".into();
+            self.status_toast = self
+                .lang
+                .pick(
+                    "연결된 Kreate 협업 세션이 없습니다.",
+                    "No Kreate collaboration session is connected.",
+                )
+                .into();
             return;
         };
         if !link.is_live() {
-            self.status_toast = "Kreate 협업 세션의 초기 씬 수신을 기다리는 중입니다.".into();
+            self.status_toast = self
+                .lang
+                .pick(
+                    "Kreate 협업 세션의 초기 씬 수신을 기다리는 중입니다.",
+                    "Waiting for the first scene of the Kreate session.",
+                )
+                .into();
             return;
         }
         let summaries = link.object_summaries();
@@ -1975,20 +2613,30 @@ impl AppState {
             Ok(bodies) => {
                 let count = bodies.len();
                 let edits = link.edits();
-                let addr = link.address().to_string();
-                self.scene_3d.title = format!("Kreate Live Session ({addr})");
-                self.scene_3d.bodies = bodies;
-                self.sync_hidden_bodies_len();
+                let title = format!("Kreate Live Session ({})", link.address());
+                self.adopt_kreate_bodies(title, bodies, None);
                 if refit_camera {
                     let (mn, mx) = self.scene_3d.bounds();
                     self.camera.fit_bounds(mn, mx);
                 }
-                self.run_3d_solver();
-                self.status_toast =
-                    format!("Kreate 실시간 협업 세션 동기화 완료 ({count}개 부품 · 편집 #{edits})");
+                self.start_3d_solver_async();
+                self.status_toast = match self.lang {
+                    Lang::Ko => format!(
+                        "Kreate 실시간 협업 세션 동기화 완료 ({count}개 부품 · 편집 #{edits})"
+                    ),
+                    Lang::En => {
+                        format!("Kreate live session synced ({count} bodies · edit #{edits})")
+                    }
+                };
             }
             Err(e) => {
-                self.status_toast = format!("Kreate 협업 씬 추출 실패: {e}");
+                self.status_toast = format!(
+                    "{}: {e}",
+                    self.lang.pick(
+                        "Kreate 협업 씬 추출 실패",
+                        "Cannot read the Kreate live scene"
+                    )
+                );
             }
         }
     }
@@ -1998,29 +2646,45 @@ impl AppState {
     /// 2) Polls local `bridge.json` every 1.5s when `kreate_auto_watch` is enabled.
     pub fn tick_kreate_live_watch(&mut self) -> bool {
         let mut active = false;
+        let lang = self.lang;
 
         // 1. Live kreate-collab session polling (Desktop LAN & Android mobile!)
         if let Some(ref mut link) = self.kreate_collab_link {
-            active = true;
             let events = link.poll();
+            active = !events.is_empty();
             let mut updated_edit: Option<u64> = None;
             for ev in events {
                 match ev {
                     KreateSessionEvent::Joined { site, peers } => {
-                        self.kreate_collab_status =
-                            format!("● 연결됨 (Site #{site} · 참여자 {peers}명)");
+                        self.kreate_collab_status = match lang {
+                            Lang::Ko => format!("● 연결됨 (Site #{site} · 참여자 {peers}명)"),
+                            Lang::En => format!("● Connected (site #{site} · {peers} peers)"),
+                        };
                     }
                     KreateSessionEvent::WaitingForScene => {
-                        self.kreate_collab_status =
-                            "⏳ 릴레이 접속됨 — Kreate 호스트의 초기 씬 전송 대기 중...".into();
+                        self.kreate_collab_status = lang
+                            .pick(
+                                "⏳ 릴레이 접속됨 — Kreate 호스트의 초기 씬 전송 대기 중...",
+                                "⏳ Relay joined — waiting for the host's first scene...",
+                            )
+                            .into();
                     }
                     KreateSessionEvent::SceneUpdated { body_count, edits } => {
-                        self.kreate_collab_status =
-                            format!("● 실시간 동기화 중 ({body_count}개 부품 · 편집 #{edits})");
+                        self.kreate_collab_status = match lang {
+                            Lang::Ko => {
+                                format!("● 실시간 동기화 중 ({body_count}개 부품 · 편집 #{edits})")
+                            }
+                            Lang::En => {
+                                format!("● Live sync ({body_count} bodies · edit #{edits})")
+                            }
+                        };
                         updated_edit = Some(edits);
                     }
                     KreateSessionEvent::Offline(reason) => {
-                        self.kreate_collab_status = format!("⚠ 오프라인/재연결 대기: {reason}");
+                        self.kreate_collab_status = format!(
+                            "⚠ {}: {reason}",
+                            lang.pick("오프라인/재연결 대기", "Offline, reconnecting")
+                        );
                     }
                 }
             }
@@ -2033,35 +2697,61 @@ impl AppState {
             }
         }
 
-        // 2. Local bridge.json watcher (1.5s interval)
+        // 2. Local bridge.json watcher (1.5s interval). The request runs on a worker because a
+        // busy Kreate can take seconds to answer.
         if !self.kreate_auto_watch {
+            self.kreate_poll_rx = None;
             return active;
         }
-        let now = Instant::now();
-        if let Some(last) = self.kreate_last_poll {
-            if now.duration_since(last).as_millis() < 1500 {
-                return true;
+        if let Some(ref rx) = self.kreate_poll_rx {
+            match rx.try_recv() {
+                Ok(polled) => {
+                    self.kreate_poll_rx = None;
+                    active |= self.apply_kreate_poll(polled);
+                }
+                Err(mpsc::TryRecvError::Empty) => return active,
+                Err(mpsc::TryRecvError::Disconnected) => self.kreate_poll_rx = None,
             }
         }
-        self.kreate_last_poll = Some(now);
-        let ep = match self.kreate_endpoint.clone().or_else(discover_kreate) {
-            Some(ep) => {
-                self.kreate_endpoint = Some(ep.clone());
-                ep
-            }
-            None => return true,
+        if self
+            .kreate_last_poll
+            .is_some_and(|last| last.elapsed().as_millis() < 1500)
+        {
+            return active;
+        }
+        self.kreate_last_poll = Some(Instant::now());
+        let known = self.kreate_endpoint.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // An endpoint that stopped answering is stale (Kreate restarted on another port).
+            let polled = known
+                .and_then(|ep| fetch_kreate_snapshot(&ep).ok().map(|s| (ep, s)))
+                .or_else(|| {
+                    discover_kreate()
+                        .and_then(|ep| fetch_kreate_snapshot(&ep).ok().map(|s| (ep, s)))
+                });
+            let _ = tx.send(polled);
+        });
+        self.kreate_poll_rx = Some(rx);
+        active
+    }
+
+    /// Returns `true` when Kreate appeared, vanished or changed its document.
+    fn apply_kreate_poll(&mut self, polled: Option<(KreateEndpoint, KreateSceneSnapshot)>) -> bool {
+        let Some((ep, snap)) = polled else {
+            return self.kreate_endpoint.take().is_some();
         };
-        if let Ok(snap) = fetch_kreate_snapshot(&ep) {
-            let changed = self
-                .kreate_last_fingerprint
-                .is_some_and(|prev| prev != snap.fingerprint);
-            self.kreate_last_fingerprint = Some(snap.fingerprint);
-            self.kreate_objects = snap.objects;
-            if changed {
-                self.pull_from_kreate_and_solve(false);
-            }
+        let appeared = self.kreate_endpoint.as_ref().map(|e| e.port) != Some(ep.port);
+        self.kreate_endpoint = Some(ep);
+        let changed = self
+            .kreate_last_fingerprint
+            .is_some_and(|prev| prev != snap.fingerprint);
+        self.kreate_last_fingerprint = Some(snap.fingerprint);
+        self.kreate_objects = snap.objects;
+        if changed {
+            self.pull_from_kreate_and_solve(false);
         }
-        true
+        appeared || changed
     }
 
     pub fn update_eos(&mut self) {
@@ -2074,8 +2764,16 @@ impl AppState {
             FlashPairUi::PX => state_px(self.eos_fluid, p, self.eos_quality),
             FlashPairUi::TX => state_tx(self.eos_fluid, t, self.eos_quality),
         };
-        if let Ok(st) = res {
-            self.eos_state = Some(st);
+        match res {
+            Ok(st) => self.eos_state = Some(st),
+            Err(e) => {
+                self.eos_state = None;
+                self.status_toast = format!(
+                    "{}: {e}",
+                    self.lang
+                        .pick("물성 계산 불가", "Property state not available")
+                );
+            }
         }
     }
 }
@@ -2093,11 +2791,13 @@ pub fn install_korean_fonts_and_theme(ctx: &egui::Context) {
         "PlexMono".into(),
         std::sync::Arc::new(egui::FontData::from_static(PLEX_MONO)),
     );
-    fonts
+    let prop = fonts
         .families
         .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "Pretendard".into());
+        .or_default();
+    prop.insert(0, "Pretendard".into());
+    // Plex Mono has symbols (✓ …) that none of the other proportional fallbacks contain.
+    prop.push("PlexMono".into());
     let mono = fonts
         .families
         .entry(egui::FontFamily::Monospace)
@@ -2120,6 +2820,63 @@ pub fn install_korean_fonts_and_theme(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
     ctx.set_style_of(egui::Theme::Dark, style);
     ctx.set_theme(egui::ThemePreference::Dark);
+}
+
+/// Global keyboard shortcuts, inactive while a text field is edited.
+fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
+    // Sliders and buttons keep the focus after a click; only text entry needs the keys.
+    if !ctx.text_edit_focused() {
+        let focused = ctx.egui_wants_keyboard_input();
+        let (f5, key_r, k1, k2, k3, k4, space, undo, redo) = ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            (
+                i.key_pressed(egui::Key::F5),
+                !cmd && i.key_pressed(egui::Key::R),
+                !cmd && i.key_pressed(egui::Key::Num1),
+                !cmd && i.key_pressed(egui::Key::Num2),
+                !cmd && i.key_pressed(egui::Key::Num3),
+                !cmd && i.key_pressed(egui::Key::Num4),
+                // Space presses the focused button.
+                !cmd && !focused && i.key_pressed(egui::Key::Space),
+                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                (cmd && i.key_pressed(egui::Key::Y))
+                    || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
+            )
+        });
+        // The history holds 3D scenes; on other tabs it would change something off screen.
+        let scene_visible = matches!(
+            state.tab,
+            WorkspaceTab::Thermal3D | WorkspaceTab::CommercialCae
+        );
+        if undo && scene_visible {
+            state.undo_3d();
+        } else if redo && scene_visible {
+            state.redo_3d();
+        } else if state.tab == WorkspaceTab::Thermal3D {
+            if f5 {
+                state.start_3d_solver_async();
+            } else if key_r {
+                let (mn, mx) = state.scene_3d.bounds();
+                state.camera.fit_bounds(mn, mx);
+                state.camera.set_preset(CameraViewPreset::Iso);
+            } else if k1 {
+                state.camera.set_preset(CameraViewPreset::Iso);
+            } else if k2 {
+                state.camera.set_preset(CameraViewPreset::Top);
+            } else if k3 {
+                state.camera.set_preset(CameraViewPreset::Front);
+            } else if k4 {
+                state.camera.set_preset(CameraViewPreset::Right);
+            } else if space
+                && state
+                    .solution_3d
+                    .as_ref()
+                    .is_some_and(|s| s.transient_frames.len() >= 2)
+            {
+                state.transient_playing = !state.transient_playing;
+            }
+        }
+    }
 }
 
 pub fn draw_app_ui(
@@ -2169,52 +2926,7 @@ pub fn draw_app_ui(
         state.handle_dropped_file(&path);
     }
 
-    // v0.8.0: Global Keyboard Shortcuts (when not typing in a text field)
-    if !ctx.egui_wants_keyboard_input() {
-        let (f5, key_r, k1, k2, k3, k4, space, undo, redo) = ctx.input(|i| {
-            let cmd = i.modifiers.command || i.modifiers.ctrl;
-            (
-                i.key_pressed(egui::Key::F5),
-                !cmd && i.key_pressed(egui::Key::R),
-                !cmd && i.key_pressed(egui::Key::Num1),
-                !cmd && i.key_pressed(egui::Key::Num2),
-                !cmd && i.key_pressed(egui::Key::Num3),
-                !cmd && i.key_pressed(egui::Key::Num4),
-                !cmd && i.key_pressed(egui::Key::Space),
-                cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
-                (cmd && i.key_pressed(egui::Key::Y))
-                    || (cmd && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
-            )
-        });
-        if undo {
-            state.undo_3d();
-        } else if redo {
-            state.redo_3d();
-        } else if state.tab == WorkspaceTab::Thermal3D {
-            if f5 {
-                state.start_3d_solver_async();
-            } else if key_r {
-                let (mn, mx) = state.scene_3d.bounds();
-                state.camera.fit_bounds(mn, mx);
-                state.camera.set_preset(CameraViewPreset::Iso);
-            } else if k1 {
-                state.camera.set_preset(CameraViewPreset::Iso);
-            } else if k2 {
-                state.camera.set_preset(CameraViewPreset::Top);
-            } else if k3 {
-                state.camera.set_preset(CameraViewPreset::Front);
-            } else if k4 {
-                state.camera.set_preset(CameraViewPreset::Right);
-            } else if space
-                && state
-                    .solution_3d
-                    .as_ref()
-                    .is_some_and(|s| s.transient_frames.len() >= 2)
-            {
-                state.transient_playing = !state.transient_playing;
-            }
-        }
-    }
+    handle_shortcuts(&ctx, state);
 
     // Helper closure for the Auto-Update pill label & colors (shared by Mobile & Desktop top bars)
     let update_pill_spec = |state: &AppState| -> (String, Color32, Color32) {
@@ -2473,8 +3185,8 @@ pub fn draw_app_ui(
                             state.lang.pick("🔬 전문가", "🔬 Expert"),
                         )
                         .on_hover_text(state.lang.pick(
-                            "격자 해상도, 비선형 T⁴ 복사, 과도해석(Crank-Nicolson), 부품별 경계조건 및 엑서지 파괴량을 직접 제어합니다",
-                            "Full control over mesh resolution, T^4 radiation, Crank-Nicolson transient steps, and exergy audit",
+                            "격자 해상도, 비선형 T⁴ 복사, 과도해석(SDIRK2), 부품별 경계조건 및 엑서지 파괴량을 직접 제어합니다",
+                            "Full control over mesh resolution, T^4 radiation, SDIRK2 transient steps, and exergy audit",
                         ))
                         .clicked()
                     {
@@ -2511,10 +3223,7 @@ pub fn draw_app_ui(
                             })
                             .clicked()
                         {
-                            state.lang = match state.lang {
-                                Lang::Ko => Lang::En,
-                                Lang::En => Lang::Ko,
-                            };
+                            state.switch_language();
                         }
                         if ui
                             .small_button(state.lang.pick("모바일", "Mobile"))
@@ -2612,18 +3321,7 @@ pub fn draw_app_ui(
                                     .add_filter("KThermo Project", &["kthermo", "json"])
                                     .save_file()
                                 {
-                                    match save_project(&path, &state.to_project()) {
-                                        Ok(()) => {
-                                            record_recent_project(&path, &state.scene_3d.title);
-                                            state.recent_projects = load_recent_projects();
-                                            state.last_exported_path = Some(path.clone());
-                                            state.status_toast =
-                                                format!("프로젝트 저장 완료: {}", path.display());
-                                        }
-                                        Err(e) => {
-                                            state.status_toast = format!("프로젝트 저장 오류: {e}");
-                                        }
-                                    }
+                                    state.save_project_file(&path);
                                 }
                             }
                             if ui
@@ -2638,20 +3336,7 @@ pub fn draw_app_ui(
                                     .add_filter("KThermo Project", &["kthermo", "json"])
                                     .pick_file()
                                 {
-                                    match load_project(&path) {
-                                        Ok(proj) => {
-                                            let nm = proj.name.clone();
-                                            state.push_undo_snapshot();
-                                            state.load_from_project(proj);
-                                            record_recent_project(&path, &nm);
-                                            state.recent_projects = load_recent_projects();
-                                            state.status_toast =
-                                                format!("프로젝트 불러오기 완료: {nm}");
-                                        }
-                                        Err(e) => {
-                                            state.status_toast = format!("프로젝트 열기 오류: {e}");
-                                        }
-                                    }
+                                    state.open_project_file(&path);
                                 }
                             }
                         }
@@ -2772,27 +3457,13 @@ pub fn draw_app_ui(
             .exact_size(28.0)
             .show(root_ui, |ui| {
                 ui.horizontal(|ui| {
-                    let warn = state.status_toast.contains("경고")
-                        || state.status_toast.contains("주의")
-                        || state.status_toast.contains("오류");
+                    let warn = is_warning_text(&state.status_toast);
                     let col = if warn {
                         Color32::from_rgb(251, 146, 60)
                     } else {
                         Color32::from_rgb(110, 231, 183)
                     };
-                    ui.label(RichText::new(&state.status_toast).size(12.2).color(col));
-                    #[cfg(not(target_os = "android"))]
-                    if let Some(ref p) = state.last_exported_path.clone() {
-                        if ui
-                            .small_button(state.lang.pick("▣ 열기", "▣ Open"))
-                            .on_hover_text(p.display().to_string())
-                            .clicked()
-                        {
-                            if let Err(e) = open_path_in_os(p) {
-                                state.status_toast = format!("파일 열기 오류: {e}");
-                            }
-                        }
-                    }
+                    // The message gets the room the other items leave; hovering shows all of it.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(state.lang.pick(
@@ -2802,6 +3473,22 @@ pub fn draw_app_ui(
                             .size(10.5)
                             .color(Color32::from_rgb(120, 136, 160)),
                         );
+                        #[cfg(not(target_os = "android"))]
+                        if let Some(ref p) = state.last_exported_path.clone() {
+                            if ui
+                                .small_button(state.lang.pick("▣ 열기", "▣ Open"))
+                                .on_hover_text(p.display().to_string())
+                                .clicked()
+                            {
+                                if let Err(e) = open_path_in_os(p) {
+                                    state.status_toast = format!("{}: {e}", state.lang.pick("파일 열기 오류", "Cannot open the file"));
+                                }
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let text = RichText::new(&state.status_toast).size(12.2).color(col);
+                            ui.add(egui::Label::new(text).truncate());
+                        });
                     });
                 });
             });
@@ -3047,10 +3734,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                             })
                             .clicked()
                         {
-                            state.lang = match state.lang {
-                                Lang::Ko => Lang::En,
-                                Lang::En => Lang::Ko,
-                            };
+                            state.switch_language();
                         }
                         ui.separator();
                         if ui.button("A-").clicked() {
@@ -3135,15 +3819,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                                     .add_filter("KThermo Project", &["kthermo", "json"])
                                     .pick_file()
                                 {
-                                    if let Ok(proj) = load_project(&path) {
-                                        let nm = proj.name.clone();
-                                        state.push_undo_snapshot();
-                                        state.load_from_project(proj);
-                                        record_recent_project(&path, &nm);
-                                        state.recent_projects = load_recent_projects();
-                                        state.status_toast =
-                                            format!("프로젝트 불러오기 완료: {nm}");
-                                    }
+                                    state.open_project_file(&path);
                                 }
                                 dismiss = true;
                             }
@@ -3159,13 +3835,7 @@ fn draw_mobile_quick_menu(ctx: &egui::Context, state: &mut AppState, top_inset: 
                                     .add_filter("KThermo Project", &["kthermo", "json"])
                                     .save_file()
                                 {
-                                    if save_project(&path, &state.to_project()).is_ok() {
-                                        record_recent_project(&path, &state.scene_3d.title);
-                                        state.recent_projects = load_recent_projects();
-                                        state.last_exported_path = Some(path.clone());
-                                        state.status_toast =
-                                            format!("프로젝트 저장 완료: {}", path.display());
-                                    }
+                                    state.save_project_file(&path);
                                 }
                                 dismiss = true;
                             }
@@ -3441,9 +4111,9 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
 
                 if let Some(ref asset) = rel.asset {
                     let sha_badge = if rel.checksum_asset.is_some() {
-                        lang.pick("● SHA-256 검증 지원", "● SHA-256 verified")
+                        lang.pick("● SHA-256 검증 지원", "● SHA-256 checked on install")
                     } else {
-                        lang.pick("● 파일 크기 검증", "● Size verified")
+                        lang.pick("● 파일 크기만 검증", "● Size check only")
                     };
                     ui.label(
                         RichText::new(format!(
@@ -3590,7 +4260,12 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
             }
             if let Some(url) = open_release_url {
                 if let Err(e) = open_url_in_browser(&url) {
-                    state.status_toast = format!("브라우저 열기 실패: {e}");
+                    state.status_toast = format!(
+                        "{}: {e}",
+                        state
+                            .lang
+                            .pick("브라우저 열기 실패", "Cannot open the browser")
+                    );
                 }
             }
 
@@ -3660,6 +4335,24 @@ fn draw_update_modal(ctx: &egui::Context, state: &mut AppState) {
 
 /// Renders a crisp before/after temperature `Δ` badge (`▼ -12.4°C` in emerald green or `▲ +4.1°C` in coral).
 fn draw_delta_badge_inline(ui: &mut Ui, state: &AppState) {
+    if let Some((chip, why)) = state.solution_warning() {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(64, 40, 12))
+            .stroke(Stroke::new(0.9, Color32::from_rgb(251, 191, 36)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(5, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(chip)
+                        .size(10.4)
+                        .strong()
+                        .color(Color32::from_rgb(253, 224, 71)),
+                );
+            })
+            .response
+            .on_hover_text(why);
+        return;
+    }
     if state.is_preview_solution {
         egui::Frame::NONE
             .fill(Color32::from_rgb(18, 46, 72))
@@ -3749,7 +4442,8 @@ fn draw_goal_autotune_card(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 }
             });
 
-            let is_jet_goal = state.active_preset_3d == ThermalPreset3D::JetEngineTurbineBlade
+            let is_jet_goal = (state.scene_from_preset
+                && state.active_preset_3d == ThermalPreset3D::JetEngineTurbineBlade)
                 || state.scene_3d.t_ambient_k > 500.0;
             let goal_range = if is_jet_goal {
                 650.0..=1250.0
@@ -3834,21 +4528,7 @@ fn draw_goal_autotune_card(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                 }
                 if let Some(idx) = pick_idx {
                     if let Some(chosen) = state.autotune_candidates.get(idx).cloned() {
-                        state.push_undo_snapshot();
-                        if let Some(hp) = chosen.heatsink_override {
-                            state.heatsink_params = hp;
-                            let _ = discover_kreate().and_then(|ep| {
-                                push_heatsink_to_kreate(&ep, &state.heatsink_params).ok()
-                            });
-                        }
-                        state.scene_3d = chosen.scene;
-                        state.cooling_preset =
-                            CoolingEnvironmentPreset::from_h(state.scene_3d.h_conv_w_m2_k);
-                        state.last_committed_scene_3d = state.scene_3d.clone();
-                        state.sync_hidden_bodies_len();
-                        let (mn, mx) = state.scene_3d.bounds();
-                        state.camera.fit_bounds(mn, mx);
-                        state.start_3d_solver_async();
+                        state.apply_autotune_candidate(chosen);
                     }
                 }
             }
@@ -3899,7 +4579,7 @@ fn draw_physical_guardrails_card(ui: &mut Ui, state: &mut AppState, lang: Lang) 
                         if let Some(b) = state.scene_3d.bodies.first_mut() {
                             b.heat_power_w = 65.0;
                         }
-                        state.last_committed_scene_3d = state.scene_3d.clone();
+                        state.commit_scene();
                         state.start_3d_solver_async();
                     }
                 });
@@ -3931,7 +4611,7 @@ fn draw_physical_guardrails_card(ui: &mut Ui, state: &mut AppState, lang: Lang) 
                     {
                         state.push_undo_snapshot();
                         state.scene_3d.default_contact_resistance_m2_k_w = 25e-6;
-                        state.last_committed_scene_3d = state.scene_3d.clone();
+                        state.commit_scene();
                         state.start_3d_solver_async();
                     }
                 });
@@ -3956,19 +4636,10 @@ fn draw_overheat_prescriptions_card(
     lang: Lang,
 ) {
     let cur_c = sol.t_max_k - 273.15;
-    let amb_c = state.scene_3d.t_ambient_k - 273.15;
-    let rise_k = (cur_c - amb_c).abs().max(5.0);
     let over_goal = cur_c > state.target_temp_goal_c + 0.5;
     if sol.spec_audit.overall == AuditVerdict::Pass && !over_goal {
         return;
     }
-
-    let is_hot_gas_cooled = state.scene_3d.t_ambient_k > 500.0
-        && state
-            .scene_3d
-            .bodies
-            .iter()
-            .any(|b| b.fixed_temperature_k.is_some());
 
     egui::Frame::NONE
         .fill(Color32::from_rgb(20, 28, 44))
@@ -3987,162 +4658,32 @@ fn draw_overheat_prescriptions_card(
             );
             ui.add_space(3.0);
 
-            let mut applied = false;
+            let advice = state.cooling_fix_advice();
+            let mut chosen = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-
-                if is_hot_gas_cooled {
-                    let lbl_bleed = if lang == Lang::Ko {
-                        "❄ 내부 블리드 냉각 공기 -55°C 강화 (예상 -38°C)".to_string()
-                    } else {
-                        "❄ Boost Internal Bleed Cooling -55°C (Est. -38°C)".to_string()
+                for (fix, delta) in &advice {
+                    // A remedy that a solve shows to be useless (or harmful) is not offered.
+                    if matches!(delta, Some(Ok(d)) if *d > -0.05) {
+                        continue;
+                    }
+                    let effect = match delta {
+                        None => lang.pick("계산 중…", "estimating…").to_string(),
+                        Some(Ok(d)) => {
+                            format!("{} {d:+.1}°C", lang.pick("예상", "Est."))
+                        }
+                        Some(Err(_)) => lang.pick("예측 불가", "no estimate").to_string(),
                     };
-                    if ui.small_button(lbl_bleed).clicked() {
-                        state.push_undo_snapshot();
-                        for b in &mut state.scene_3d.bodies {
-                            if let Some(tf) = b.fixed_temperature_k {
-                                b.fixed_temperature_k = Some((tf - 55.0).max(423.15));
-                            }
-                        }
-                        applied = true;
-                    }
-                    let lbl_tbc = if lang == Lang::Ko {
-                        "◎ 막냉각·열차폐(TBC) 강화 h×0.75 (예상 -26°C)".to_string()
-                    } else {
-                        "◎ Enhance Film/TBC Shield h×0.75 (Est. -26°C)".to_string()
-                    };
-                    if ui.small_button(lbl_tbc).clicked() {
-                        state.push_undo_snapshot();
-                        state.scene_3d.h_conv_w_m2_k =
-                            (state.scene_3d.h_conv_w_m2_k * 0.75).max(150.0);
-                        applied = true;
-                    }
-                } else {
-                    // Prescription 1: Upgrade Airflow / Convection
-                    let cur_h = state.scene_3d.h_conv_w_m2_k;
-                    if cur_h < 120.0 {
-                        let next_h = if cur_h < 25.0 {
-                            52.0
-                        } else if cur_h < 75.0 {
-                            115.0
-                        } else {
-                            220.0
-                        };
-                        let est_drop = (rise_k * (1.0 - (cur_h / next_h).powf(0.55)))
-                            .clamp(2.5, rise_k * 0.68);
-                        let lbl = if lang == Lang::Ko {
-                            format!("🌀 냉각 풍량 상향 h→{next_h:.0} (예상 -{est_drop:.1}°C)")
-                        } else {
-                            format!("🌀 Boost Airflow h→{next_h:.0} (Est. -{est_drop:.1}°C)")
-                        };
-                        if ui.small_button(lbl).clicked() {
-                            state.push_undo_snapshot();
-                            state.scene_3d.h_conv_w_m2_k = next_h;
-                            if state.scene_3d.cfd.enabled {
-                                state.scene_3d.cfd.inlet_velocity_m_s =
-                                    (state.scene_3d.cfd.inlet_velocity_m_s * 1.85).clamp(2.5, 9.5);
-                            }
-                            applied = true;
-                        }
-                    } else if cur_h < 1200.0 {
-                        let est_drop = (rise_k * 0.58).clamp(4.0, rise_k * 0.80);
-                        let lbl = if lang == Lang::Ko {
-                            format!("❄ 수냉 워터블록 전환 (예상 -{est_drop:.1}°C)")
-                        } else {
-                            format!("❄ Switch to Water Cooling (-{est_drop:.1}°C)")
-                        };
-                        if ui.small_button(lbl).clicked() {
-                            state.push_undo_snapshot();
-                            state.scene_3d.h_conv_w_m2_k = 1850.0;
-                            if state.scene_3d.cfd.enabled {
-                                state.scene_3d.cfd.fluid = FluidKind::Water;
-                                state.scene_3d.cfd.inlet_velocity_m_s = 1.2;
-                            }
-                            applied = true;
-                        }
-                    }
-
-                    // Prescription 2: Upgrade Aluminum/Steel Sink/Spreader to Oxygen-Free Copper
-                    let has_non_cu_sink = state.scene_3d.bodies.iter().any(|b| {
-                        b.heat_power_w <= 0.0
-                            && matches!(
-                                b.material,
-                                SolidMaterialId::Aluminum6063 | SolidMaterialId::Stainless304
-                            )
-                    });
-                    if has_non_cu_sink {
-                        let est_drop = (rise_k * 0.16).clamp(1.8, 22.0);
-                        let lbl = if lang == Lang::Ko {
-                            format!("⚙ 방열부 구리(Cu) 변경 (예상 -{est_drop:.1}°C)")
-                        } else {
-                            format!("⚙ Upgrade Sink to Copper (-{est_drop:.1}°C)")
-                        };
-                        if ui.small_button(lbl).clicked() {
-                            state.push_undo_snapshot();
-                            for b in &mut state.scene_3d.bodies {
-                                if b.heat_power_w <= 0.0
-                                    && matches!(
-                                        b.material,
-                                        SolidMaterialId::Aluminum6063
-                                            | SolidMaterialId::Stainless304
-                                    )
-                                {
-                                    b.material = SolidMaterialId::CopperC10200;
-                                    b.custom_material = None;
-                                }
-                            }
-                            if state.active_preset_3d == ThermalPreset3D::CpuFinnedHeatsink {
-                                state.heatsink_params.material = SolidMaterialId::CopperC10200;
-                            }
-                            applied = true;
-                        }
-                    }
-
-                    // Prescription 3: Expand Heatsink Fins if CPU Heatsink is active
-                    if state.active_preset_3d == ThermalPreset3D::CpuFinnedHeatsink
-                        && (state.heatsink_params.fin_height_m < 0.050
-                            || state.heatsink_params.fin_count < 20)
+                    let label = format!("{} ({effect})", fix.label(lang == Lang::Ko));
+                    if ui
+                        .small_button(label)
+                        .on_hover_text(lang.pick(
+                            "현재 조건과 변경 후를 각각 정상상태 3D 해석한 최고온도 차이입니다.",
+                            "Peak-temperature difference between two steady 3D solves (now vs. changed).",
+                        ))
+                        .clicked()
                     {
-                        let new_h_mm =
-                            ((state.heatsink_params.fin_height_m * 1e3) + 14.0).min(60.0);
-                        let new_n = (state.heatsink_params.fin_count + 4).min(24);
-                        let est_drop = (rise_k * 0.26).clamp(3.0, 28.0);
-                        let lbl = if lang == Lang::Ko {
-                            format!("▲ 핀 {new_n}개·{new_h_mm:.0}mm 확대 (예상 -{est_drop:.1}°C)")
-                        } else {
-                            format!("▲ Expand Fins {new_n}×{new_h_mm:.0}mm (-{est_drop:.1}°C)")
-                        };
-                        if ui.small_button(lbl).clicked() {
-                            state.push_undo_snapshot();
-                            let keep_h = state.scene_3d.h_conv_w_m2_k;
-                            let keep_cfd = state.scene_3d.cfd.clone();
-                            state.heatsink_params.fin_height_m = new_h_mm * 1e-3;
-                            state.heatsink_params.fin_count = new_n;
-                            state.scene_3d = ThermalScene3D::from_heatsink(&state.heatsink_params);
-                            state.scene_3d.h_conv_w_m2_k = keep_h;
-                            state.scene_3d.cfd = keep_cfd;
-                            let (mn, mx) = state.scene_3d.bounds();
-                            state.camera.fit_bounds(mn, mx);
-                            applied = true;
-                        }
-                    }
-
-                    // Prescription 4: High-Grade TIM Paste if Contact Resistance > 35 mm²K/W
-                    let rc_mm2 = state.scene_3d.default_contact_resistance_m2_k_w * 1e6;
-                    if rc_mm2 > 35.0 {
-                        let est_drop =
-                            ((rc_mm2 - 20.0) * 0.045 * (sol.total_heat_in_w / 50.0).max(0.5))
-                                .clamp(1.5, rise_k * 0.45);
-                        let lbl = if lang == Lang::Ko {
-                            format!("● 고성능 서멀구리스 적용 (예상 -{est_drop:.1}°C)")
-                        } else {
-                            format!("● Apply High-Grade TIM (-{est_drop:.1}°C)")
-                        };
-                        if ui.small_button(lbl).clicked() {
-                            state.push_undo_snapshot();
-                            state.scene_3d.default_contact_resistance_m2_k_w = 20e-6;
-                            applied = true;
-                        }
+                        chosen = Some(*fix);
                     }
                 }
 
@@ -4168,12 +4709,8 @@ fn draw_overheat_prescriptions_card(
                 }
             });
 
-            if applied {
-                state.cooling_preset =
-                    CoolingEnvironmentPreset::from_h(state.scene_3d.h_conv_w_m2_k);
-                state.last_committed_scene_3d = state.scene_3d.clone();
-                state.sync_hidden_bodies_len();
-                state.start_3d_solver_async();
+            if let Some(fix) = chosen {
+                state.apply_cooling_fix(fix);
             }
         });
     ui.add_space(4.0);
@@ -4233,7 +4770,7 @@ fn draw_thermal_3d_tab(
                     ui.add(
                         egui::ProgressBar::new(pct as f32 / 100.0)
                             .text(format!("{pct}% · {stage}"))
-                            .animate(true),
+                            .animate(false),
                     );
                 });
             if cancel_clicked {
@@ -4258,12 +4795,14 @@ fn draw_thermal_3d_tab(
                                 }
                                 AuditVerdict::Fail => (Color32::from_rgb(248, 113, 113), "× FAIL"),
                             };
-                            ui.label(
-                                RichText::new(badge_txt)
-                                    .size(11.2)
-                                    .strong()
-                                    .color(badge_col),
-                            );
+                            if state.solution_warning().is_none() {
+                                ui.label(
+                                    RichText::new(badge_txt)
+                                        .size(11.2)
+                                        .strong()
+                                        .color(badge_col),
+                                );
+                            }
                             let rth_txt = sol
                                 .r_theta_ja_k_w
                                 .map(|r| format!("{r:.2}"))
@@ -4449,9 +4988,16 @@ fn draw_thermal_3d_tab(
                         {
                             let p = state.active_preset_3d;
                             if p == ThermalPreset3D::CpuFinnedHeatsink {
+                                state.commit_scene();
+                                let before = state.heatsink_params.clone();
                                 state.heatsink_params = HeatsinkParams::default();
+                                state.select_3d_preset(p);
+                                if let Some(prev) = state.undo_stack.last_mut() {
+                                    prev.heatsink_params = before;
+                                }
+                            } else {
+                                state.select_3d_preset(p);
                             }
-                            state.select_3d_preset(p);
                         }
                     });
                     if state.has_autosave && state.undo_stack.is_empty() && autosave_path().exists() {
@@ -4477,33 +5023,32 @@ fn draw_thermal_3d_tab(
                                         ))
                                         .clicked()
                                     {
-                                        if let Some(proj) = load_autosave() {
-                                            state.load_from_project(proj);
-                                            state.status_toast = lang
-                                                .pick(
-                                                    "자동저장 작업을 복원했습니다.",
-                                                    "Restored autosaved session.",
-                                                )
-                                                .into();
-                                        }
+                                        state.restore_autosave();
                                     }
                                 });
                             });
                         ui.add_space(3.0);
                     }
-                    let mut chosen_preset = state.active_preset_3d;
+                    // `None` while the scene is the user's own model, so that picking the preset
+                    // that was active before still counts as a change.
+                    let mut chosen_preset =
+                        state.scene_from_preset.then_some(state.active_preset_3d);
                     egui::ComboBox::from_id_salt("preset_3d_combo")
                         .width(ui.available_width() - 8.0)
-                        .selected_text(lang.pick(
-                            state.active_preset_3d.label_ko(),
-                            state.active_preset_3d.label_en(),
-                        ))
+                        .selected_text(match chosen_preset {
+                            Some(p) => lang.pick(p.label_ko(), p.label_en()).to_string(),
+                            None => format!(
+                                "{}: {}",
+                                lang.pick("사용자 모델", "My model"),
+                                state.scene_3d.title
+                            ),
+                        })
                         .show_ui(ui, |ui| {
                             for p in ThermalPreset3D::ALL {
                                 if ui
                                     .selectable_value(
                                         &mut chosen_preset,
-                                        p,
+                                        Some(p),
                                         lang.pick(p.label_ko(), p.label_en()),
                                     )
                                     .on_hover_text(lang.pick(p.summary_ko(), p.summary_en()))
@@ -4523,7 +5068,6 @@ fn draw_thermal_3d_tab(
                             ))
                             .clicked()
                         {
-                            state.push_undo_snapshot();
                             state.pull_from_kreate_and_solve(true);
                         }
 
@@ -4542,10 +5086,7 @@ fn draw_thermal_3d_tab(
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter(
                                     "Kreate / CAD / 3D Mesh",
-                                    &[
-                                        "kreate", "glb", "gltf", "3mf", "ply", "fbx", "step",
-                                        "stp", "iges", "igs", "stl", "obj",
-                                    ],
+                                    CAD_EXTENSIONS,
                                 )
                                 .pick_file()
                             {
@@ -4563,7 +5104,7 @@ fn draw_thermal_3d_tab(
                         {
                             if !crate::android_bridge::request_open_mesh_file() {
                                 state.status_toast =
-                                    "Android 파일 피커를 열 수 없습니다.".into();
+                                    state.lang.pick("Android 파일 피커를 열 수 없습니다.", "Cannot open the Android file picker.").into();
                             }
                         }
 
@@ -4609,7 +5150,7 @@ fn draw_thermal_3d_tab(
                                     match export_thermal_glb(&path, &sol.combined_mesh, &cols) {
                                         Ok(()) => {
                                             state.status_toast =
-                                                format!("GLB 내보내기 완료: {}", path.display());
+                                                format!("{}: {}", state.lang.pick("GLB 내보내기 완료", "GLB exported"), path.display());
                                         }
                                         Err(e) => state.status_toast = format!("{e}"),
                                     }
@@ -4625,7 +5166,7 @@ fn draw_thermal_3d_tab(
                                 "Exports self-contained HTML engineering report with 3D snapshot & SVG charts",
                             ))
                             .clicked()
-                            && state.solution_3d.is_some()
+                            && state.current_solution().is_some()
                         {
                             if let Some(path) = rfd::FileDialog::new()
                                 .set_file_name("kthermo_report.html")
@@ -4645,7 +5186,7 @@ fn draw_thermal_3d_tab(
                             ))
                             .clicked()
                         {
-                            if let Some(ref sol) = state.solution_3d {
+                            if let Some(ref sol) = state.current_solution() {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .set_file_name("kthermo_results.csv")
                                     .add_filter("CSV", &["csv"])
@@ -4655,7 +5196,7 @@ fn draw_thermal_3d_tab(
                                         Ok(()) => {
                                             state.last_exported_path = Some(path.clone());
                                             state.status_toast =
-                                                format!("CSV 보고서 저장 완료: {}", path.display());
+                                                format!("{}: {}", state.lang.pick("CSV 보고서 저장 완료", "CSV report saved"), path.display());
                                         }
                                         Err(e) => state.status_toast = format!("{e}"),
                                     }
@@ -4790,7 +5331,8 @@ fn draw_thermal_3d_tab(
                     ui.add_space(5.0);
 
                     let mut amb_c = state.scene_3d.t_ambient_k - 273.15;
-                    let is_jet = state.active_preset_3d == ThermalPreset3D::JetEngineTurbineBlade
+                    let is_jet = (state.scene_from_preset
+                        && state.active_preset_3d == ThermalPreset3D::JetEngineTurbineBlade)
                         || amb_c > 140.0;
                     let amb_range = if is_jet {
                         -40.0..=1600.0
@@ -5014,7 +5556,8 @@ fn draw_thermal_3d_tab(
                                 ui.label(
                                     RichText::new(format!(
                                         "= {}",
-                                        state.surface_finish_preset.whitebox_badge()
+                                        SurfaceFinishPreset::of_scene(&state.scene_3d)
+                                            .map_or("ε(material) · T⁴ ON", |f| f.whitebox_badge())
                                     ))
                                     .size(10.2)
                                     .monospace()
@@ -5027,9 +5570,13 @@ fn draw_thermal_3d_tab(
                                     lang,
                                 );
                             });
+                            let finish = SurfaceFinishPreset::of_scene(&state.scene_3d);
                             egui::ComboBox::from_id_salt("beginner_surf_finish")
                                 .width(ui.available_width() - 6.0)
-                                .selected_text(state.surface_finish_preset.label(lang))
+                                .selected_text(finish.map_or(
+                                    lang.pick("재질별 기본 방사율", "Material defaults"),
+                                    |f| f.label(lang),
+                                ))
                                 .show_ui(ui, |ui| {
                                     for sf in SurfaceFinishPreset::ALL {
                                         let row_lbl = format!(
@@ -5038,23 +5585,10 @@ fn draw_thermal_3d_tab(
                                             sf.whitebox_badge()
                                         );
                                         if ui
-                                            .selectable_value(
-                                                &mut state.surface_finish_preset,
-                                                sf,
-                                                row_lbl,
-                                            )
-                                            .changed()
+                                            .selectable_label(finish == Some(sf), row_lbl)
+                                            .clicked()
                                         {
-                                            if let Some(eps) = sf.emissivity() {
-                                                state.scene_3d.enable_radiation = true;
-                                                for b in &mut state.scene_3d.bodies {
-                                                    if let Some(ref mut cm) = b.custom_material {
-                                                        cm.emissivity = eps;
-                                                    }
-                                                }
-                                            } else {
-                                                state.scene_3d.enable_radiation = false;
-                                            }
+                                            sf.apply_to(&mut state.scene_3d);
                                             need_solve = true;
                                         }
                                     }
@@ -5097,7 +5631,7 @@ fn draw_thermal_3d_tab(
                         });
 
                         // Parametric Heatsink Quick Designer when CPU Heatsink preset is active
-                        if state.active_preset_3d == ThermalPreset3D::CpuFinnedHeatsink {
+                        if state.is_parametric_heatsink() {
                             ui.add_space(6.0);
                             egui::Frame::group(ui.style()).show(ui, |ui| {
                                 ui.label(
@@ -5190,48 +5724,7 @@ fn draw_thermal_3d_tab(
                                         ))
                                         .clicked()
                                     {
-                                        state.capture_delta_reference();
-                                        state.push_undo_snapshot();
-                                        match closed_loop_heatsink_optimize(
-                                            &state.heatsink_params,
-                                            state.target_temp_goal_c + 273.15,
-                                            None,
-                                            state.scene_3d.cfd.enabled,
-                                        ) {
-                                            Ok(opt) => {
-                                                state.heatsink_params = opt.best_params;
-                                                state.scene_3d = opt.best_scene;
-                                                state.last_committed_scene_3d =
-                                                    state.scene_3d.clone();
-                                                let t_pk = opt.best_solution.t_max_k - 273.15;
-                                                let n_it = opt.iterations.len();
-                                                state.is_preview_solution = false;
-                                                state.solution_3d = Some(opt.best_solution);
-                                                state.mesh_dirty_gpu = true;
-                                                let (mn, mx) = state.scene_3d.bounds();
-                                                state.camera.fit_bounds(mn, mx);
-                                                let pushed = discover_kreate()
-                                                    .and_then(|ep| {
-                                                        push_heatsink_to_kreate(
-                                                            &ep,
-                                                            &state.heatsink_params,
-                                                        )
-                                                        .ok()
-                                                    })
-                                                    .is_some();
-                                                state.status_toast = format!(
-                                                    "3D 폐루프 최적화 완료 ({n_it}회 평가): 핀 {}개, 높이 {:.0}mm, 최고온도 {:.1}°C{}",
-                                                    state.heatsink_params.fin_count,
-                                                    state.heatsink_params.fin_height_m * 1e3,
-                                                    t_pk,
-                                                    if pushed { " → Kreate 자동 전송됨!" } else { "" }
-                                                );
-                                            }
-                                            Err(e) => {
-                                                state.status_toast =
-                                                    format!("폐루프 최적화 오류: {e}");
-                                            }
-                                        }
+                                        state.start_closed_loop_async();
                                     }
                                     if ui
                                         .button(lang.pick(
@@ -5267,17 +5760,11 @@ fn draw_thermal_3d_tab(
                                 });
 
                                 if hs_smart.any() || rebuild_discrete {
-                                    let keep_h = state.scene_3d.h_conv_w_m2_k;
-                                    let keep_res = state.scene_3d.grid_resolution;
-                                    let keep_cfd = state.scene_3d.cfd.clone();
-                                    let keep_rc =
-                                        state.scene_3d.default_contact_resistance_m2_k_w;
-                                    state.scene_3d =
-                                        ThermalScene3D::from_heatsink(&state.heatsink_params);
-                                    state.scene_3d.h_conv_w_m2_k = keep_h;
-                                    state.scene_3d.grid_resolution = keep_res;
-                                    state.scene_3d.cfd = keep_cfd;
-                                    state.scene_3d.default_contact_resistance_m2_k_w = keep_rc;
+                                    state.scene_3d = rebuild_heatsink_scene(
+                                        &state.scene_3d,
+                                        &state.heatsink_params,
+                                    );
+                                    state.sync_hidden_bodies_len();
                                     if hs_smart.committed || rebuild_discrete {
                                         let (mn, mx) = state.scene_3d.bounds();
                                         state.camera.fit_bounds(mn, mx);
@@ -5338,14 +5825,14 @@ fn draw_thermal_3d_tab(
                                 .changed();
                         });
 
-                        // Steady vs Transient Crank-Nicolson
+                        // Steady vs transient
                         let mut is_transient = state.scene_3d.transient_duration_s > 0.0;
                         if ui
                             .checkbox(
                                 &mut is_transient,
                                 lang.pick(
-                                    "과도 열해석 (Crank-Nicolson 시간적분)",
-                                    "Transient Analysis (Crank-Nicolson)",
+                                    "과도 열해석 (SDIRK2 시간적분)",
+                                    "Transient Analysis (SDIRK2)",
                                 ),
                             )
                             .changed()
@@ -5463,7 +5950,8 @@ fn draw_thermal_3d_tab(
                                     if (eff.anisotropy_z_ratio - 1.0).abs() > 0.02 {
                                         ui.label(
                                             RichText::new(format!(
-                                                "이방성 k_xy={:.1} / k_z={:.1} W/(m·K)",
+                                                "{} k_xy={:.1} / k_z={:.1} W/(m·K)",
+                                                lang.pick("이방성", "Anisotropic"),
                                                 eff.k_300_w_m_k,
                                                 eff.k_300_w_m_k * eff.anisotropy_z_ratio
                                             ))
@@ -5800,7 +6288,7 @@ fn draw_thermal_3d_tab(
                                     FaceBoundaryKind::Convection { h_w_m2_k, .. } => {
                                         format!("h={h_w_m2_k:.0}")
                                     }
-                                    FaceBoundaryKind::Adiabatic => "단열".into(),
+                                    FaceBoundaryKind::Adiabatic => lang.pick("단열", "Adiabatic").into(),
                                 };
                                 ui.monospace(format!(
                                     "{} · {}",
@@ -5840,8 +6328,7 @@ fn draw_thermal_3d_tab(
                     if smart_ch.any() {
                         state.apply_3d_smart_change(smart_ch);
                     } else if need_solve {
-                        state.push_undo_snapshot();
-                        state.last_committed_scene_3d = state.scene_3d.clone();
+                        state.push_undo_before_edit();
                         state.start_3d_solver_async();
                     }
 
@@ -5853,6 +6340,14 @@ fn draw_thermal_3d_tab(
                     if let Some(ref sol) = state.solution_3d.clone() {
                         if state.sidebar_3d_tab == Sidebar3DTab::Analysis {
                         ui.heading(lang.pick("3. 해석 요약 및 진단", "3. Results & Audit"));
+                        if let Some((chip, why)) = state.solution_warning() {
+                            ui.label(
+                                RichText::new(format!("{chip} — {why}"))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(253, 224, 71)),
+                            );
+                        }
 
                         // v0.5.0 Automated Design Criteria Verdict Banner (PASS / MARGINAL / FAIL)
                         let (verdict_bg, verdict_border, verdict_fg, verdict_icon) =
@@ -5897,8 +6392,10 @@ fn draw_thermal_3d_tab(
                                     );
                                     ui.label(
                                         RichText::new(format!(
-                                            "마진 {:+.1}°C | 응력 FoS {:.2}",
+                                            "{} {:+.1}°C | {} {:.2}",
+                                            lang.pick("마진", "Margin"),
                                             sol.spec_audit.min_temp_margin_c,
+                                            lang.pick("응력 FoS", "Stress FoS"),
                                             sol.spec_audit.min_stress_fos.min(99.9)
                                         ))
                                         .size(11.0)
@@ -6119,6 +6616,7 @@ fn draw_thermal_3d_tab(
                                     } else {
                                         state.new_probe_name.trim().to_string()
                                     };
+                                    state.push_undo_snapshot();
                                     state.scene_3d.probes.push(ThermalProbe {
                                         name,
                                         pos_m: [
@@ -6127,7 +6625,7 @@ fn draw_thermal_3d_tab(
                                             state.new_probe_mm[2] * 1e-3,
                                         ],
                                     });
-                                    state.run_3d_solver();
+                                    state.start_3d_solver_async();
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -6230,8 +6728,8 @@ fn draw_thermal_3d_tab(
                         if let Some(ref jm) = sol.jedec_metrics {
                             ui.add_space(4.0);
                             egui::CollapsingHeader::new(lang.pick(
-                                "◈ IEC/JEDEC JESD51 열저항 규격 (θ_JA · θ_JC · Ψ_JT)",
-                                "◈ IEC/JEDEC JESD51 Thermal Metrics (θ_JA · Ψ_JT)",
+                                "◆ IEC/JEDEC JESD51 열저항 규격 (θ_JA · θ_JC · Ψ_JT)",
+                                "◆ IEC/JEDEC JESD51 Thermal Metrics (θ_JA · Ψ_JT)",
                             ))
                             .default_open(true)
                             .show(ui, |ui| {
@@ -6297,10 +6795,7 @@ fn draw_thermal_3d_tab(
                                     {
                                         match export_jedec_csv(&path, &state.scene_3d, jm) {
                                             Ok(_) => {
-                                                state.status_toast = format!(
-                                                    "JEDEC JESD51 CSV 저장 완료: {}",
-                                                    path.display()
-                                                );
+                                                state.status_toast = format!("{}: {}", state.lang.pick("JEDEC JESD51 CSV 저장 완료", "JEDEC JESD51 CSV saved"), path.display());
                                             }
                                             Err(e) => state.status_toast = format!("{e}"),
                                         }
@@ -6342,6 +6837,16 @@ fn draw_thermal_3d_tab(
                                     state.start_doe_matrix_async();
                                 }
                             });
+                            if state.doe_is_outdated() {
+                                ui.label(
+                                    RichText::new(lang.pick(
+                                        "⚠ 아래 표는 변경 전 조건에서 계산한 결과입니다",
+                                        "⚠ The table below was computed for the previous inputs",
+                                    ))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(253, 224, 71)),
+                                );
+                            }
                             if let Some(ref doe) = state.doe_result.clone() {
                                 ui.label(
                                     RichText::new(lang.pick(&doe.summary_ko, &doe.summary_en))
@@ -6402,10 +6907,7 @@ fn draw_thermal_3d_tab(
                                         {
                                             match export_doe_html(&path, doe) {
                                                 Ok(_) => {
-                                                    state.status_toast = format!(
-                                                        "DOE HTML 보고서 저장: {}",
-                                                        path.display()
-                                                    );
+                                                    state.status_toast = format!("{}: {}", state.lang.pick("DOE HTML 보고서 저장", "DOE HTML report saved"), path.display());
                                                 }
                                                 Err(e) => state.status_toast = format!("{e}"),
                                             }
@@ -6422,10 +6924,7 @@ fn draw_thermal_3d_tab(
                                         {
                                             match export_doe_csv(&path, doe) {
                                                 Ok(_) => {
-                                                    state.status_toast = format!(
-                                                        "DOE CSV 저장: {}",
-                                                        path.display()
-                                                    );
+                                                    state.status_toast = format!("{}: {}", state.lang.pick("DOE CSV 저장", "DOE CSV saved"), path.display());
                                                 }
                                                 Err(e) => state.status_toast = format!("{e}"),
                                             }
@@ -6465,10 +6964,7 @@ fn draw_thermal_3d_tab(
                                         {
                                             match export_spice_netlist(&path, rc) {
                                                 Ok(_) => {
-                                                    state.status_toast = format!(
-                                                        "SPICE 넷리스트 저장: {}",
-                                                        path.display()
-                                                    );
+                                                    state.status_toast = format!("{}: {}", state.lang.pick("SPICE 넷리스트 저장", "SPICE netlist saved"), path.display());
                                                 }
                                                 Err(e) => state.status_toast = format!("{e}"),
                                             }
@@ -6521,21 +7017,25 @@ fn draw_thermal_3d_tab(
                                     .small_button(lang.pick("⟳ 팬 운전점", "⟳ Match Fan"))
                                     .clicked()
                                 {
-                                    let op =
-                                        solve_fan_operating_point(&state.scene_3d, state.fan_preset);
-                                    state.status_toast =
-                                        lang.pick(&op.summary_ko, &op.summary_en).to_string();
-                                    state.fan_op = Some(op);
+                                    match solve_fan_operating_point(&state.scene_3d, state.fan_preset) {
+                                        Ok(op) => {
+                                            state.status_toast =
+                                                lang.pick(&op.summary_ko, &op.summary_en).to_string();
+                                            state.fan_op = Some(op);
+                                        }
+                                        Err(e) => state.status_toast = e.to_string(),
+                                    }
                                 }
                                 if let Some(ref op) = state.fan_op.clone() {
                                     if ui
                                         .small_button(lang.pick("CFD 유속 적용", "Apply to CFD"))
                                         .clicked()
                                     {
+                                        state.push_undo_snapshot();
                                         state.scene_3d.cfd.enabled = true;
                                         state.scene_3d.cfd.inlet_velocity_m_s =
                                             op.operating_velocity_m_s;
-                                        state.run_3d_solver();
+                                        state.start_3d_solver_async();
                                     }
                                 }
                             });
@@ -6600,14 +7100,14 @@ fn draw_thermal_3d_tab(
                         // v0.7.0 NAFEMS / Closed-Form Analytical V&V Verification Suite
                         ui.add_space(4.0);
                         egui::CollapsingHeader::new(lang.pick(
-                            "✓ NAFEMS / 해석해 V&V 솔버 검증 인증",
-                            "✓ NAFEMS / Analytical V&V Benchmarks",
+                            "✔ NAFEMS / 해석해 V&V 솔버 검증 인증",
+                            "✔ NAFEMS / Analytical V&V Benchmarks",
                         ))
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .button(lang.pick("▶ 4종 V&V 검증 실행", "▶ Run 4 V&V Cases"))
+                                    .button(lang.pick("▶ V&V 검증 실행", "▶ Run V&V Cases"))
                                     .clicked()
                                 {
                                     state.start_vv_benchmarks_async();
@@ -6628,10 +7128,7 @@ fn draw_thermal_3d_tab(
                                         {
                                             match export_vv_certificate_html(&path, vv) {
                                                 Ok(_) => {
-                                                    state.status_toast = format!(
-                                                        "V&V 검증 인증서 저장: {}",
-                                                        path.display()
-                                                    );
+                                                    state.status_toast = format!("{}: {}", state.lang.pick("V&V 검증 인증서 저장", "V&V certificate saved"), path.display());
                                                 }
                                                 Err(e) => state.status_toast = format!("{e}"),
                                             }
@@ -6679,10 +7176,11 @@ fn draw_thermal_3d_tab(
                         ui.add_space(6.0);
                         ui.separator();
                         ui.monospace(format!(
-                            "Grid: {}×{}×{} | PCG: {} iters (NR {})",
-                            sol.dims[0],
-                            sol.dims[1],
-                            sol.dims[2],
+                            "Grid: {}×{}×{} ({} DOF) | AMG: {} iters (NR {})",
+                            sol.solver_dims[0],
+                            sol.solver_dims[1],
+                            sol.solver_dims[2],
+                            sol.solver_cells,
                             sol.linear_iterations,
                             sol.nonlinear_iterations
                         ));
@@ -6916,11 +7414,11 @@ fn draw_thermal_3d_tab(
                         ui.separator();
                         egui::ComboBox::from_id_salt("cmap_combo")
                             .width(130.0)
-                            .selected_text(state.colormap.label())
+                            .selected_text(colormap_label(lang, state.colormap))
                             .show_ui(ui, |ui| {
                                 for cm in ColormapKind::ALL {
                                     if ui
-                                        .selectable_value(&mut state.colormap, cm, cm.label())
+                                        .selectable_value(&mut state.colormap, cm, colormap_label(lang, cm))
                                         .changed()
                                     {
                                         state.mesh_dirty_gpu = true;
@@ -7057,16 +7555,13 @@ fn draw_thermal_3d_tab(
                                             state.warpage_scale,
                                         ) {
                                             Ok((_, um, _)) => {
-                                                state.status_toast = format!(
-                                                    "열변형 GLB(최대변위 {um:.1} µm, ×{:.0})를 Kreate에 전송했습니다!",
-                                                    state.warpage_scale
-                                                );
+                                                state.status_toast = if state.lang == Lang::Ko { format!("열변형 GLB(최대변위 {um:.1} µm, ×{:.0})를 Kreate에 전송했습니다!", state.warpage_scale) } else { format!("Sent the warped GLB to Kreate (max. displacement {um:.1} µm, ×{:.0})", state.warpage_scale) };
                                             }
                                             Err(e) => state.status_toast = e,
                                         }
                                     } else {
                                         state.status_toast =
-                                            "실행 중인 Kreate를 찾을 수 없습니다.".into();
+                                            state.lang.pick("실행 중인 Kreate를 찾을 수 없습니다.", "No running Kreate found.").into();
                                     }
                                 }
                             }
@@ -7400,10 +7895,7 @@ fn draw_thermal_3d_tab(
                         if state.cae.face_pick_mode {
                             state.cae.picked_face = hit_face;
                             if let Some(ref pf) = state.cae.picked_face {
-                                state.status_toast = format!(
-                                    "면 선택 완료: {} ({:?})",
-                                    pf.body_name, pf.face_side
-                                );
+                                state.status_toast = if state.lang == Lang::Ko { format!("면 선택 완료: {} ({:?})", pf.body_name, pf.face_side) } else { format!("Face selected: {} ({:?})", pf.body_name, pf.face_side) };
                             }
                         } else {
                             state.selected_body_3d = hit_face;
@@ -7465,19 +7957,31 @@ fn draw_thermal_3d_tab(
 
             let unit = match state.field_mode {
                 FieldMode3D::Temperature => "°C",
-                FieldMode3D::HeatFlux => "",
+                FieldMode3D::HeatFlux => "W/m²",
                 FieldMode3D::ThermalStress => "MPa",
                 FieldMode3D::DeltaT => "ΔT°C",
             };
+            // The difference view always uses the diverging map.
+            let bar_map = if state.field_mode == FieldMode3D::DeltaT {
+                ColormapKind::Coolwarm
+            } else {
+                state.colormap
+            };
+            // On phones the buttons at the bottom right must not cover the minimum of the scale.
+            let mut bar_rect = rect;
+            if is_mobile {
+                let free = rect.height() - MOBILE_FAB_H - 78.0;
+                bar_rect.set_height(rect.height().min(free / 0.48));
+            }
             draw_colorbar_overlay(
                 ui.painter(),
-                rect,
-                state.colormap,
+                bar_rect,
+                bar_map,
                 scalar_range.0,
                 scalar_range.1,
                 unit,
             );
-            draw_interactive_colorbar_hud(&ctx, rect, scalar_range, state);
+            draw_interactive_colorbar_hud(&ctx, bar_rect, scalar_range, state);
 
             // Live Hover Cursor Temperature Tooltip (Desktop)
             if let (Some(hp), Some(ptr)) = (&state.hover_point, resp.hover_pos()) {
@@ -7569,6 +8073,7 @@ fn draw_thermal_3d_tab(
                                             .clicked()
                                         {
                                             let idx = state.scene_3d.probes.len() + 1;
+                                            state.push_undo_snapshot();
                                             state.scene_3d.probes.push(ThermalProbe {
                                                 name: format!("TC_Pick_{idx}"),
                                                 pos_m: pk.pos_m,
@@ -7597,11 +8102,12 @@ fn draw_thermal_3d_tab(
                                             .clicked()
                                         {
                                             let idx = state.scene_3d.probes.len() + 1;
+                                            state.push_undo_snapshot();
                                             state.scene_3d.probes.push(ThermalProbe {
                                                 name: format!("TC_Pick_{idx}"),
                                                 pos_m: pk.pos_m,
                                             });
-                                            state.run_3d_solver();
+                                            state.start_3d_solver_async();
                                         }
                                         if ui.small_button("×").clicked() {
                                             state.picked_point = None;
@@ -7764,14 +8270,14 @@ fn draw_desktop_viewport_direct_gizmos(
                                     CfdFlowAxis::NegX => CfdFlowAxis::NegY,
                                     CfdFlowAxis::NegY => CfdFlowAxis::PosX,
                                 };
-                                state.last_committed_scene_3d = state.scene_3d.clone();
+                                state.commit_scene();
                                 state.start_3d_solver_async();
                             }
                             if ui.small_button("−").clicked() {
                                 state.push_undo_snapshot();
                                 state.scene_3d.cfd.inlet_velocity_m_s =
                                     (state.scene_3d.cfd.inlet_velocity_m_s - 0.5).clamp(0.2, 15.0);
-                                state.last_committed_scene_3d = state.scene_3d.clone();
+                                state.commit_scene();
                                 state.start_3d_solver_async();
                             }
                             ui.label(
@@ -7787,7 +8293,7 @@ fn draw_desktop_viewport_direct_gizmos(
                                 state.push_undo_snapshot();
                                 state.scene_3d.cfd.inlet_velocity_m_s =
                                     (state.scene_3d.cfd.inlet_velocity_m_s + 0.5).clamp(0.2, 15.0);
-                                state.last_committed_scene_3d = state.scene_3d.clone();
+                                state.commit_scene();
                                 state.start_3d_solver_async();
                             }
                         }
@@ -7820,7 +8326,7 @@ fn draw_desktop_viewport_direct_gizmos(
 
 /// Floating In-Place 3D Component Direct-Manipulation Popover:
 /// Clicking any 3D part in the viewport lets the user immediately inspect & edit its Material,
-/// Power Load `Q [W]` (with 60fps live heatmap preview!), Visibility, and Face Boundary Conditions.
+/// Power Load `Q [W]` (with a live heatmap preview), Visibility, and Face Boundary Conditions.
 fn draw_selected_3d_part_popover(
     ctx: &egui::Context,
     rect: egui::Rect,
@@ -7937,7 +8443,7 @@ fn draw_selected_3d_part_popover(
                         }
                     });
 
-                    // Direct Power Q [W] or Fixed Temperature Control (60fps live drag preview!)
+                    // Direct Power Q [W] or Fixed Temperature Control (live preview while dragging)
                     if let Some(ref mut tf) = body.fixed_temperature_k {
                         let mut tc = *tf - 273.15;
                         let ch = SmartParam::new(
@@ -8034,18 +8540,17 @@ fn draw_selected_3d_part_popover(
                 kind,
             });
         }
-        state.last_committed_scene_3d = state.scene_3d.clone();
+        state.commit_scene();
         state.start_3d_solver_async();
     } else if mat_changed {
-        state.push_undo_snapshot();
-        if state.active_preset_3d == ThermalPreset3D::CpuFinnedHeatsink && sel.body_idx == 2 {
+        state.push_undo_before_edit();
+        if state.is_parametric_heatsink() && sel.body_idx == 2 {
             state.heatsink_params.material = state.scene_3d.bodies[sel.body_idx].material;
         }
-        state.last_committed_scene_3d = state.scene_3d.clone();
+        state.commit_scene();
         state.start_3d_solver_async();
     } else if pop_smart.any() {
-        if state.active_preset_3d == ThermalPreset3D::CpuFinnedHeatsink
-            && state.scene_3d.bodies[sel.body_idx].heat_power_w > 0.0
+        if state.is_parametric_heatsink() && state.scene_3d.bodies[sel.body_idx].heat_power_w > 0.0
         {
             state.heatsink_params.heat_load_w = state.scene_3d.bodies[sel.body_idx].heat_power_w;
         }
@@ -8053,11 +8558,40 @@ fn draw_selected_3d_part_popover(
     }
 }
 
+/// Summary of a solve for the status line. The English text of the solver does not mention parts
+/// above their temperature limit, the Korean one does.
+fn diagnosis(lang: Lang, sol: &ThermalSolution3D) -> String {
+    let hot = sol
+        .body_summaries
+        .iter()
+        .find(|b| b.t_max_k > b.max_service_t_k);
+    match (lang, hot) {
+        (Lang::Ko, _) => sol.diagnosis_ko.clone(),
+        (Lang::En, None) => sol.diagnosis_en.clone(),
+        (Lang::En, Some(b)) => format!(
+            "Warning: '{}' exceeds its limit of {:.1}°C | {}",
+            b.name,
+            b.max_service_t_k - 273.15,
+            sol.diagnosis_en
+        ),
+    }
+}
+
+fn ready_text(lang: Lang) -> &'static str {
+    lang.pick(
+        "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.",
+        "Ready — choose a preset or connect to Kreate.",
+    )
+}
+
+/// Height of the floating button column on phones.
+const MOBILE_FAB_H: f32 = 144.0;
+
 fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut AppState) {
     let lang = state.lang;
 
     // 1. Top-Left Floating Live Thermal Verdict + Live ΔT Badge or Async Progress Pill
-    egui::Area::new(egui::Id::new("mobile_vp_verdict"))
+    let verdict = egui::Area::new(egui::Id::new("mobile_vp_verdict"))
         .fixed_pos(egui::pos2(rect.left() + 8.0, rect.top() + 8.0))
         .order(egui::Order::Foreground)
         .fade_in(false)
@@ -8115,7 +8649,9 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(RichText::new(v_lbl).size(11.5).strong().color(v_col));
+                            if state.solution_warning().is_none() {
+                                ui.label(RichText::new(v_lbl).size(11.5).strong().color(v_col));
+                            }
                             ui.label(
                                 RichText::new(format!("{:.1}°C", sol.t_max_k - 273.15))
                                     .size(12.0)
@@ -8130,7 +8666,11 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
 
     // 2. Top-Left Floating Quick View & Field Pill Strip (leaves space for colorbar on far right)
     egui::Area::new(egui::Id::new("mobile_vp_quickbar"))
-        .fixed_pos(egui::pos2(rect.left() + 8.0, rect.top() + 44.0))
+        .fixed_pos(egui::pos2(
+            rect.left() + 8.0,
+            // The chip above grows when it carries the ΔT badge.
+            (rect.top() + 44.0).max(verdict.response.rect.bottom() + 4.0),
+        ))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .show(ctx, |ui| {
@@ -8258,9 +8798,9 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                         // Slice Axis Cycle (Off -> X -> Y -> Z)
                         let sl_lbl = match state.slice_axis {
                             SliceAxis::None => lang.pick("단면", "Slice"),
-                            SliceAxis::X => "단면 X",
-                            SliceAxis::Y => "단면 Y",
-                            SliceAxis::Z => "단면 Z",
+                            SliceAxis::X => lang.pick("단면 X", "Slice X"),
+                            SliceAxis::Y => lang.pick("단면 Y", "Slice Y"),
+                            SliceAxis::Z => lang.pick("단면 Z", "Slice Z"),
                         };
                         let sl_on = state.slice_axis != SliceAxis::None;
                         if ui
@@ -8318,7 +8858,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
                                     CfdFlowAxis::NegX => CfdFlowAxis::NegY,
                                     CfdFlowAxis::NegY => CfdFlowAxis::PosX,
                                 };
-                                state.last_committed_scene_3d = state.scene_3d.clone();
+                                state.commit_scene();
                                 state.start_3d_solver_async();
                             }
                         }
@@ -8427,7 +8967,7 @@ fn draw_mobile_viewport_hud(ctx: &egui::Context, rect: egui::Rect, state: &mut A
 
     // 3. Bottom-Right Thumb-Zone FAB Stack (Solve, Orbit/Probe Toggle, Inspector Sheet Toggle)
     let fab_x = (rect.right() - 96.0).max(rect.left() + 10.0);
-    let fab_y = (rect.bottom() - 144.0).max(rect.top() + 86.0);
+    let fab_y = (rect.bottom() - MOBILE_FAB_H).max(rect.top() + 86.0);
     egui::Area::new(egui::Id::new("mobile_vp_fabs"))
         .fixed_pos(egui::pos2(fab_x, fab_y))
         .order(egui::Order::Foreground)
@@ -8564,7 +9104,7 @@ fn handle_viewport_camera_input(
         let center = egui::pos2(0.5 * (pts[0].x + pts[1].x), 0.5 * (pts[0].y + pts[1].y));
         if let (Some(prev_d), Some(prev_c)) = (state.prev_pinch_dist, state.prev_pinch_center) {
             let ratio = prev_d / dist;
-            state.camera.distance = (state.camera.distance * ratio).clamp(0.015, 20.0);
+            state.camera.zoom(ratio);
             let delta = center - prev_c;
             pan_camera(&mut state.camera, delta);
         }
@@ -8590,7 +9130,7 @@ fn handle_viewport_camera_input(
         let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
             let factor = (-scroll * 0.0022).exp();
-            state.camera.distance = (state.camera.distance * factor).clamp(0.015, 20.0);
+            state.camera.zoom(factor);
         }
     }
 }
@@ -8927,11 +9467,7 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                     .clicked()
                 {
                     if let Some(ref cyc) = state.cycle_result.clone() {
-                        state.push_undo_snapshot();
                         if state.cycle_cfg.kind == CycleKind::Turbojet {
-                            state.active_preset_3d = ThermalPreset3D::JetEngineTurbineBlade;
-                            state.target_temp_goal_c = 1120.0;
-                            state.autotune_candidates.clear();
                             let mut blade =
                                 ThermalScene3D::from_preset(ThermalPreset3D::JetEngineTurbineBlade);
                             // Couple combustor TIT (state 3) with ~100K film-cooling recovery to 3D blade gas temp
@@ -8947,12 +9483,10 @@ fn draw_cycles_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                                     }
                                 }
                             }
-                            state.scene_3d = blade;
-                            state.last_committed_scene_3d = state.scene_3d.clone();
-                            state.sync_hidden_bodies_len();
-                            let (mn, mx) = state.scene_3d.bounds();
-                            state.camera.fit_bounds(mn, mx);
+                            state.replace_scene(blade, Some(ThermalPreset3D::JetEngineTurbineBlade));
+                            state.target_temp_goal_c = 1120.0;
                         } else if let Some(first_st) = cyc.states.first() {
+                            state.push_undo_snapshot();
                             state.scene_3d.t_ambient_k = first_st.state.t_k.clamp(240.0, 600.0);
                         }
                         state.start_3d_solver_async();
@@ -9128,6 +9662,18 @@ fn draw_cycle_summary_and_tables(ui: &mut Ui, cyc: &CycleResult, lang: Lang, is_
                 metric_box(&mut cols[i], title, val, *col);
             }
         });
+    }
+
+    let warnings = match lang {
+        Lang::Ko => &cyc.warnings_ko,
+        Lang::En => &cyc.warnings_en,
+    };
+    for w in warnings {
+        ui.label(
+            RichText::new(format!("⚠ {w}"))
+                .size(11.5)
+                .color(Color32::from_rgb(251, 191, 36)),
+        );
     }
 
     if let Some(ref p) = cyc.propulsion {
@@ -9407,13 +9953,13 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                                 st.exergy_j_kg * 1e-3
                             ));
                             ui.end_row();
-                            ui.label("cp / Z / 음속 a");
+                            ui.label(lang.pick("cp / Z / 음속 a", "cp / Z / sound speed a"));
                             ui.monospace(format!(
                                 "{:.1} J/kg·K / Z={:.3} / {:.1} m/s",
                                 st.cp_j_kg_k, st.z_factor, st.sound_speed_m_s
                             ));
                             ui.end_row();
-                            ui.label("점성계수 μ / 열전도도 k / Pr");
+                            ui.label(lang.pick("점성계수 μ / 열전도도 k / Pr", "Viscosity μ / conductivity k / Pr"));
                             ui.monospace(format!(
                                 "{:.2e} Pa·s / {:.4} W/m·K / Pr={:.2}",
                                 st.mu_pa_s, st.k_w_m_k, st.prandtl
@@ -9711,10 +10257,10 @@ fn draw_props_and_hx_tab(ui: &mut Ui, state: &mut AppState, is_compact: bool) {
                         )
                         .unit(" m²", UnitDomain::Dimensionless)
                         .presets(&[
-                            PresetChip::new("20m²(6평)", 20.0),
-                            PresetChip::new("33m²(10평)", 33.0),
-                            PresetChip::new("66m²(20평)", 66.0),
-                            PresetChip::new("130m²(40평)", 130.0),
+                            PresetChip::new(lang.pick("20m²(6평)", "20 m²"), 20.0),
+                            PresetChip::new(lang.pick("33m²(10평)", "33 m²"), 33.0),
+                            PresetChip::new(lang.pick("66m²(20평)", "66 m²"), 66.0),
+                            PresetChip::new(lang.pick("130m²(40평)", "130 m²"), 130.0),
                         ])
                         .show(ui, lang)
                         .any();
@@ -9978,8 +10524,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         .clicked()
                     {
                         match kreate_undo(&ep) {
-                            Ok(_) => state.status_toast = "Kreate 실행취소(Undo) 완료".into(),
-                            Err(e) => state.status_toast = format!("Kreate Undo 실패: {e}"),
+                            Ok(_) => state.status_toast = state.lang.pick("Kreate 실행취소 완료", "Kreate undo done").into(),
+                            Err(e) => state.status_toast = format!("{}: {e}", state.lang.pick("Kreate 실행취소 실패", "Kreate undo failed")),
                         }
                     }
                     if ui
@@ -9987,8 +10533,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         .clicked()
                     {
                         match kreate_redo(&ep) {
-                            Ok(_) => state.status_toast = "Kreate 다시실행(Redo) 완료".into(),
-                            Err(e) => state.status_toast = format!("Kreate Redo 실패: {e}"),
+                            Ok(_) => state.status_toast = state.lang.pick("Kreate 다시실행 완료", "Kreate redo done").into(),
+                            Err(e) => state.status_toast = format!("{}: {e}", state.lang.pick("Kreate 다시실행 실패", "Kreate redo failed")),
                         }
                     }
                 }
@@ -9997,12 +10543,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
             if let Some(ep) = state.kreate_endpoint.clone() {
                 ui.colored_label(
                     Color32::from_rgb(74, 222, 128),
-                    format!(
-                        "● Kreate 실행 중 — 127.0.0.1:{} (PID: {:?}, {})",
-                        ep.port,
-                        ep.pid,
-                        ep.source_file.display()
-                    ),
+                    if state.lang == Lang::Ko { format!("● Kreate 실행 중 — 127.0.0.1:{} (PID: {:?}, {})", ep.port, ep.pid, ep.source_file.display()) } else { format!("● Kreate running — 127.0.0.1:{} (PID: {:?}, {})", ep.port, ep.pid, ep.source_file.display()) },
                 );
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -10044,8 +10585,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(lang.pick(
-                            "🌡 고해상도 열화상 GLB Kreate에 임포트",
-                            "🌡 Import Per-Vertex Thermal GLB to Kreate",
+                            "🔥 고해상도 열화상 GLB Kreate에 임포트",
+                            "🔥 Import Per-Vertex Thermal GLB to Kreate",
                         ))
                         .on_hover_text(lang.pick(
                             "연속 정점 컬러맵(COLOR_0)이 입혀진 3D 열화상 메쉬를 Kreate 뷰포트에 직접 임포트합니다 (Undo 1단계)",
@@ -10056,10 +10597,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         if let Some(ref sol) = state.solution_3d {
                             match push_thermal_glb_to_kreate(&ep, sol, state.colormap) {
                                 Ok((p, _)) => {
-                                    state.status_toast = format!(
-                                        "Kreate에 고해상도 열화상 GLB를 임포트했습니다! ({})",
-                                        p.display()
-                                    );
+                                    state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 고해상도 열화상 GLB를 임포트했습니다! ({})", p.display()) } else { format!("Imported the thermal GLB into Kreate ({})", p.display()) };
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -10079,10 +10617,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         if let Some(ref sol) = state.solution_3d {
                             match push_hotspot_markers_to_kreate(&ep, sol) {
                                 Ok(_) => {
-                                    state.status_toast = format!(
-                                        "Kreate에 핫스팟({:.1}°C) 3D 마커 핀을 생성했습니다!",
-                                        sol.t_max_k - 273.15
-                                    );
+                                    state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 핫스팟({:.1}°C) 3D 마커 핀을 생성했습니다!", sol.t_max_k - 273.15) } else { format!("Placed a hotspot marker ({:.1}°C) in Kreate", sol.t_max_k - 273.15) };
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -10110,7 +10645,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                             ) {
                                 Ok(_) => {
                                     state.status_toast =
-                                        "Kreate 오브젝트 재질에 열분포 색상을 적용했습니다!".into();
+                                        state.lang.pick("Kreate 오브젝트 재질에 열분포 색상을 적용했습니다!", "Applied the temperature colours to the Kreate objects").into();
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -10130,10 +10665,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         if let Some(ref sol) = state.solution_3d {
                             match push_flow_overlay_to_kreate(&ep, sol, true, true) {
                                 Ok((p, n_lines, _)) => {
-                                    state.status_toast = format!(
-                                        "Kreate에 3D 유선 오버레이({n_lines}가닥)를 임포트했습니다! ({})",
-                                        p.display()
-                                    );
+                                    state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 3D 유선 오버레이({n_lines}가닥)를 임포트했습니다! ({})", p.display()) } else { format!("Imported {n_lines} streamlines into Kreate ({})", p.display()) };
                                 }
                                 Err(e) => state.status_toast = e,
                             }
@@ -10141,8 +10673,8 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     }
                     if ui
                         .button(lang.pick(
-                            "🧬 3D SIMP 위상최적화 메쉬 전송",
-                            "🧬 Push 3D SIMP Topology Mesh",
+                            "◆ 3D SIMP 위상최적화 메쉬 전송",
+                            "◆ Push 3D SIMP Topology Mesh",
                         ))
                         .on_hover_text(lang.pick(
                             "상용 CAE 스튜디오에서 생성한 3D SIMP 유기 전열 형상을 온도 컬러맵 GLB로 Kreate에 직접 임포트합니다",
@@ -10153,17 +10685,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         if let Some(ref tr) = state.cae.topo_result {
                             match push_topology_to_kreate(&ep, tr, state.colormap) {
                                 Ok((p, _)) => {
-                                    state.status_toast = format!(
-                                        "3D SIMP 위상최적화 유기 형상을 Kreate에 임포트했습니다! ({})",
-                                        p.display()
-                                    );
+                                    state.status_toast = if state.lang == Lang::Ko { format!("3D SIMP 위상최적화 유기 형상을 Kreate에 임포트했습니다! ({})", p.display()) } else { format!("Imported the 3D SIMP shape into Kreate ({})", p.display()) };
                                 }
                                 Err(e) => state.status_toast = e,
                             }
                         } else {
                             state.status_toast =
-                                "먼저 [상용 CAE · 최적화] 탭에서 3D SIMP 위상최적화를 실행해 주세요."
-                                    .into();
+                                state.lang.pick("먼저 [상용 CAE · 최적화] 탭에서 3D SIMP 위상최적화를 실행해 주세요.", "Run the 3D SIMP topology optimisation in the [Commercial CAE] tab first.").into();
                         }
                     }
                 });
@@ -10294,10 +10822,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter(
                             "Kreate & 3D CAD",
-                            &[
-                                "kreate", "glb", "gltf", "3mf", "ply", "fbx", "step", "stp",
-                                "stl", "obj",
-                            ],
+                            CAD_EXTENSIONS,
                         )
                         .pick_file()
                     {
@@ -10313,7 +10838,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     .clicked()
                 {
                     if !crate::android_bridge::request_open_mesh_file() {
-                        state.status_toast = "Android 파일 피커를 열 수 없습니다.".into();
+                        state.status_toast = state.lang.pick("Android 파일 피커를 열 수 없습니다.", "Cannot open the Android file picker.").into();
                     }
                 }
             });
@@ -10333,17 +10858,12 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     let (col, txt) = if link.is_live() {
                         (
                             Color32::from_rgb(74, 222, 128),
-                            format!(
-                                "● LIVE ({} · {}명 · 편집 #{})",
-                                link.address(),
-                                link.peers(),
-                                link.edits()
-                            ),
+                            if state.lang == Lang::Ko { format!("● LIVE ({} · {}명 · 편집 #{})", link.address(), link.peers(), link.edits()) } else { format!("● LIVE ({} · {} peers · edit #{})", link.address(), link.peers(), link.edits()) },
                         )
                     } else {
                         (
                             Color32::from_rgb(250, 204, 21),
-                            format!("⏳ 연결 중 ({})", link.address()),
+                            format!("⏳ {} ({})", state.lang.pick("연결 중", "Connecting"), link.address()),
                         )
                     };
                     ui.colored_label(col, txt);
@@ -10405,7 +10925,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                             &state.kreate_collab_key,
                         );
                         state.kreate_collab_status =
-                            format!("⏳ {} 연결 시도 중...", link.address());
+                            format!("⏳ {}: {}", state.lang.pick("연결 시도 중", "Connecting to"), link.address());
                         state.kreate_collab_link = Some(link);
                     }
                 } else {
@@ -10420,7 +10940,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         .clicked()
                     {
                         state.kreate_collab_link = None;
-                        state.kreate_collab_status = "연결 해제됨".into();
+                        state.kreate_collab_status = state.lang.pick("연결 해제됨", "Disconnected").into();
                     }
                     if ui
                         .button(lang.pick(
@@ -10476,10 +10996,7 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(lang.pick("▶ 3D 해석", "▶ Solve 3D")).clicked() {
-                            state.scene_3d = ThermalScene3D::from_heatsink(&state.heatsink_params);
-                            let (mn, mx) = state.scene_3d.bounds();
-                            state.camera.fit_bounds(mn, mx);
-                            state.run_3d_solver();
+                            state.select_3d_preset(ThermalPreset3D::CpuFinnedHeatsink);
                             state.tab = WorkspaceTab::Thermal3D;
                         }
                         if ui
@@ -10491,13 +11008,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                                 match push_heatsink_to_kreate(&ep, &state.heatsink_params) {
                                     Ok(_) => {
                                         state.status_toast =
-                                            "Kreate에 파라메트릭 방열판을 생성했습니다!".into();
+                                            state.lang.pick("Kreate에 파라메트릭 방열판을 생성했습니다!", "Created the parametric heatsink in Kreate").into();
                                     }
                                     Err(e) => state.status_toast = e,
                                 }
                             } else {
                                 state.status_toast =
-                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                                    state.lang.pick("실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.", "Kreate is not running. Start Kreate first.").into();
                             }
                         }
                     });
@@ -10515,17 +11032,17 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                         ui.add(
                             egui::DragValue::new(&mut state.battery_spec.rows)
                                 .range(1..=6)
-                                .prefix("행="),
+                                .prefix(lang.pick("행=", "rows=")),
                         );
                         ui.add(
                             egui::DragValue::new(&mut state.battery_spec.cols)
                                 .range(1..=6)
-                                .prefix("열="),
+                                .prefix(lang.pick("열=", "cols=")),
                         );
                         ui.add(
                             egui::DragValue::new(&mut state.battery_spec.heat_per_cell_w)
                                 .range(1.0..=50.0)
-                                .suffix("W/셀"),
+                                .suffix(lang.pick(" W/셀", " W/cell")),
                         );
                     });
                     let mut cool_c = state.battery_spec.coolant_temp_k - 273.15;
@@ -10541,11 +11058,12 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(lang.pick("▶ 3D 해석", "▶ Solve 3D")).clicked() {
-                            state.scene_3d =
+                            let preset = ThermalPreset3D::BatteryPackCooling;
+                            let scene =
                                 ThermalScene3D::from_battery_coldplate(&state.battery_spec);
-                            let (mn, mx) = state.scene_3d.bounds();
-                            state.camera.fit_bounds(mn, mx);
-                            state.run_3d_solver();
+                            state.replace_scene(scene, Some(preset));
+                            state.target_temp_goal_c = preset.default_target_temp_c();
+                            state.start_3d_solver_async();
                             state.tab = WorkspaceTab::Thermal3D;
                         }
                         if ui
@@ -10556,16 +11074,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                                 state.kreate_endpoint = Some(ep.clone());
                                 match push_battery_coldplate_to_kreate(&ep, &state.battery_spec) {
                                     Ok(_) => {
-                                        state.status_toast = format!(
-                                            "Kreate에 {}×{} 배터리 팩 + 수냉 콜드플레이트·매니폴드를 생성했습니다!",
-                                            state.battery_spec.rows, state.battery_spec.cols
-                                        );
+                                        state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 {}×{} 배터리 팩 + 수냉 콜드플레이트·매니폴드를 생성했습니다!", state.battery_spec.rows, state.battery_spec.cols) } else { format!("Created a {}×{} battery pack with cold plate and manifold in Kreate", state.battery_spec.rows, state.battery_spec.cols) };
                                     }
                                     Err(e) => state.status_toast = e,
                                 }
                             } else {
                                 state.status_toast =
-                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                                    state.lang.pick("실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.", "Kreate is not running. Start Kreate first.").into();
                             }
                         }
                     });
@@ -10623,16 +11138,13 @@ fn draw_kreate_mcp_tab(ui: &mut Ui, state: &mut AppState) {
                                     &state.hx_result,
                                 ) {
                                     Ok(_) => {
-                                        state.status_toast = format!(
-                                            "Kreate에 {:.1} kW 다관식 열교환기(쉘+7튜브+4노즐)를 생성했습니다!",
-                                            state.hx_result.q_dot_w * 1e-3
-                                        );
+                                        state.status_toast = if state.lang == Lang::Ko { format!("Kreate에 {:.1} kW 다관식 열교환기(쉘+7튜브+4노즐)를 생성했습니다!", state.hx_result.q_dot_w * 1e-3) } else { format!("Created a {:.1} kW shell-and-tube heat exchanger in Kreate", state.hx_result.q_dot_w * 1e-3) };
                                     }
                                     Err(e) => state.status_toast = e,
                                 }
                             } else {
                                 state.status_toast =
-                                    "실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.".into();
+                                    state.lang.pick("실행 중인 Kreate가 없습니다. Kreate를 먼저 실행하세요.", "Kreate is not running. Start Kreate first.").into();
                             }
                         }
                     });
@@ -10742,4 +11254,391 @@ fn metric_box(ui: &mut Ui, title: &str, value: &str, accent: Color32) {
             );
             ui.label(RichText::new(value).size(15.0).strong().color(accent));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_idle(st: &mut AppState) {
+        let t0 = Instant::now();
+        while st.active_job.is_some() || st.preview.is_some() {
+            st.poll_async_job();
+            st.poll_preview();
+            std::thread::yield_now();
+            assert!(t0.elapsed().as_secs() < 120, "job never finished");
+        }
+    }
+
+    /// Every character in a string literal of the app and the core can be drawn: no tofu boxes.
+    #[test]
+    fn all_literals_have_glyphs() {
+        let ctx = egui::Context::default();
+        install_korean_fonts_and_theme(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        // `has_glyph` also denies characters of the face that owns the replacement box, so compare
+        // what is drawn with the box itself.
+        let drawn = |c: char, font: &egui::FontId| {
+            let galley =
+                ctx.fonts_mut(|f| f.layout_no_wrap(c.to_string(), font.clone(), Color32::WHITE));
+            let uv = galley.rows[0].glyphs[0].uv_rect;
+            (uv.min, uv.max)
+        };
+        let mut missing = std::collections::BTreeMap::new();
+        for dir in [
+            "src",
+            "../../crates/kthermo-core/src",
+            "../../crates/kthermo-kreate/src",
+        ] {
+            for e in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = e.unwrap().path();
+                if path.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                    for c in line.chars().filter(|c| !c.is_ascii()) {
+                        for font in [
+                            egui::FontId::proportional(12.0),
+                            egui::FontId::monospace(12.0),
+                        ] {
+                            if drawn(c, &font) == drawn('\u{10FFFD}', &font) {
+                                missing
+                                    .entry((c, font.family.to_string()))
+                                    .or_insert_with(|| {
+                                        format!(
+                                            "{}: {}",
+                                            path.file_name().unwrap().display(),
+                                            line.trim()
+                                        )
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    #[test]
+    fn problems_are_highlighted_in_both_languages() {
+        for (msg, warn) in [
+            ("파일 열기 오류: x", true),
+            ("Cannot open the file: x", true),
+            ("실행 중인 Kreate가 없습니다.", true),
+            ("GLB exported: a.glb", false),
+            (
+                "준비 완료 — 프리셋을 선택하거나 Kreate와 실시간 연동하세요.",
+                false,
+            ),
+        ] {
+            assert_eq!(is_warning_text(msg), warn, "{msg}");
+        }
+        for lang in [Lang::Ko, Lang::En] {
+            let mut st = english();
+            st.lang = lang;
+            st.run_3d_solver();
+            assert!(!is_warning_text(&st.status_toast), "{}", st.status_toast);
+        }
+    }
+
+    #[test]
+    fn switching_the_language_translates_the_status_line() {
+        let mut st = AppState::default();
+        st.run_3d_solver();
+        st.switch_language();
+        assert_eq!(
+            st.status_toast,
+            st.solution_3d.as_ref().unwrap().diagnosis_en
+        );
+        st.solution_stale = true;
+        st.switch_language();
+        st.switch_language();
+        assert_eq!(st.status_toast, ready_text(Lang::En));
+    }
+
+    #[test]
+    fn undo_works_right_after_using_a_slider_but_not_while_typing() {
+        for (typing, undone) in [(false, true), (true, false)] {
+            let mut st = AppState::default();
+            st.push_undo_snapshot();
+            st.scene_3d.h_conv_w_m2_k += 5.0;
+            let before = st.undo_stack.len();
+            let ctx = egui::Context::default();
+            let (mut x, mut text) = (1.0, String::new());
+            for press in [false, true] {
+                let mut input = egui::RawInput::default();
+                if press {
+                    input.modifiers = egui::Modifiers::COMMAND;
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    });
+                }
+                let _ = ctx.run_ui(input, |ui| {
+                    let slider = ui.add(egui::Slider::new(&mut x, 0.0..=9.0).show_value(false));
+                    let edit = ui.text_edit_singleline(&mut text);
+                    if typing { edit } else { slider }.request_focus();
+                    if press {
+                        handle_shortcuts(ui.ctx(), &mut st);
+                    }
+                });
+            }
+            assert_eq!(st.undo_stack.len() < before, undone, "typing: {typing}");
+        }
+    }
+
+    #[test]
+    fn overheating_is_a_warning_in_both_languages() {
+        for lang in [Lang::Ko, Lang::En] {
+            let mut st = AppState {
+                lang,
+                ..Default::default()
+            };
+            st.scene_3d.bodies[0].heat_power_w = 300.0;
+            st.run_3d_solver();
+            assert!(is_warning_text(&st.status_toast), "{}", st.status_toast);
+        }
+    }
+
+    fn english() -> AppState {
+        AppState {
+            lang: Lang::En,
+            ..Default::default()
+        }
+    }
+
+    fn peak_k(st: &AppState) -> f64 {
+        st.solution_3d.as_ref().expect("solution").t_max_k
+    }
+
+    /// Writes a 20×20×10 mm block as ASCII STL.
+    fn block_stl(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kthermo_ui_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let mesh = TriMesh::box_solid([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+        let mut s = String::from("solid part\n");
+        for t in &mesh.indices {
+            s += "facet normal 0 0 0\nouter loop\n";
+            for &i in t {
+                let v = mesh.positions[i as usize];
+                s += &format!("vertex {} {} {}\n", v[0], v[1], v[2]);
+            }
+            s += "endloop\nendfacet\n";
+        }
+        s += "endsolid part\n";
+        std::fs::write(&path, s).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_newer_solve_is_not_overwritten_by_an_older_job() {
+        let mut st = AppState::default();
+        st.scene_3d.h_conv_w_m2_k = 10.0;
+        st.start_3d_solver_async();
+        st.scene_3d.h_conv_w_m2_k = 900.0;
+        assert!(st.run_3d_solver());
+        let t = peak_k(&st);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        wait_idle(&mut st);
+        assert_eq!(peak_k(&st), t);
+    }
+
+    #[test]
+    fn a_dead_worker_is_reported_and_marks_the_result_outdated() {
+        let mut st = english();
+        st.spawn_job(
+            JobSpec {
+                is_solve: true,
+                scene_fp: 1,
+                label: ("", ""),
+                stage: ("", ""),
+                start_pct: 0,
+            },
+            |_| panic!("deliberate test panic"),
+        );
+        wait_idle(&mut st);
+        assert!(st.solution_stale);
+        assert!(st.status_toast.contains("internal error"));
+    }
+
+    #[test]
+    fn autotune_keeps_an_imported_model() {
+        let mut st = AppState::default();
+        st.load_mesh_file(&block_stl("bracket.stl"));
+        wait_idle(&mut st);
+        assert!(!st.is_parametric_heatsink());
+        st.scene_3d.grid_resolution = 18;
+        st.run_goal_driven_autotune();
+        wait_idle(&mut st);
+        assert_eq!(st.scene_3d.bodies.len(), 1, "CAD model was replaced");
+        assert!(matches!(
+            st.scene_3d.bodies[0].shape,
+            VolumeShape::CustomMesh
+        ));
+        assert_eq!(st.autotune_candidates.len(), 3);
+    }
+
+    #[test]
+    fn importing_a_model_is_one_undo_step_and_a_failed_import_none() {
+        let mut st = AppState::default();
+        let bodies = st.scene_3d.bodies.len();
+        st.handle_dropped_file(&block_stl("undo.stl"));
+        assert_eq!(st.undo_stack.len(), 1);
+        st.handle_dropped_file(std::path::Path::new("/nonexistent/x.stl"));
+        assert_eq!(st.undo_stack.len(), 1);
+        st.undo_3d();
+        assert_eq!(st.scene_3d.bodies.len(), bodies);
+        assert!(st.is_parametric_heatsink());
+        st.redo_3d();
+        assert_eq!(st.scene_3d.bodies.len(), 1);
+        assert!(!st.is_parametric_heatsink());
+    }
+
+    #[test]
+    fn undo_after_a_widget_edit_returns_to_the_scene_before_it() {
+        let mut st = AppState::default();
+        assert!(st.scene_3d.enable_radiation);
+        // Checkboxes and drag values change the scene in place before anyone can react.
+        st.scene_3d.enable_radiation = false;
+        st.heatsink_params.fin_count += 5;
+        st.push_undo_before_edit();
+        st.start_3d_solver_async();
+        st.undo_3d();
+        assert!(st.scene_3d.enable_radiation);
+        assert_eq!(
+            st.heatsink_params.fin_count,
+            HeatsinkParams::default().fin_count
+        );
+        st.redo_3d();
+        assert!(!st.scene_3d.enable_radiation);
+    }
+
+    #[test]
+    fn a_failed_solve_marks_the_old_result_as_outdated() {
+        let mut st = AppState::default();
+        st.scene_3d.bodies.clear();
+        assert!(!st.run_3d_solver());
+        assert!(st.solution_stale);
+    }
+
+    #[test]
+    fn cancelling_a_solve_marks_the_old_result_as_outdated() {
+        let mut st = AppState::default();
+        st.scene_3d.h_conv_w_m2_k += 1.0;
+        st.start_3d_solver_async();
+        st.cancel_active_job();
+        assert!(st.active_job.is_none() && st.solution_stale);
+        st.scene_3d.h_conv_w_m2_k -= 1.0;
+        st.start_3d_solver_async();
+        st.cancel_active_job();
+        assert!(st.solution_stale);
+        assert!(st.run_3d_solver());
+        assert!(!st.solution_stale);
+    }
+
+    #[test]
+    fn a_study_waits_for_the_running_solve() {
+        let mut st = AppState::default();
+        st.scene_3d.h_conv_w_m2_k = 33.0;
+        let before = peak_k(&st);
+        st.start_3d_solver_async();
+        st.start_rc_network_async();
+        wait_idle(&mut st);
+        assert_ne!(peak_k(&st), before, "the solve was dropped");
+        assert!(st.rc_network.is_some());
+    }
+
+    #[test]
+    fn results_of_other_inputs_are_dropped_but_a_rerun_keeps_them() {
+        let mut st = AppState::default();
+        st.start_rc_network_async();
+        wait_idle(&mut st);
+        assert!(st.rc_network.is_some());
+        st.run_3d_solver();
+        assert!(st.rc_network.is_some(), "same inputs");
+        st.scene_3d.h_conv_w_m2_k *= 2.0;
+        st.run_3d_solver();
+        assert!(st.rc_network.is_none());
+    }
+
+    #[test]
+    fn failed_property_and_cycle_solves_do_not_keep_old_numbers() {
+        let mut st = AppState::default();
+        assert!(st.eos_state.is_some());
+        (st.eos_pair, st.eos_p_bar) = (FlashPairUi::PX, 5000.0);
+        st.update_eos();
+        assert!(st.eos_state.is_none());
+    }
+
+    #[test]
+    fn dragging_previews_the_newest_value_with_its_heat() {
+        let mut st = AppState::default();
+        let moving = SmartChange {
+            preview_changed: true,
+            committed: false,
+            ..Default::default()
+        };
+        for h in [20.0, 60.0, 400.0] {
+            st.scene_3d.h_conv_w_m2_k = h;
+            st.apply_3d_smart_change(moving);
+        }
+        wait_idle(&mut st);
+        assert!(st.is_preview_solution);
+        let sol = st.solution_3d.clone().unwrap();
+        // The 14³ grid used before lost the die and showed 25.0 °C whatever the slider said.
+        assert!(sol.total_heat_in_w > 0.95 * st.heatsink_params.heat_load_w);
+        let preview = peak_k(&st);
+        st.apply_3d_smart_change(SmartChange {
+            preview_changed: false,
+            committed: true,
+            ..Default::default()
+        });
+        wait_idle(&mut st);
+        assert!(!st.is_preview_solution);
+        assert!((peak_k(&st) - preview).abs() < 0.5);
+        assert_eq!(st.undo_stack.len(), 1, "one drag is one undo step");
+    }
+
+    #[test]
+    fn history_is_bounded_by_count_and_size_but_keeps_the_latest() {
+        let st = AppState::default();
+        let one = st.scene_snapshot();
+        let bytes = one.approx_bytes();
+        let mut stack = vec![one.clone(); 40];
+        trim_history(&mut stack, 25, usize::MAX);
+        assert_eq!(stack.len(), 25);
+        trim_history(&mut stack, 25, bytes * 3 + 1);
+        assert_eq!(stack.len(), 3);
+        trim_history(&mut stack, 25, 1);
+        assert_eq!(stack.len(), 1);
+    }
+
+    #[test]
+    fn a_project_with_a_cad_model_does_not_enable_the_heatsink_wizard() {
+        let mut st = AppState::default();
+        let native = st.to_project();
+        st.load_mesh_file(&block_stl("project.stl"));
+        let cad = st.to_project();
+        st.load_from_project(native);
+        assert!(st.is_parametric_heatsink());
+        st.load_from_project(cad);
+        assert!(!st.is_parametric_heatsink());
+    }
+
+    #[test]
+    fn autosave_does_not_overwrite_a_session_still_on_offer() {
+        let mut st = AppState::default();
+        (st.autosave_enabled, st.has_autosave) = (true, true);
+        st.commit_scene();
+        assert!(!st.autosave_pending());
+        st.push_undo_snapshot();
+        assert!(st.autosave_pending());
+    }
 }

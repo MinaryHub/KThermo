@@ -55,23 +55,127 @@ pub struct KThermoProject {
     pub kreate_assignments: BTreeMap<String, KreateThermalAssignment>,
 }
 
-pub fn save_project(path: &Path, project: &KThermoProject) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+/// Largest project file accepted on load.
+const MAX_PROJECT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Renames `from` over `to`.
+///
+/// Windows refuses this while another process, such as a virus scanner, a sync client or a second
+/// KThermo, has either file open. That lasts for moments, so it is tried again for about a second.
+pub fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut wait_ms = 1;
+    loop {
+        let result = std::fs::rename(from, to);
+        // Access denied, sharing violation, lock violation
+        let in_use = cfg!(windows)
+            && matches!(&result, Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)));
+        if !in_use || wait_ms > 512 {
+            return result;
         }
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        wait_ms *= 2;
     }
+}
+
+/// Replaces `path` with `contents` crash-safely: a uniquely named sibling temp file is flushed to
+/// disk and renamed over the target, so readers see either the old or the new file.
+///
+/// Symbolic links are followed (the linked file is updated, the link stays) and the permissions of
+/// an existing file are kept.
+pub fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if std::fs::metadata(&target).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return std::fs::write(&target, contents); // pipe or device: nothing to replace
+    }
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = target.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = target.with_file_name(tmp_name);
+
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        if let Ok(meta) = std::fs::metadata(&target) {
+            // Before the contents are written: the copy must never be more readable
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        rename_over(&tmp, &target)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+pub fn save_project(path: &Path, project: &KThermoProject) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(project)?;
-    // Crash-safe atomic temp write + rename
-    let tmp = path.with_extension("kthermo.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)?;
+    // NaN / infinity are written as `null`, which cannot be read back. Make sure that what is
+    // about to replace the previous file can be opened again.
+    if json.contains("null") {
+        serde_json::from_str::<KThermoProject>(&json).map_err(|e| {
+            anyhow::anyhow!(
+                "계산 불가능한 값(NaN/무한대)이 있어 프로젝트를 저장하지 않았습니다: {e}"
+            )
+        })?;
+    }
+    write_file_atomic(path, json.as_bytes())?;
     Ok(())
 }
 
 pub fn load_project(path: &Path) -> anyhow::Result<KThermoProject> {
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(default)]
+        schema_version: u32,
+    }
+
+    let size = std::fs::metadata(path)?.len();
+    if size > MAX_PROJECT_BYTES {
+        anyhow::bail!("프로젝트 파일이 너무 큽니다 ({} MB)", size >> 20);
+    }
     let text = std::fs::read_to_string(path)?;
-    let proj: KThermoProject = serde_json::from_str(&text)?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    // Checked first: a newer format may not match the structures below at all, and if it does,
+    // saving it again would silently drop everything this version does not know.
+    let header: Header = serde_json::from_str(text)?;
+    if header.schema_version > PROJECT_SCHEMA_VERSION {
+        anyhow::bail!(
+            "더 최신 버전의 KThermo로 저장된 프로젝트입니다 (파일 형식 {}, 지원 {}). KThermo를 업데이트해 주세요.",
+            header.schema_version,
+            PROJECT_SCHEMA_VERSION
+        );
+    }
+    let mut proj: KThermoProject = serde_json::from_str(text)?;
+    for body in &mut proj.scene_3d.bodies {
+        let mesh = &mut body.mesh;
+        let n = mesh.positions.len();
+        if mesh.indices.iter().flatten().any(|&i| i as usize >= n)
+            || mesh.positions.iter().flatten().any(|v| !v.is_finite())
+        {
+            anyhow::bail!(
+                "프로젝트 파일이 손상되었습니다: '{}' 부품의 메쉬",
+                body.name
+            );
+        }
+        if mesh.normals.len() != n {
+            mesh.recompute_normals();
+        }
+    }
     Ok(proj)
 }
 
@@ -123,6 +227,10 @@ pub fn load_recent_projects_at(index_path: &Path) -> Vec<RecentProjectEntry> {
     std::fs::read_to_string(index_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<RecentProjectEntry>>(&s).ok())
+        .map(|mut entries| {
+            entries.truncate(8);
+            entries
+        })
         .unwrap_or_default()
 }
 
@@ -134,7 +242,11 @@ pub fn load_recent_projects() -> Vec<RecentProjectEntry> {
 /// Deduplicates and prepends a project entry into `index_path` (keeping the newest 8), written atomically.
 pub fn record_recent_project_at(index_path: &Path, project_path: &Path, name: &str) {
     let mut entries = load_recent_projects_at(index_path);
-    let path_str = project_path.display().to_string();
+    // The next session may start in another working directory
+    let path_str = std::path::absolute(project_path)
+        .unwrap_or_else(|_| project_path.to_path_buf())
+        .display()
+        .to_string();
     entries.retain(|e| e.path != path_str);
     let saved_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -149,16 +261,8 @@ pub fn record_recent_project_at(index_path: &Path, project_path: &Path, name: &s
         },
     );
     entries.truncate(8);
-    if let Some(parent) = index_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
     if let Ok(json) = serde_json::to_string_pretty(&entries) {
-        let tmp = index_path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, index_path);
-        }
+        let _ = write_file_atomic(index_path, json.as_bytes());
     }
 }
 
@@ -220,14 +324,174 @@ mod tests {
     fn recent_projects_roundtrip_and_dedup() {
         let idx = std::env::temp_dir().join("kthermo_recent_projects_test.json");
         let _ = std::fs::remove_file(&idx);
-        record_recent_project_at(&idx, Path::new("/tmp/a.kthermo"), "Alpha");
-        record_recent_project_at(&idx, Path::new("/tmp/b.kthermo"), "Beta");
-        record_recent_project_at(&idx, Path::new("/tmp/a.kthermo"), "Alpha Updated");
+        // Absolute on every platform, unlike "/tmp/a.kthermo"
+        let [a, b] = ["a.kthermo", "b.kthermo"].map(|n| std::env::temp_dir().join(n));
+        record_recent_project_at(&idx, &a, "Alpha");
+        record_recent_project_at(&idx, &b, "Beta");
+        record_recent_project_at(&idx, &a, "Alpha Updated");
         let list = load_recent_projects_at(&idx);
         let _ = std::fs::remove_file(&idx);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "Alpha Updated");
-        assert_eq!(list[0].path, "/tmp/a.kthermo");
+        assert_eq!(list[0].path, a.display().to_string());
         assert_eq!(list[1].name, "Beta");
+    }
+
+    fn sample_project(preset: ThermalPreset3D) -> KThermoProject {
+        KThermoProject {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            name: "P".into(),
+            scene_3d: ThermalScene3D::from_preset(preset),
+            heatsink_params: HeatsinkParams::default(),
+            battery_spec: BatteryColdplateSpec::default(),
+            cycle_cfg: CycleConfig::preset(CycleKind::CombinedCycle),
+            sweep_param: CycleSweepParam::PressureRatio,
+            hx_spec: HeatExchangerSpec::default(),
+            psychro_tdb_c: 32.0,
+            psychro_rh_pct: 68.0,
+            psychro_t_coil_c: 11.0,
+            psychro_bf: 0.15,
+            psychro_flow_m3_s: 1.2,
+            colormap: ColormapKind::Ironbow,
+            kreate_assignments: BTreeMap::new(),
+        }
+    }
+
+    fn test_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("kthermo-proj-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn every_preset_survives_a_save_and_load_unchanged() {
+        let dir = test_dir("presets");
+        for preset in ThermalPreset3D::ALL {
+            let proj = sample_project(preset);
+            let path = dir.join("p.kthermo");
+            save_project(&path, &proj).unwrap();
+            let back = load_project(&path).unwrap();
+            assert_eq!(
+                serde_json::to_value(&proj).unwrap(),
+                serde_json::to_value(&back).unwrap(),
+                "{preset:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_an_unreadable_state_keeps_the_previous_file() {
+        // JSON has no NaN: it is written as `null`, and the project could never be opened again
+        let dir = test_dir("nan");
+        let path = dir.join("p.kthermo");
+        let mut proj = sample_project(ThermalPreset3D::CpuFinnedHeatsink);
+        save_project(&path, &proj).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        proj.psychro_tdb_c = f64::NAN;
+        assert!(save_project(&path, &proj).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1, "no temp files left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projects_from_a_newer_version_are_refused_instead_of_losing_data() {
+        let dir = test_dir("schema");
+        let path = dir.join("p.kthermo");
+        let mut proj = sample_project(ThermalPreset3D::CpuFinnedHeatsink);
+        proj.schema_version = PROJECT_SCHEMA_VERSION + 1;
+        std::fs::write(&path, serde_json::to_string(&proj).unwrap()).unwrap();
+        let err = load_project(&path).unwrap_err().to_string();
+        assert!(
+            err.contains(&(PROJECT_SCHEMA_VERSION + 1).to_string()),
+            "{err}"
+        );
+        // Older schema versions keep loading
+        proj.schema_version = 1;
+        std::fs::write(&path, serde_json::to_string(&proj).unwrap()).unwrap();
+        assert!(load_project(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_meshes_are_rejected_and_bom_is_accepted() {
+        let dir = test_dir("mesh");
+        let path = dir.join("p.kthermo");
+        let proj = sample_project(ThermalPreset3D::CpuFinnedHeatsink);
+
+        let mut bad = proj.clone();
+        bad.scene_3d.bodies[0].mesh.indices[0] = [0, 1, 4_000_000_000];
+        std::fs::write(&path, serde_json::to_string(&bad).unwrap()).unwrap();
+        assert!(load_project(&path).is_err(), "index out of range");
+
+        let mut bad = proj.clone();
+        bad.scene_3d.bodies[0].mesh.normals.truncate(1);
+        std::fs::write(&path, serde_json::to_string(&bad).unwrap()).unwrap();
+        let m = &load_project(&path).unwrap().scene_3d.bodies[0].mesh;
+        assert_eq!(m.normals.len(), m.positions.len());
+
+        // Notepad and some sync tools prepend a byte order mark
+        let text = format!("\u{FEFF}{}", serde_json::to_string(&proj).unwrap());
+        std::fs::write(&path, text).unwrap();
+        assert!(load_project(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_saves_never_mix_their_contents() {
+        let dir = test_dir("race");
+        let path = dir.join("p.kthermo");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let path = &path;
+                s.spawn(move || {
+                    let mut p = sample_project(ThermalPreset3D::CpuFinnedHeatsink);
+                    p.name = format!("writer-{t}").repeat(1 + t * 50);
+                    for _ in 0..8 {
+                        save_project(path, &p).unwrap();
+                        load_project(path).unwrap();
+                    }
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_symlink_updates_the_linked_file() {
+        let dir = test_dir("link");
+        let (real, link) = (dir.join("real.kthermo"), dir.join("link.kthermo"));
+        let mut p = sample_project(ThermalPreset3D::CpuFinnedHeatsink);
+        save_project(&real, &p).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        p.name = "via link".into();
+        save_project(&link, &p).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(load_project(&real).unwrap().name, "via link");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_projects_store_absolute_paths() {
+        let dir = test_dir("recent");
+        let idx = dir.join("recent.json");
+        record_recent_project_at(&idx, Path::new("relative.kthermo"), "R");
+        let list = load_recent_projects_at(&idx);
+        assert!(Path::new(&list[0].path).is_absolute(), "{}", list[0].path);
+        // A hand-edited or damaged index must not flood the launcher
+        let many: Vec<_> = (0..50)
+            .map(|i| RecentProjectEntry {
+                path: format!("/p{i}"),
+                name: String::new(),
+                saved_unix: 0,
+            })
+            .collect();
+        std::fs::write(&idx, serde_json::to_string(&many).unwrap()).unwrap();
+        assert_eq!(load_recent_projects_at(&idx).len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

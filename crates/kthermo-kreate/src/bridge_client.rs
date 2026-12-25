@@ -7,14 +7,18 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use kreate_math::Vec3;
+use kreate_mesh::tessellate::triangulate_polygon;
 use kthermo_core::hx::{HeatExchangerResult, HeatExchangerSpec, HeatsinkParams};
 use kthermo_core::materials::SolidMaterialId;
 use kthermo_core::mesh3d::{
@@ -84,7 +88,9 @@ pub fn kreate_bridge_info_path() -> Option<PathBuf> {
 fn parse_endpoint_file(path: &Path) -> Option<KreateEndpoint> {
     let text = std::fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&text).ok()?;
-    let port = val.get("port")?.as_u64()? as u16;
+    let port = u16::try_from(val.get("port")?.as_u64()?)
+        .ok()
+        .filter(|&p| p != 0)?;
     let token = val.get("token")?.as_str()?.to_string();
     let pid = val.get("pid").and_then(Value::as_u64);
     // Probe TCP reachability with short timeout
@@ -136,6 +142,9 @@ pub fn discover_kreate() -> Option<KreateEndpoint> {
     parse_endpoint_file(&info)
 }
 
+/// Longest answer that is read. The largest one Kreate gives, a mesh of 100 000 vertices, is about 30 MB.
+const MAX_ANSWER_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Sends one RPC request to a `KreateEndpoint` and returns `ok` JSON payload.
 pub fn call_kreate(ep: &KreateEndpoint, method: &str, params: Value) -> Result<Value, String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ep.port));
@@ -152,16 +161,24 @@ pub fn call_kreate(ep: &KreateEndpoint, method: &str, params: Value) -> Result<V
     writeln!(stream, "{req}").map_err(|e| format!("Kreate 요청 전송 실패: {e}"))?;
     stream.flush().map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| format!("Kreate 응답 수신 실패: {e}"))?;
+    let mut line = Vec::new();
+    let n = BufReader::new(stream)
+        .take(MAX_ANSWER_BYTES)
+        .read_until(b'\n', &mut line)
+        .map_err(|e| match e.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => format!(
+                "Kreate가 30초 안에 `{method}` 요청에 응답하지 않았습니다. 아직 처리 중일 수 있으니 Kreate 화면을 확인하세요"
+            ),
+            _ => format!("Kreate 응답 수신 실패: {e}"),
+        })?;
     if n == 0 {
         return Err("Kreate 연결이 닫혔습니다".into());
     }
+    if n as u64 == MAX_ANSWER_BYTES {
+        return Err("Kreate 응답이 너무 큽니다 (256 MB 초과)".into());
+    }
     let resp: Value =
-        serde_json::from_str(&line).map_err(|e| format!("Kreate JSON 파싱 오류: {e}"))?;
+        serde_json::from_slice(&line).map_err(|e| format!("Kreate JSON 파싱 오류: {e}"))?;
     if let Some(ok) = resp.get("ok") {
         Ok(ok.clone())
     } else if let Some(err) = resp.get("error").and_then(Value::as_str) {
@@ -171,72 +188,105 @@ pub fn call_kreate(ep: &KreateEndpoint, method: &str, params: Value) -> Result<V
     }
 }
 
+/// Runs a `kreate.ops` script. Kreate answers `ok` even when lines failed or were only tried, so the
+/// answer is an error here whenever the scene does not contain what the script describes.
+fn run_script(ep: &KreateEndpoint, script: &str, atomic: bool) -> Result<Value, String> {
+    let reply = call_kreate(ep, "run", json!({ "script": script, "atomic": atomic }))?;
+    if reply.get("pending_approval").is_some() {
+        return Err(
+            "Kreate가 변경 승인을 기다리고 있습니다. Kreate 채팅 창에서 '적용'을 누르면 반영됩니다"
+                .into(),
+        );
+    }
+    let lines = reply
+        .get("lines")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let failed: Vec<&Value> = lines
+        .iter()
+        .filter(|l| l.get("ok").and_then(Value::as_bool) == Some(false))
+        .collect();
+    let undone = reply.get("rolled_back").is_some() || (atomic && !failed.is_empty());
+    if undone || (!failed.is_empty() && failed.len() == lines.len()) {
+        let why = failed
+            .first()
+            .and_then(|l| l.get("error"))
+            .or_else(|| reply.get("rolled_back"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        return Err(format!("Kreate가 스크립트를 적용하지 못했습니다: {why}"));
+    }
+    Ok(reply)
+}
+
 /// Fetches open mesh objects in `Kreate` alongside a deterministic geometry fingerprint for live change detection.
 pub fn fetch_kreate_snapshot(ep: &KreateEndpoint) -> Result<KreateSceneSnapshot, String> {
+    let (objects, fingerprint) = fetch_scene_objects(ep)?;
+    Ok(KreateSceneSnapshot {
+        objects: objects.into_iter().map(|(o, _)| o).collect(),
+        fingerprint,
+    })
+}
+
+/// Mesh objects with whether each is shown, and the fingerprint of the geometry.
+fn fetch_scene_objects(
+    ep: &KreateEndpoint,
+) -> Result<(Vec<(KreateObjectSummary, bool)>, u64), String> {
     let scene = call_kreate(ep, "scene", json!({ "compact": false }))?;
     let mut out = Vec::new();
     let mut hasher = DefaultHasher::new();
-    if let Some(objs) = scene.get("objects").and_then(Value::as_array) {
-        for obj in objs {
-            let kind = obj
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("mesh")
-                .to_string();
-            if kind != "mesh" {
-                continue;
-            }
-            let name = obj
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("Object")
-                .to_string();
-            // Skip KThermo's own overlay/marker helpers when computing CAD fingerprint
-            let selected = obj
-                .get("selected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let dims = read_vec3(obj.get("dimensions"));
-            let loc = read_vec3(obj.get("location"));
-            let vertex_count = obj.get("vertices").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let face_count = obj.get("faces").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let objects = scene.get("objects").and_then(Value::as_array);
+    for obj in objects.into_iter().flatten() {
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("mesh");
+        if kind != "mesh" {
+            continue;
+        }
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("Object");
+        let flag = |key: &str| obj.get(key).and_then(Value::as_bool);
+        let count = |key: &str| obj.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let shown = flag("visible").unwrap_or(true);
+        let dims = read_vec3(obj.get("dimensions"));
+        // `location` is relative to the parent object.
+        let loc = match obj.get("world_position_mm") {
+            Some(mm) => read_vec3(Some(mm)).map(|v| v * 1e-3),
+            None => read_vec3(obj.get("location")),
+        };
+        let (vertex_count, face_count) = (count("vertices"), count("faces"));
 
-            if !crate::native_io::is_kthermo_helper_object(&name) {
-                name.hash(&mut hasher);
-                vertex_count.hash(&mut hasher);
-                face_count.hash(&mut hasher);
-                for v in dims.iter().chain(loc.iter()) {
-                    ((v * 1e4).round() as i64).hash(&mut hasher);
-                }
+        // KThermo's own overlays and markers are no change of the geometry.
+        if !crate::native_io::is_kthermo_helper_object(name) {
+            (name, vertex_count, face_count, shown).hash(&mut hasher);
+            // To the micrometre: a changed TIM gap is a few hundredths of a millimetre.
+            for v in dims.iter().chain(&loc) {
+                ((v * 1e6).round() as i64).hash(&mut hasher);
             }
+            for v in read_vec3(obj.get("rotation_deg")) {
+                ((v * 1e3).round() as i64).hash(&mut hasher);
+            }
+        }
 
-            out.push(KreateObjectSummary {
-                name,
-                kind,
-                selected,
+        out.push((
+            KreateObjectSummary {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                selected: flag("selected").unwrap_or(false),
                 dimensions_m: dims,
                 location_m: loc,
                 vertex_count,
                 face_count,
-            });
-        }
+            },
+            shown,
+        ));
     }
-    Ok(KreateSceneSnapshot {
-        objects: out,
-        fingerprint: hasher.finish(),
-    })
+    Ok((out, hasher.finish()))
 }
 
 fn read_vec3(val: Option<&Value>) -> [f64; 3] {
-    val.and_then(Value::as_array)
-        .map(|a| {
-            [
-                a.first().and_then(Value::as_f64).unwrap_or(0.0),
-                a.get(1).and_then(Value::as_f64).unwrap_or(0.0),
-                a.get(2).and_then(Value::as_f64).unwrap_or(0.0),
-            ]
-        })
-        .unwrap_or([0.0; 3])
+    std::array::from_fn(|i| {
+        val.and_then(|v| v.get(i))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    })
 }
 
 /// Lists mesh objects currently open in `Kreate`.
@@ -251,6 +301,16 @@ pub fn detect_kreate_contacts(
     tolerance_m: f64,
     only_selected: bool,
 ) -> Result<Vec<KreateContactPair>, String> {
+    Ok(scan_kreate_contacts(ep, tolerance_m, only_selected)?.0)
+}
+
+/// Like [`detect_kreate_contacts`], together with the number of close pairs that Kreate did not get
+/// to within its time limit. The list is only complete when that is zero.
+pub fn scan_kreate_contacts(
+    ep: &KreateEndpoint,
+    tolerance_m: f64,
+    only_selected: bool,
+) -> Result<(Vec<KreateContactPair>, u64), String> {
     let raw = call_kreate(
         ep,
         "overlaps",
@@ -299,9 +359,13 @@ pub fn detect_kreate_contacts(
             }
         }
     };
-    push_list(raw.get("overlaps"), "crossing");
+    push_list(
+        raw.get("overlapping").or_else(|| raw.get("overlaps")),
+        "crossing",
+    );
     push_list(raw.get("touching"), "touching");
-    Ok(pairs)
+    let unchecked = raw.get("unchecked_pairs").and_then(Value::as_u64);
+    Ok((pairs, unchecked.unwrap_or(0)))
 }
 
 /// Converts discovered Kreate contact pairs into KThermo `ContactInterface` entries with TIM resistance `r_c`.
@@ -339,29 +403,37 @@ pub fn pull_bodies_with_assignments(
     default_material: SolidMaterialId,
     assignments: &BTreeMap<String, KreateThermalAssignment>,
 ) -> Result<Vec<BodyPart>, String> {
-    if let Ok(bodies) = pull_bodies_via_glb_export(ep, only_selected, default_material, assignments)
-    {
-        if !bodies.is_empty() {
-            return Ok(bodies);
-        }
-    }
+    let export_error =
+        match pull_bodies_via_glb_export(ep, only_selected, default_material, assignments) {
+            Ok(bodies) if !bodies.is_empty() => return Ok(bodies),
+            Ok(_) => String::from("빈 장면"),
+            Err(e) => e,
+        };
+    pull_bodies_via_mesh_json(ep, only_selected, default_material, assignments)
+        .map_err(|e| format!("{e} (GLB 내보내기: {export_error})"))
+}
 
-    let objs: Vec<KreateObjectSummary> = list_kreate_meshes(ep)?
+fn pull_bodies_via_mesh_json(
+    ep: &KreateEndpoint,
+    only_selected: bool,
+    default_material: SolidMaterialId,
+    assignments: &BTreeMap<String, KreateThermalAssignment>,
+) -> Result<Vec<BodyPart>, String> {
+    let mut targets: Vec<KreateObjectSummary> = fetch_scene_objects(ep)?
+        .0
         .into_iter()
-        .filter(|o| !crate::native_io::is_kthermo_helper_object(&o.name))
+        .filter(|(o, shown)| *shown && !crate::native_io::is_kthermo_helper_object(&o.name))
+        .map(|(o, _)| o)
         .collect();
-    if objs.is_empty() {
+    if targets.is_empty() {
         return Err("Kreate 열린 문서에 메쉬(Mesh) 오브젝트가 없습니다".into());
     }
-    let has_selected = objs.iter().any(|o| o.selected);
-    let targets: Vec<&KreateObjectSummary> = if only_selected && has_selected {
-        objs.iter().filter(|o| o.selected).collect()
-    } else {
-        objs.iter().collect()
-    };
+    if only_selected && targets.iter().any(|o| o.selected) {
+        targets.retain(|o| o.selected);
+    }
 
-    let mut bodies = Vec::with_capacity(targets.len());
-    for (idx, obj) in targets.iter().enumerate() {
+    let mut parts = Vec::with_capacity(targets.len());
+    for obj in targets {
         let raw = call_kreate(
             ep,
             "mesh",
@@ -372,74 +444,133 @@ pub fn pull_bodies_with_assignments(
                 "limit": 100_000
             }),
         )?;
-        let mesh = parse_kreate_mesh_json(&raw)?;
-        let (mat, power, fixed_t) = if let Some(a) = assignments.get(&obj.name) {
-            (
-                a.material,
-                a.heat_power_w.max(0.0),
-                a.fixed_temperature_c.map(|c| c + 273.15),
-            )
-        } else {
-            let inferred_mat = infer_material_from_name(&obj.name).unwrap_or(default_material);
-            let low = obj.name.to_ascii_lowercase();
-            let inferred_power = if low.contains("die")
-                || low.contains("chip")
-                || low.contains("heater")
-                || low.contains("cell")
-            {
-                if low.contains("hotspot") {
-                    28.0
-                } else if low.contains("cell") {
-                    10.0
-                } else {
-                    45.0
-                }
-            } else if idx == 0 && targets.len() == 1 {
-                35.0
-            } else {
-                0.0
-            };
-            let inferred_fixed = if low.contains("coldplate") || low.contains("cold_plate") {
-                Some(295.15)
-            } else {
-                None
-            };
-            (inferred_mat, inferred_power, inferred_fixed)
-        };
-        bodies.push(BodyPart {
-            name: obj.name.clone(),
-            material: mat,
-            mesh,
-            shape: VolumeShape::CustomMesh,
-            heat_power_w: power,
-            fixed_temperature_k: fixed_t,
-            custom_material: None,
-            load_profile: kthermo_core::mesh3d::HeatLoadProfile::Constant,
-        });
+        let mesh = parse_kreate_mesh_json(&raw).map_err(|e| format!("'{}': {e}", obj.name))?;
+        parts.push((obj.name, mesh));
     }
-    Ok(bodies)
+    Ok(assign_thermal_loads(parts, default_material, assignments))
 }
 
+/// Gives pulled meshes their material and loads: what the user assigned, or a guess from the name.
+pub(crate) fn assign_thermal_loads(
+    parts: Vec<(String, TriMesh)>,
+    default_material: SolidMaterialId,
+    assignments: &BTreeMap<String, KreateThermalAssignment>,
+) -> Vec<BodyPart> {
+    let total = parts.len();
+    let mut bodies: Vec<BodyPart> = parts
+        .into_iter()
+        .map(|(name, mesh)| {
+            let (material, heat_power_w, fixed_temperature_k) = match assignments.get(&name) {
+                Some(a) => (
+                    a.material,
+                    a.heat_power_w.max(0.0),
+                    a.fixed_temperature_c.map(|c| c + 273.15),
+                ),
+                None => {
+                    let material = infer_material_from_name(&name).unwrap_or(default_material);
+                    let power = match infer_power_from_name(&name) {
+                        None if total == 1 => 35.0,
+                        inferred => inferred.unwrap_or(0.0),
+                    };
+                    let low = name.to_ascii_lowercase();
+                    let cooled = low.contains("coldplate") || low.contains("cold_plate");
+                    (material, power, cooled.then_some(295.15))
+                }
+            };
+            BodyPart {
+                name,
+                material,
+                mesh,
+                shape: VolumeShape::CustomMesh,
+                heat_power_w,
+                fixed_temperature_k,
+                custom_material: None,
+                load_profile: kthermo_core::mesh3d::HeatLoadProfile::Constant,
+            }
+        })
+        .collect();
+
+    // Guarantee at least one active heat source so immediate thermal solve is meaningful
+    if assignments.is_empty() && bodies.iter().all(|b| b.heat_power_w <= 0.0) {
+        if let Some(first) = bodies.first_mut() {
+            first.heat_power_w = 45.0;
+        }
+    }
+    bodies
+}
+
+/// The words of an object name in lower case: `CPUDie_2` -> `cpu`, `die`, `2`.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let before = i.checked_sub(1).map(|k| chars[k]);
+        let starts_word = before.is_some_and(|b| {
+            (b.is_lowercase() && c.is_uppercase())
+                || b.is_ascii_digit() != c.is_ascii_digit()
+                || (b.is_uppercase()
+                    && c.is_uppercase()
+                    && chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
+        });
+        if starts_word || !c.is_alphanumeric() {
+            words.push(String::new());
+        }
+        if c.is_alphanumeric() {
+            if let Some(word) = words.last_mut() {
+                word.extend(c.to_lowercase());
+            }
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// Whether the name speaks of a chip die: `CPU_Die`, `cpudie1`, but not `Diesel`.
+fn names_a_die(words: &[String]) -> bool {
+    words.iter().any(|w| w.ends_with("die") || w == "dies")
+}
+
+/// Typical power [W] of a part whose name says that it makes heat.
+fn infer_power_from_name(name: &str) -> Option<f64> {
+    let low = name.to_ascii_lowercase();
+    let words = name_words(name);
+    let cell = words.iter().any(|w| w.ends_with("cell") || w == "cells");
+    let source = names_a_die(&words)
+        || cell
+        || ["chip", "heater", "cpu", "gpu"]
+            .iter()
+            .any(|w| low.contains(w));
+    source.then(|| {
+        if low.contains("hotspot") {
+            28.0
+        } else if cell {
+            10.0
+        } else {
+            45.0
+        }
+    })
+}
+
+/// Guesses the material from an object name. Short names count only as whole words, so that `Cube`,
+/// `Circuit` or `Optimized` do not become copper or thermal paste.
 pub fn infer_material_from_name(name: &str) -> Option<SolidMaterialId> {
     let low = name.to_ascii_lowercase();
-    if low.contains("copper") || low.contains("cu") || low.contains("tube") {
+    let words = name_words(name);
+    let has = |parts: &[&str]| parts.iter().any(|p| low.contains(p));
+    let word = |w: &str| words.iter().any(|x| x == w);
+    if has(&["copper", "tube"]) || word("cu") {
         Some(SolidMaterialId::CopperC10200)
-    } else if low.contains("die") || low.contains("chip") || low.contains("silicon") {
+    } else if has(&["chip", "silicon"]) || names_a_die(&words) {
         Some(SolidMaterialId::SiliconDie)
-    } else if low.contains("pcb") || low.contains("fr4") {
+    } else if has(&["pcb", "fr4"]) {
         Some(SolidMaterialId::Fr4Pcb)
-    } else if low.contains("steel") || low.contains("pipe") || low.contains("shell") {
+    } else if has(&["steel", "pipe", "shell"]) {
         Some(SolidMaterialId::Stainless304)
-    } else if low.contains("insul") {
+    } else if has(&["insul"]) {
         Some(SolidMaterialId::MineralInsulation)
-    } else if low.contains("plastic")
-        || low.contains("case")
-        || low.contains("housing")
-        || low.contains("cover")
-        || low.contains("enclosure")
-    {
+    } else if has(&["plastic", "case", "housing", "cover", "enclosure"]) {
         Some(SolidMaterialId::AbsPlastic)
-    } else if low.contains("tim") || low.contains("paste") {
+    } else if has(&["paste"]) || word("tim") {
         Some(SolidMaterialId::ThermalPasteTim)
     } else {
         None
@@ -457,45 +588,56 @@ pub fn parse_kreate_mesh_json(raw: &Value) -> Result<TriMesh, String> {
         .and_then(Value::as_array)
         .ok_or("Kreate mesh JSON에 faces 배열이 없습니다")?;
 
-    let mut orig_to_dense: HashMap<u32, u32> = HashMap::with_capacity(verts_arr.len());
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(verts_arr.len());
+    // Kreate sends at most 100 000 vertices and faces and only counts the rest.
+    let omitted = raw.get("omitted").and_then(Value::as_u64).unwrap_or(0);
+    let face_count = raw.get("face_count").and_then(Value::as_u64).unwrap_or(0);
+    if omitted > 0 || face_count > faces_arr.len() as u64 {
+        return Err(
+            "메쉬가 너무 커서 일부만 받았습니다 (정점/면 100,000개 초과). Kreate에서 .glb로 저장해 불러오세요"
+                .into(),
+        );
+    }
 
+    let mut orig_to_dense: HashMap<u64, u32> = HashMap::with_capacity(verts_arr.len());
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(verts_arr.len());
     for (k, v) in verts_arr.iter().enumerate() {
-        let orig_idx = v.get("index").and_then(Value::as_u64).unwrap_or(k as u64) as u32;
-        let pos = v
+        let p = v
             .get("position")
             .and_then(Value::as_array)
-            .ok_or("vertex position 누락")?;
-        if pos.len() < 3 {
-            continue;
-        }
-        let p = [
-            pos[0].as_f64().unwrap_or(0.0) as f32,
-            pos[1].as_f64().unwrap_or(0.0) as f32,
-            pos[2].as_f64().unwrap_or(0.0) as f32,
-        ];
-        let dense = positions.len() as u32;
+            .filter(|p| p.len() == 3)
+            .and_then(|p| {
+                let mut out = [0.0f32; 3];
+                for (o, c) in out.iter_mut().zip(p) {
+                    *o = c.as_f64()? as f32;
+                }
+                out.iter().all(|c| c.is_finite()).then_some(out)
+            })
+            .ok_or_else(|| format!("정점 {k}의 좌표가 올바르지 않습니다"))?;
+        let index = v.get("index").and_then(Value::as_u64).unwrap_or(k as u64);
+        orig_to_dense.insert(index, positions.len() as u32);
         positions.push(p);
-        orig_to_dense.insert(orig_idx, dense);
     }
 
     let mut indices: Vec<[u32; 3]> = Vec::with_capacity(faces_arr.len() * 2);
-    for face in faces_arr {
-        let Some(ring) = face.get("vertices").and_then(Value::as_array) else {
-            continue;
-        };
-        let mapped: Vec<u32> = ring
-            .iter()
-            .filter_map(|vi| {
-                vi.as_u64()
-                    .and_then(|u| orig_to_dense.get(&(u as u32)).copied())
+    let mut corners = Vec::new();
+    for (k, face) in faces_arr.iter().enumerate() {
+        let ring: Vec<u32> = face
+            .get("vertices")
+            .and_then(Value::as_array)
+            .and_then(|ring| {
+                ring.iter()
+                    .map(|v| orig_to_dense.get(&v.as_u64()?).copied())
+                    .collect()
             })
+            .ok_or_else(|| format!("면 {k}이(가) 없는 정점을 가리킵니다"))?;
+        // Faces are polygons and may be concave, so a fan from the first corner is not enough.
+        let points: Vec<Vec3> = ring
+            .iter()
+            .map(|&i| Vec3::from_array(positions[i as usize]))
             .collect();
-        if mapped.len() >= 3 {
-            for i in 1..(mapped.len() - 1) {
-                indices.push([mapped[0], mapped[i], mapped[i + 1]]);
-            }
-        }
+        corners.clear();
+        triangulate_polygon(&points, &mut corners);
+        indices.extend(corners.iter().map(|t| t.map(|c| ring[c as usize])));
     }
 
     if positions.is_empty() || indices.is_empty() {
@@ -601,14 +743,7 @@ pub fn build_kreate_heatsink_script(hp: &HeatsinkParams) -> String {
 /// Pushes a parametric heatsink directly into a live `Kreate` viewport (`atomic=true`).
 pub fn push_heatsink_to_kreate(ep: &KreateEndpoint, hp: &HeatsinkParams) -> Result<Value, String> {
     let script = build_kreate_heatsink_script(hp);
-    call_kreate(
-        ep,
-        "run",
-        json!({
-            "script": script,
-            "atomic": true
-        }),
-    )
+    run_script(ep, &script, true)
 }
 
 /// Generates a `Kreate` operator script building a complete EV Cylindrical Battery Module
@@ -646,7 +781,8 @@ pub fn build_kreate_battery_coldplate_script(spec: &BatteryColdplateSpec) -> Str
         "kreate.ops.material.set_properties(color=(0.30, 0.64, 0.88), metallic=0.82, roughness=0.28)"
     );
 
-    // Coolant Inlet & Outlet Manifold Pipes along +/- X ends
+    // Coolant Inlet & Outlet Manifold Pipes along +/- X ends. Dimensions are measured along the
+    // part's own axes, before its rotation, so the length of a cylinder is always the last one.
     let pipe_d = (plate_t * 1.15).clamp(0.006, 0.018);
     let pipe_len = 0.024;
     for (sign, name, col) in [
@@ -663,7 +799,7 @@ pub fn build_kreate_battery_coldplate_script(spec: &BatteryColdplateSpec) -> Str
         let _ = writeln!(
             s,
             "kreate.ops.object.set_dimensions(dimensions=({:.6}, {:.6}, {:.6}))",
-            pipe_len, pipe_d, pipe_d
+            pipe_d, pipe_d, pipe_len
         );
         let _ = writeln!(
             s,
@@ -715,7 +851,7 @@ pub fn push_battery_coldplate_to_kreate(
     spec: &BatteryColdplateSpec,
 ) -> Result<Value, String> {
     let script = build_kreate_battery_coldplate_script(spec);
-    call_kreate(ep, "run", json!({ "script": script, "atomic": true }))
+    run_script(ep, &script, true)
 }
 
 /// Generates a 3D Shell-and-Tube Heat Exchanger CAD assembly from KThermo's ε-NTU / LMTD design!
@@ -746,7 +882,7 @@ pub fn build_kreate_heat_exchanger_script(
     let _ = writeln!(
         s,
         "kreate.ops.object.set_dimensions(dimensions=({:.6}, {:.6}, {:.6}))",
-        length, shell_d, shell_d
+        shell_d, shell_d, length
     );
     let _ = writeln!(
         s,
@@ -775,7 +911,7 @@ pub fn build_kreate_heat_exchanger_script(
         let _ = writeln!(
             s,
             "kreate.ops.object.set_dimensions(dimensions=({:.6}, {:.6}, {:.6}))",
-            tube_len, d_tube, d_tube
+            d_tube, d_tube, tube_len
         );
         let _ = writeln!(
             s,
@@ -827,7 +963,7 @@ pub fn build_kreate_heat_exchanger_script(
         if is_end {
             let _ = writeln!(
                 s,
-                "kreate.ops.object.set_dimensions(dimensions=(0.045, {:.6}, {:.6}))",
+                "kreate.ops.object.set_dimensions(dimensions=({:.6}, {:.6}, 0.045))",
                 noz_d * 1.4,
                 noz_d * 1.4
             );
@@ -853,7 +989,71 @@ pub fn push_heat_exchanger_to_kreate(
     res: &HeatExchangerResult,
 ) -> Result<Value, String> {
     let script = build_kreate_heat_exchanger_script(spec, res);
-    call_kreate(ep, "run", json!({ "script": script, "atomic": true }))
+    run_script(ep, &script, true)
+}
+
+/// Folder for the files exchanged with Kreate, which only the current user can open. The temporary
+/// folder of Linux is shared by all users: a file with a fixed name in it can belong to somebody
+/// else, or be read and replaced by them.
+fn exchange_dir() -> std::io::Result<PathBuf> {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let shared_temp = cfg!(all(unix, not(target_os = "macos")));
+    let dir = match DIR.get() {
+        Some(dir) => dir,
+        None => {
+            let base = if shared_temp {
+                std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .filter(|d| d.is_absolute() && d.is_dir())
+            } else {
+                Some(std::env::temp_dir())
+            };
+            let dir = match base {
+                Some(base) => base.join("kthermo"),
+                None => {
+                    let id = crate::local_bridge::new_token()?;
+                    std::env::temp_dir().join(format!("kthermo-{id}"))
+                }
+            };
+            DIR.get_or_init(|| dir)
+        }
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    Ok(dir.clone())
+}
+
+/// Removes files that earlier sessions left in the exchange folder.
+fn remove_old_overlays(dir: &Path) {
+    const KEEP: Duration = Duration::from_secs(24 * 3600);
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > KEEP));
+        if old && entry.path().extension().is_some_and(|e| e == "glb") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Writes a coloured mesh and has Kreate import it (one undoable step).
+fn import_overlay(
+    ep: &KreateEndpoint,
+    name: &str,
+    mesh: &TriMesh,
+    colors: &[[f32; 3]],
+) -> Result<(PathBuf, Value), String> {
+    let dir = exchange_dir().map_err(|e| e.to_string())?;
+    remove_old_overlays(&dir);
+    // Named after the process, so that the window and an MCP server do not write the same file.
+    let path = dir.join(format!("{name}_{}.glb", std::process::id()));
+    export_thermal_glb(&path, mesh, colors).map_err(|e| e.to_string())?;
+    let reply = call_kreate(ep, "import", json!({ "path": path.to_string_lossy() }))?;
+    Ok((path, reply))
 }
 
 /// Exports KThermo's exact per-vertex FLIR thermal heatmap `.glb` and imports it straight into `Kreate`
@@ -869,11 +1069,8 @@ pub fn push_thermal_glb_to_kreate(
         .iter()
         .map(|&tk| colormap.sample((tk - sol.t_min_k as f32) / span))
         .collect();
-    let glb_path = std::env::temp_dir().join("kthermo_live_thermal_overlay.glb");
-    export_thermal_glb(&glb_path, &sol.combined_mesh, &cols)
-        .map_err(|e| format!("열화상 GLB 생성 실패: {e}"))?;
-    let abs = glb_path.canonicalize().unwrap_or_else(|_| glb_path.clone());
-    let reply = call_kreate(ep, "import", json!({ "path": abs.to_string_lossy() }))?;
+    let (abs, reply) = import_overlay(ep, "KThermo_Thermal_Overlay", &sol.combined_mesh, &cols)
+        .map_err(|e| format!("열화상 GLB 전송 실패: {e}"))?;
     Ok((abs, reply))
 }
 
@@ -894,11 +1091,8 @@ pub fn push_warped_glb_to_kreate(
         .iter()
         .map(|&tk| colormap.sample((tk - sol.t_min_k as f32) / span))
         .collect();
-    let glb_path = std::env::temp_dir().join("kthermo_thermal_warpage.glb");
-    export_thermal_glb(&glb_path, &warped_mesh, &cols)
-        .map_err(|e| format!("열변형 GLB 생성 실패: {e}"))?;
-    let abs = glb_path.canonicalize().unwrap_or_else(|_| glb_path.clone());
-    let reply = call_kreate(ep, "import", json!({ "path": abs.to_string_lossy() }))?;
+    let (abs, reply) = import_overlay(ep, "KThermo_Thermal_Warpage", &warped_mesh, &cols)
+        .map_err(|e| format!("열변형 GLB 전송 실패: {e}"))?;
     Ok((abs, max_disp_um, reply))
 }
 
@@ -969,7 +1163,7 @@ pub fn push_hotspot_markers_to_kreate(
     sol: &ThermalSolution3D,
 ) -> Result<Value, String> {
     let script = build_hotspot_markers_script(sol);
-    call_kreate(ep, "run", json!({ "script": script, "atomic": true }))
+    run_script(ep, &script, true)
 }
 
 /// Applies simulated body-level thermal colors back onto matching object names inside `Kreate`!
@@ -986,16 +1180,17 @@ pub fn push_thermal_colors_to_kreate(
     for (name, t_k) in body_temps {
         let norm = ((*t_k - t_min_k) / span).clamp(0.0, 1.0) as f32;
         let [r, g, b] = colormap.sample(norm);
-        let safe_name = name.replace('\\', "\\\\").replace('"', "\\\"");
+        // Kreate reads strings with Rust's escapes. A name may hold quotes and even line breaks,
+        // which would end the line and run the rest of the name as a command.
         let _ = writeln!(
             script,
-            "kreate.ops.material.set_properties(object=\"{safe_name}\", color=({r:.4}, {g:.4}, {b:.4}), roughness=0.38)"
+            "kreate.ops.material.set_properties(object={name:?}, color=({r:.4}, {g:.4}, {b:.4}), roughness=0.38)"
         );
     }
     if script.trim().is_empty() {
         return Err("적용할 부품 온도 데이터가 없습니다".into());
     }
-    call_kreate(ep, "run", json!({ "script": script, "atomic": false }))
+    run_script(ep, &script, false)
 }
 
 /// Lossless binary `.glb` pull via Kreate's `"export"` RPC + `kreate-io` parser.
@@ -1019,16 +1214,19 @@ pub fn pull_bodies_via_glb_export(
         }
     }
 
-    let tmp_glb = std::env::temp_dir().join(format!(
-        "kthermo_kreate_pull_{}_{}.glb",
+    static PULLS: AtomicU64 = AtomicU64::new(0);
+    let tmp_glb = exchange_dir().map_err(|e| e.to_string())?.join(format!(
+        "kreate_pull_{}_{}.glb",
         std::process::id(),
-        ep.port
+        PULLS.fetch_add(1, Ordering::Relaxed)
     ));
+    let bytes =
+        call_kreate(ep, "export", json!({ "path": tmp_glb.to_string_lossy() })).and_then(|_| {
+            std::fs::read(&tmp_glb)
+                .map_err(|e| format!("Kreate export GLB 읽기 실패 ({}): {e}", tmp_glb.display()))
+        });
     let _ = std::fs::remove_file(&tmp_glb);
-    call_kreate(ep, "export", json!({ "path": tmp_glb.to_string_lossy() }))?;
-    let bytes = std::fs::read(&tmp_glb)
-        .map_err(|e| format!("Kreate export GLB 읽기 실패 ({}): {e}", tmp_glb.display()))?;
-    let _ = std::fs::remove_file(&tmp_glb);
+    let bytes = bytes?;
 
     let filter = if only_selected && !selected_names.is_empty() {
         Some(selected_names.as_slice())
@@ -1081,11 +1279,8 @@ pub fn push_topology_to_kreate(
         })
         .collect();
 
-    let glb_path = std::env::temp_dir().join("KThermo_Topology_SIMP.glb");
-    export_thermal_glb(&glb_path, &topo.extracted_mesh, &cols)
-        .map_err(|e| format!("SIMP 위상최적화 GLB 생성 실패: {e}"))?;
-    let abs = glb_path.canonicalize().unwrap_or_else(|_| glb_path.clone());
-    let reply = call_kreate(ep, "import", json!({ "path": abs.to_string_lossy() }))?;
+    let (abs, reply) = import_overlay(ep, "KThermo_Topology_SIMP", &topo.extracted_mesh, &cols)
+        .map_err(|e| format!("SIMP 위상최적화 GLB 전송 실패: {e}"))?;
     Ok((abs, reply))
 }
 
@@ -1166,11 +1361,8 @@ pub fn push_flow_overlay_to_kreate(
         return Err("스트림튜브 메쉬 생성 결과가 비어 있습니다".into());
     }
 
-    let glb_path = std::env::temp_dir().join("KThermo_Flow_Overlay.glb");
-    export_thermal_glb(&glb_path, &mesh, &cols)
-        .map_err(|e| format!("유선 오버레이 GLB 생성 실패: {e}"))?;
-    let abs = glb_path.canonicalize().unwrap_or_else(|_| glb_path.clone());
-    let reply = call_kreate(ep, "import", json!({ "path": abs.to_string_lossy() }))?;
+    let (abs, reply) = import_overlay(ep, "KThermo_Flow_Overlay", &mesh, &cols)
+        .map_err(|e| format!("유선 오버레이 GLB 전송 실패: {e}"))?;
     Ok((abs, line_count, reply))
 }
 

@@ -2,6 +2,7 @@
 //! plus headless full-UI offscreen showcase renderer for automated visual verification & CI!
 
 pub mod android_bridge;
+pub mod design_advice;
 pub mod gpu_solver;
 pub mod i18n;
 pub mod plots;
@@ -13,12 +14,13 @@ pub mod ui_guided;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use kthermo_core::cycles::CycleConfig;
@@ -74,7 +76,10 @@ fn sync_gpu_scene_and_commercial(
     if state.cae.gpu_bench_requested {
         state.cae.gpu_bench_requested = false;
         let [nx, ny, nz] = state.cae.gpu_bench_dims;
-        let iters = state.cae.gpu_bench_iters;
+        let iters = state
+            .cae
+            .gpu_bench_iters
+            .max(crate::gpu_solver::sweeps_to_steady_state(nz));
         match crate::gpu_solver::run_gpu_thermal_compute(
             device,
             queue,
@@ -85,49 +90,70 @@ fn sync_gpu_scene_and_commercial(
             adapter_info.to_string(),
         ) {
             Ok(bench) => {
+                let [nx, ny, nz] = bench.dims;
                 state.status_toast = format!(
-                    "WGSL GPU Compute 완료: {}×{}×{} ({:.1} ms, {:.1} MCells/s)",
-                    nx, ny, nz, bench.elapsed_ms, bench.throughput_mcells_per_s
+                    "{}: {nx}×{ny}×{nz} ({:.1} ms, {:.1} MCells/s)",
+                    state
+                        .lang
+                        .pick("WGSL GPU Compute 완료", "WGSL GPU Compute finished"),
+                    bench.elapsed_ms,
+                    bench.throughput_mcells_per_s
                 );
                 state.cae.gpu_bench_result = Some(bench);
             }
             Err(e) => {
-                state.status_toast = format!("GPU Compute 오류: {e}");
+                state.status_toast = format!(
+                    "{}: {e}",
+                    state.lang.pick("GPU Compute 오류", "GPU Compute error")
+                );
             }
         }
     }
 
     if state.cae.topo_dirty_gpu {
         state.cae.topo_dirty_gpu = false;
-        if state.cae.topo_preview_active {
-            if let Some(ref topo) = state.cae.topo_result {
-                thermal_renderer.upload_topology_preview(device, topo, state.colormap);
-                state.mesh_dirty_gpu = false;
-            }
-        } else {
-            state.mesh_dirty_gpu = true;
-        }
+        state.mesh_dirty_gpu = true;
     }
 
+    let manual_range = state
+        .lock_color_range
+        .then_some((state.manual_color_min, state.manual_color_max));
+    // Playback and colour changes keep the geometry, so only the vertex colours are rewritten.
+    if state.recolor_dirty_gpu && !state.mesh_dirty_gpu {
+        let recolored = !state.cae.topo_preview_active
+            && state.field_mode != FieldMode3D::DeltaT
+            && state.solution_3d.as_ref().is_some_and(|sol| {
+                thermal_renderer.recolor_solution(
+                    queue,
+                    sol,
+                    state.cached_display_mesh.as_ref(),
+                    state.colormap,
+                    state.field_mode,
+                    state.transient_frame_idx,
+                    manual_range,
+                )
+            });
+        state.mesh_dirty_gpu = !recolored;
+    }
+    state.recolor_dirty_gpu = false;
+
     if state.mesh_dirty_gpu {
-        if state.cae.topo_preview_active {
-            if let Some(ref topo) = state.cae.topo_result {
-                thermal_renderer.upload_topology_preview(device, topo, state.colormap);
-            }
-        } else if state.field_mode == FieldMode3D::DeltaT {
-            if let (Some(ref sol), Some(ref base)) =
-                (&state.solution_3d, &state.cae.baseline_solution)
-            {
-                let diff =
-                    kthermo_core::post3d::compute_ab_diff(base, sol, &state.cae.baseline_label);
-                thermal_renderer.upload_ab_diff_overlay(device, sol, &diff);
-                state.cae.ab_diff = Some(diff);
-            }
+        if state.field_mode == FieldMode3D::DeltaT && state.cae.baseline_solution.is_none() {
+            // Without a baseline there is no difference to show.
+            state.field_mode = FieldMode3D::Temperature;
+        }
+        let topo = state
+            .cae
+            .topo_preview_active
+            .then_some(state.cae.topo_result.as_ref())
+            .flatten();
+        if let Some(topo) = topo {
+            thermal_renderer.upload_topology_preview(device, topo, state.colormap);
         } else if let Some(ref sol) = state.solution_3d {
             let needs_custom = state.warpage_scale > 0.5
                 || state.explode_factor > 1e-3
                 || state.hidden_bodies.iter().any(|&h| h);
-            let display_mesh = if needs_custom {
+            let display_mesh = needs_custom.then(|| {
                 let (m, um) = kthermo_core::solver3d::build_display_mesh(
                     &state.scene_3d,
                     sol,
@@ -136,32 +162,53 @@ fn sync_gpu_scene_and_commercial(
                     &state.hidden_bodies,
                 );
                 state.last_warpage_um = um;
-                Some(m)
-            } else {
-                None
-            };
-            let manual_range = state
-                .lock_color_range
-                .then_some((state.manual_color_min, state.manual_color_max));
-            thermal_renderer.upload_solution_with_mesh_ex(
-                device,
-                sol,
-                display_mesh.as_ref(),
-                state.colormap,
-                state.field_mode,
-                state.transient_frame_idx,
-                manual_range,
-            );
-            state.cached_display_mesh = display_mesh;
-            if state.cae.show_isosurface {
-                state.cae.iso_dirty_gpu = true;
+                m
+            });
+            match state.cae.baseline_solution {
+                Some(ref base) if state.field_mode == FieldMode3D::DeltaT => {
+                    let diff =
+                        kthermo_core::post3d::compute_ab_diff(base, sol, &state.cae.baseline_label);
+                    thermal_renderer.upload_ab_diff_overlay(
+                        device,
+                        sol,
+                        &diff,
+                        display_mesh.as_ref(),
+                    );
+                    state.cae.ab_diff = Some(diff);
+                }
+                _ => thermal_renderer.upload_solution_with_mesh_ex(
+                    device,
+                    sol,
+                    display_mesh.as_ref(),
+                    state.colormap,
+                    state.field_mode,
+                    state.transient_frame_idx,
+                    manual_range,
+                ),
             }
+            state.cached_display_mesh = display_mesh;
+            state.cae.iso_dirty_gpu |= state.cae.show_isosurface;
+            // The upload rebuilt the channel-flow tubes; put the 3D Navier-Stokes ones back.
+            state.cae.cfd3d_dirty_gpu |= state.cae.cfd3d_result.is_some();
+        } else {
+            state.cached_display_mesh = None;
+            thermal_renderer.upload_unsolved_scene(device, &state.scene_3d, &state.hidden_bodies);
+        }
+        if thermal_renderer.mesh_too_large {
+            state.status_toast = state
+                .lang
+                .pick(
+                    "모델이 GPU 버퍼 한도를 넘어 3D로 표시할 수 없습니다 (해석 결과는 유효합니다)",
+                    "The model exceeds the GPU buffer limit and cannot be drawn (results are valid)",
+                )
+                .into();
         }
         state.mesh_dirty_gpu = false;
         state.flow_dirty_gpu = false;
     } else if state.flow_dirty_gpu {
         if let Some(ref sol) = state.solution_3d {
             thermal_renderer.rebuild_flow_geometry(device, sol, state.flow_style);
+            state.cae.cfd3d_dirty_gpu |= state.cae.cfd3d_result.is_some();
         }
         state.flow_dirty_gpu = false;
     }
@@ -183,17 +230,28 @@ fn sync_gpu_scene_and_commercial(
         state.cae.cfd3d_dirty_gpu = false;
         if let Some(ref cfd3d) = state.cae.cfd3d_result {
             thermal_renderer.upload_cfd_3d_streamlines(device, cfd3d, state.flow_style);
-            state.show_cfd_arrows = true;
         }
     }
 }
+
+/// How often finished background work is collected while something is running.
+const JOB_POLL: Duration = Duration::from_millis(100);
+/// Retry delay when the window system has no frame for us.
+const FRAME_RETRY: Duration = Duration::from_millis(100);
 
 pub struct KThermoApp {
     egui_ctx: egui::Context,
     state: AppState,
     gpu: Option<GpuSurfaceState>,
     bridge: Option<KThermoBridgeServer>,
-    fonts_installed: bool,
+    /// Wakes the event loop from the bridge thread, whichever window currently exists.
+    wake: Option<EventLoopProxy<()>>,
+    /// Next time background work has to be looked at.
+    next_tick: Option<Instant>,
+    /// Next time egui asked to be repainted without input.
+    next_repaint: Option<Instant>,
+    /// Why the application cannot continue; returned from [`run_event_loop`].
+    fatal: Option<String>,
 }
 
 impl Default for KThermoApp {
@@ -204,18 +262,19 @@ impl Default for KThermoApp {
 
 impl KThermoApp {
     pub fn new() -> Self {
-        let state = AppState {
-            autosave_enabled: true,
-            has_autosave: kthermo_core::project::autosave_path().exists(),
-            recent_projects: kthermo_core::project::load_recent_projects(),
-            ..Default::default()
-        };
+        let mut state = AppState::default();
+        state.autosave_enabled = true;
+        state.has_autosave = kthermo_core::project::autosave_path().exists();
+        state.recent_projects = kthermo_core::project::load_recent_projects();
         Self {
             egui_ctx: egui::Context::default(),
             state,
             gpu: None,
             bridge: None,
-            fonts_installed: false,
+            wake: None,
+            next_tick: None,
+            next_repaint: None,
+            fatal: None,
         }
     }
 
@@ -232,12 +291,13 @@ impl KThermoApp {
                 "set_scene_3d" => {
                     match serde_json::from_value::<ThermalScene3D>(req.params.clone()) {
                         Ok(sc) => {
-                            self.state.scene_3d = sc;
-                            let (mn, mx) = self.state.scene_3d.bounds();
-                            self.state.camera.fit_bounds(mn, mx);
-                            self.state.run_3d_solver();
+                            self.state.replace_scene(sc, None);
                             self.state.tab = WorkspaceTab::Thermal3D;
-                            Ok(json!({ "updated": true }))
+                            if self.state.run_3d_solver() {
+                                Ok(json!({ "updated": true }))
+                            } else {
+                                Err(self.state.status_toast.clone())
+                            }
                         }
                         Err(e) => Err(format!("invalid scene json: {e}")),
                     }
@@ -265,41 +325,13 @@ impl KThermoApp {
         let Some(ref mut g) = self.gpu else {
             return Err("GPU surface is not active".into());
         };
-        if self.state.mesh_dirty_gpu {
-            if let Some(ref sol) = self.state.solution_3d {
-                let needs_custom = self.state.warpage_scale > 0.5
-                    || self.state.explode_factor > 1e-3
-                    || self.state.hidden_bodies.iter().any(|&h| h);
-                let display_mesh = if needs_custom {
-                    let (m, um) = kthermo_core::solver3d::build_display_mesh(
-                        &self.state.scene_3d,
-                        sol,
-                        self.state.warpage_scale,
-                        self.state.explode_factor,
-                        &self.state.hidden_bodies,
-                    );
-                    self.state.last_warpage_um = um;
-                    Some(m)
-                } else {
-                    None
-                };
-                let manual_range = self
-                    .state
-                    .lock_color_range
-                    .then_some((self.state.manual_color_min, self.state.manual_color_max));
-                g.thermal_renderer.upload_solution_with_mesh_ex(
-                    &g.device,
-                    sol,
-                    display_mesh.as_ref(),
-                    self.state.colormap,
-                    self.state.field_mode,
-                    self.state.transient_frame_idx,
-                    manual_range,
-                );
-                self.state.cached_display_mesh = display_mesh;
-                self.state.mesh_dirty_gpu = false;
-            }
-        }
+        sync_gpu_scene_and_commercial(
+            &g.device,
+            &g.queue,
+            &g.adapter_info,
+            &mut g.thermal_renderer,
+            &mut self.state,
+        );
         let mut enc = g
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -329,12 +361,10 @@ impl KThermoApp {
             std::fs::write(path_str, &png).map_err(|e| e.to_string())?;
             saved_path = Some(path_str.to_string());
         }
-        let (tmin, tmax) = self
-            .state
-            .solution_3d
-            .as_ref()
-            .map(|s| (s.t_min_k - 273.15, s.t_max_k - 273.15))
-            .unwrap_or((25.0, 75.0));
+        // `null` when there is no solution: a made-up range would look like a result.
+        let sol = self.state.solution_3d.as_ref();
+        let tmin = sol.map(|s| s.t_min_k - 273.15);
+        let tmax = sol.map(|s| s.t_max_k - 273.15);
 
         Ok(json!({
             "png_base64": encode_base64(&png),
@@ -346,24 +376,63 @@ impl KThermoApp {
         }))
     }
 
-    fn redraw(&mut self) {
+    /// Collects finished background work. Runs on a timer, so results arrive even while the
+    /// window is hidden and nothing is being drawn. Returns `true` when the screen is out of date.
+    fn tick_background(&mut self) -> bool {
         self.serve_mcp_bridge();
+        let mut changed = crate::android_bridge::take_insets_changed();
         if let Some(picked) = crate::android_bridge::take_picked_file() {
             self.state.load_mesh_file(&picked);
+            changed = true;
         }
-        let job_active = self.state.poll_async_job();
-        let update_active = self.state.poll_update_events();
+        changed |= self.state.poll_async_job();
+        changed |= self.state.poll_update_events();
+        let previewing = self.state.preview_running();
+        changed |= previewing && !self.state.poll_preview();
+        changed |= self.state.fix_advice_running() && {
+            self.state.poll_fix_advice();
+            true
+        };
+        changed |= self.state.tick_kreate_live_watch();
+        let autosave_due = self.state.tick_autosave();
+
+        let mut next: Option<Duration> = autosave_due;
+        let mut within = |d: Duration| next = Some(next.map_or(d, |n| n.min(d)));
+        if self.state.active_job.is_some()
+            || self.state.update_rx.is_some()
+            || self.state.fix_advice_running()
+            || self.state.kreate_collab_link.is_some()
+        {
+            within(JOB_POLL);
+        }
+        if self.state.preview_running() {
+            within(Duration::from_millis(15));
+        }
+        if self.state.kreate_auto_watch {
+            within(Duration::from_millis(500));
+        }
+        self.next_tick = next.map(|d| Instant::now() + d);
+        changed
+    }
+
+    fn redraw(&mut self) {
+        self.tick_background();
         let animating = self.state.tick_transient_animation();
         let flow_anim = self.state.tick_flow_animation();
-        let watch_active = self.state.tick_kreate_live_watch();
 
         if self.state.restart_requested {
             self.state.restart_requested = false;
+            self.state.flush_autosave();
             match kthermo_core::updater::relaunch_current_executable() {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
-                    self.state.status_toast =
-                        format!("자동 재시작 실패 (수동으로 다시 실행해 주세요): {e}");
+                    self.state.status_toast = format!(
+                        "{}: {e}",
+                        self.state.lang.pick(
+                            "자동 재시작 실패 (수동으로 다시 실행해 주세요)",
+                            "Automatic restart failed (please start the app again)"
+                        )
+                    );
                 }
             }
         }
@@ -388,9 +457,15 @@ impl KThermoApp {
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 g.surface.configure(&g.device, &g.config);
+                g.window.request_redraw();
                 return;
             }
-            _ => return,
+            // No frame right now (hidden window, busy compositor): try again later instead of
+            // waiting for an input event that may never come.
+            _ => {
+                self.next_repaint = Some(Instant::now() + FRAME_RETRY);
+                return;
+            }
         };
         let surface_view = frame
             .texture
@@ -407,6 +482,10 @@ impl KThermoApp {
 
         g.egui_state
             .handle_platform_output(&g.window, full_output.platform_output);
+        let repaint_after = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
 
         if let Some((vw, vh)) = wanted_vp_px {
             g.offscreen_vp
@@ -504,56 +583,69 @@ impl KThermoApp {
                     Ok(()) => {
                         self.state.last_exported_path = Some(report_path.clone());
                         self.state.status_toast = format!(
-                            "HTML 엔지니어링 보고서 저장 완료: {}",
+                            "{}: {}",
+                            self.state
+                                .lang
+                                .pick("HTML 엔지니어링 보고서 저장 완료", "HTML report saved"),
                             report_path.display()
                         );
                     }
                     Err(e) => {
-                        self.state.status_toast = format!("HTML 보고서 저장 오류: {e}");
+                        self.state.status_toast = format!(
+                            "{}: {e}",
+                            self.state
+                                .lang
+                                .pick("HTML 보고서 저장 오류", "Cannot save HTML report")
+                        );
                     }
                 }
             }
         }
 
-        if animating
-            || flow_anim
-            || self.state.transient_playing
-            || watch_active
-            || job_active
-            || update_active
-            || self.state.active_job.is_some()
-            || self.state.update_rx.is_some()
-            || self.state.restart_requested
-        {
+        // Only real animation asks for the next frame at once; everything else is woken by its
+        // timer in `about_to_wait`, so an idle window costs nothing.
+        let animate = animating || flow_anim || self.state.transient_playing;
+        if animate || repaint_after.is_zero() || self.state.restart_requested {
             g.window.request_redraw();
+            self.next_repaint = None;
+        } else {
+            self.next_repaint = Instant::now().checked_add(repaint_after);
         }
+        // Clicks handled in this frame may have started background work.
+        self.next_tick = Some(match self.next_tick {
+            Some(t) => t.min(Instant::now() + JOB_POLL),
+            None => Instant::now() + JOB_POLL,
+        });
     }
-}
 
-impl ApplicationHandler for KThermoApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gpu.is_some() {
-            return;
-        }
-        kthermo_core::updater::cleanup_old_backups_near_current_exe();
-        self.state.maybe_start_startup_update_check();
+    /// Creates the window, surface, device and renderers.
+    fn create_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<GpuSurfaceState, String> {
         let attrs = Window::default_attributes()
             .with_title("KThermo — 열역학 & 3D 열전달 시뮬레이터 (Kreate + MCP)")
             .with_inner_size(winit::dpi::LogicalSize::new(1380.0, 860.0));
-        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| format!("create window: {e}"))?,
+        );
 
         let desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
         let instance = wgpu::Instance::new(desc);
         let surface = instance
             .create_surface(window.clone())
-            .expect("create wgpu surface");
+            .map_err(|e| format!("create surface: {e}"))?;
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .expect("no compatible GPU adapter found");
+        // Prefer the fast GPU, but a software adapter still beats not starting.
+        let request = |fallback| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: fallback,
+            }))
+        };
+        let adapter = request(false)
+            .or_else(|_| request(true))
+            .map_err(|e| format!("no compatible GPU adapter: {e}"))?;
         let adapter_info = adapter.get_info().name;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -564,7 +656,7 @@ impl ApplicationHandler for KThermoApp {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
-        .expect("request wgpu device");
+        .map_err(|e| format!("open GPU device ({adapter_info}): {e}"))?;
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
@@ -573,24 +665,25 @@ impl ApplicationHandler for KThermoApp {
             .iter()
             .copied()
             .find(wgpu::TextureFormat::is_srgb)
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| format!("{adapter_info} cannot present to this window"))?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode: caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
 
-        if !self.fonts_installed {
-            install_korean_fonts_and_theme(&self.egui_ctx);
-            self.fonts_installed = true;
-        }
-
+        self.reset_egui_context();
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -601,32 +694,11 @@ impl ApplicationHandler for KThermoApp {
         );
         let mut egui_renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        let mut thermal_renderer = ThermalRenderer3D::new(&device);
-        if let Some(ref sol) = self.state.solution_3d {
-            thermal_renderer.upload_solution(
-                &device,
-                sol,
-                self.state.colormap,
-                self.state.field_mode,
-                self.state.transient_frame_idx,
-            );
-            self.state.mesh_dirty_gpu = false;
-        }
+        let thermal_renderer = ThermalRenderer3D::new(&device);
+        self.state.mark_gpu_dirty();
         let offscreen_vp = OffscreenViewport::new(&device, Some(&mut egui_renderer), 900, 720);
 
-        if self.bridge.is_none() {
-            if let Some(info_path) = kthermo_bridge_info_path() {
-                let win_wake = window.clone();
-                if let Ok(b) = start_local_bridge(&info_path, move || {
-                    win_wake.request_redraw();
-                }) {
-                    self.state.local_bridge_port = Some(b.port);
-                    self.bridge = Some(b);
-                }
-            }
-        }
-
-        self.gpu = Some(GpuSurfaceState {
+        Ok(GpuSurfaceState {
             window,
             surface,
             device,
@@ -637,12 +709,115 @@ impl ApplicationHandler for KThermoApp {
             egui_renderer,
             thermal_renderer,
             offscreen_vp,
-        });
+        })
+    }
+
+    /// Starts a fresh egui context that keeps widget memory.
+    ///
+    /// egui uploads the font atlas once and then only sends changes. After Android destroyed the
+    /// surface the new renderer has no atlas, so continuing with the old context would draw text
+    /// from a texture that does not exist.
+    fn reset_egui_context(&mut self) {
+        let ctx = egui::Context::default();
+        let memory = self.egui_ctx.memory(|m| m.clone());
+        ctx.memory_mut(|m| *m = memory);
+        install_korean_fonts_and_theme(&ctx);
+        ctx.set_zoom_factor(self.state.ui_scale);
+        self.egui_ctx = ctx;
+    }
+
+    fn start_bridge(&mut self) {
+        if self.bridge.is_some() {
+            return;
+        }
+        let (Some(info_path), Some(wake)) = (kthermo_bridge_info_path(), self.wake.clone()) else {
+            return;
+        };
+        // Not every platform's proxy can be shared between threads as it is.
+        let wake = std::sync::Mutex::new(wake);
+        if let Ok(b) = start_local_bridge(&info_path, move || {
+            if let Ok(w) = wake.lock() {
+                let _ = w.send_event(());
+            }
+        }) {
+            self.state.local_bridge_port = Some(b.port);
+            self.bridge = Some(b);
+        }
+    }
+
+    fn fail(&mut self, event_loop: &ActiveEventLoop, reason: String) {
+        #[cfg(not(target_os = "android"))]
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("KThermo")
+            .set_description(format!(
+                "그래픽 장치를 시작할 수 없습니다 (Vulkan/Metal/DX12 드라이버를 확인하세요).\n\
+                 Cannot start the graphics device (check the Vulkan/Metal/DX12 driver).\n\n{reason}"
+            ))
+            .show();
+        self.fatal = Some(reason);
+        event_loop.exit();
+    }
+}
+
+impl ApplicationHandler for KThermoApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        kthermo_core::updater::cleanup_old_backups_near_current_exe();
+        self.state.maybe_start_startup_update_check();
+        match self.create_gpu(event_loop) {
+            Ok(gpu) => {
+                gpu.window.request_redraw();
+                self.gpu = Some(gpu);
+                self.start_bridge();
+            }
+            Err(e) => self.fail(event_loop, e),
+        }
+    }
+
+    /// The bridge thread received a request.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        if self.tick_background() {
+            if let Some(ref g) = self.gpu {
+                g.window.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut redraw = false;
+        if self.next_tick.is_some_and(|t| t <= now) {
+            redraw |= self.tick_background();
+        }
+        if self.next_repaint.is_some_and(|t| t <= now) {
+            self.next_repaint = None;
+            redraw = true;
+        }
+        if redraw {
+            if let Some(ref g) = self.gpu {
+                g.window.request_redraw();
+            }
+        }
+        let wake = match (self.next_tick, self.next_repaint) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.state.flush_autosave();
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        // Android drops its NativeWindow on suspend; release GPU surface cleanly.
+        // Android drops its NativeWindow on suspend and may kill the process without another
+        // callback: release the GPU surface and save unsaved work now.
         self.gpu = None;
+        self.state.active_touches.clear();
+        self.state.flush_autosave();
     }
 
     fn window_event(
@@ -653,13 +828,14 @@ impl ApplicationHandler for KThermoApp {
     ) {
         if let Some(ref mut g) = self.gpu {
             let resp = g.egui_state.on_window_event(&g.window, &event);
-            if resp.repaint {
+            if needs_redraw(&event, resp.repaint) {
                 g.window.request_redraw();
             }
         }
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => self.state.active_touches.clear(),
             WindowEvent::Resized(PhysicalSize { width, height }) => {
                 if let Some(ref mut g) = self.gpu {
                     if width > 0 && height > 0 {
@@ -678,10 +854,24 @@ impl ApplicationHandler for KThermoApp {
     }
 }
 
+/// egui asks for a repaint after every event it does not handle itself, `RedrawRequested` included.
+/// Obeying that would make every frame request the next one and never let the window idle.
+fn needs_redraw(event: &WindowEvent, egui_wants_repaint: bool) -> bool {
+    egui_wants_repaint && !matches!(event, WindowEvent::RedrawRequested)
+}
+
 pub fn run_event_loop(event_loop: EventLoop<()>) -> anyhow::Result<()> {
     let mut app = KThermoApp::new();
+    app.wake = Some(event_loop.create_proxy());
+    let java_wake = event_loop.create_proxy();
+    crate::android_bridge::set_waker(move || {
+        let _ = java_wake.send_event(());
+    });
     event_loop.run_app(&mut app)?;
-    Ok(())
+    match app.fatal {
+        Some(e) => Err(anyhow::anyhow!(e)),
+        None => Ok(()),
+    }
 }
 
 /// Renders headless full-UI & 3D thermal showcase PNG images using `wgpu` (works on Vulkan/Lavapipe, Metal, DX12)
@@ -869,7 +1059,7 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 32,
                 32,
                 16,
-                60,
+                crate::gpu_solver::sweeps_to_steady_state(16),
                 adapter_info.clone(),
             ) {
                 state.cae.gpu_bench_result = Some(bench);
@@ -903,22 +1093,22 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
                 current_version: kthermo_core::updater::CURRENT_VERSION.to_string(),
                 platform: plat,
                 latest: kthermo_core::updater::ReleaseInfo {
-                    tag_name: "v1.4.0".to_string(),
-                    version: kthermo_core::updater::SemVer::parse("1.4.0").unwrap(),
-                    name: "KThermo v1.4.0 (Preview)".to_string(),
-                    body: "## 주요 변경사항\n- 비전문가 가이드 워크플로: 작업 시작 홈 런처 · 3단계 CAD 열해석 마법사 · [?] 공학 용어 사전 · 안 A~D 비교 스냅샷\n- 평문 신호등 진단 카드 & 1페이지 핵심 요약 HTML/PDF 보고서 · 오프라인 한/영 자연어 설계 도우미\n- 실생활 4종 프리셋(충전기·LED·노트북·모터제어함) · 실내 면적(m²/평) 기반 HVAC 냉방 산정 · 자동저장 복원".to_string(),
-                    html_url: "https://github.com/MinaryHub/KThermo/releases/tag/v1.4.0".to_string(),
-                    published_at: "2026-12-21T00:00:00Z".to_string(),
+                    tag_name: "v1.5.0".to_string(),
+                    version: kthermo_core::updater::SemVer::parse("1.5.0").unwrap(),
+                    name: "KThermo v1.5.0 (Preview)".to_string(),
+                    body: "## 주요 변경사항\n- 형상 맞춤 격자와 다단계 솔버로 정확도와 속도 개선\n- 기준 상태방정식 기반 유체 물성과 사이클 해석\n- 업데이트 무결성 검증 강화".to_string(),
+                    html_url: "https://github.com/MinaryHub/KThermo/releases/tag/v1.5.0".to_string(),
+                    published_at: "2026-12-25T00:00:00Z".to_string(),
                     prerelease: false,
                     asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "kthermo-linux-x86_64.tar.gz".to_string(),
-                        download_url: "https://github.com/MinaryHub/KThermo/releases/download/v1.4.0/kthermo-linux-x86_64.tar.gz".to_string(),
+                        download_url: "https://github.com/MinaryHub/KThermo/releases/download/v1.5.0/kthermo-linux-x86_64.tar.gz".to_string(),
                         size: 36_800_000,
                         content_type: "application/gzip".to_string(),
                     }),
                     checksum_asset: Some(kthermo_core::updater::ReleaseAsset {
                         name: "SHA256SUMS.txt".to_string(),
-                        download_url: "https://github.com/MinaryHub/KThermo/releases/download/v1.4.0/SHA256SUMS.txt".to_string(),
+                        download_url: "https://github.com/MinaryHub/KThermo/releases/download/v1.5.0/SHA256SUMS.txt".to_string(),
                         size: 653,
                         content_type: "text/plain".to_string(),
                     }),
@@ -1107,11 +1297,9 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
             state.show_flux_arrows = true;
             state.show_cfd_arrows = false;
             state.mobile_touch_tool = crate::ui::MobileTouchTool::Probe;
-            state.picked_point = Some(crate::renderer3d::PickedSurfacePoint {
-                pos_m: [0.004, 0.008, 0.032],
-                temp_c: 1094.2,
-                flux_w_m2: 118_400.0,
-                stress_mpa: 242.5,
+            // The point at the centre of the picture
+            state.picked_point = state.solution_3d.as_ref().and_then(|sol| {
+                crate::renderer3d::pick_surface_point(&state.camera, 0.6, 0.5, 0.5, sol, None)
             });
         } else if m_idx == 1 {
             // Mobile CFD + Fresnel X-Ray + Heat Flux Streamlines on CPU Pin-Fin Heatsink
@@ -1269,4 +1457,16 @@ pub fn render_headless_showcase(out_dir: &Path) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawing_a_frame_does_not_request_the_next_one() {
+        assert!(!needs_redraw(&WindowEvent::RedrawRequested, true));
+        assert!(needs_redraw(&WindowEvent::Focused(true), true));
+        assert!(!needs_redraw(&WindowEvent::Focused(true), false));
+    }
 }

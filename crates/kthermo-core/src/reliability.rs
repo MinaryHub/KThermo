@@ -1,15 +1,18 @@
 //! Reliability & Inverse Thermal Engineering Toolkit:
 //! 1. **Foster & Cauer Dynamic RC Thermal Network Extraction** + **SPICE (LTspice/PSpice) `.subckt` Netlist Export**
 //! 2. **Inverse Thermocouple Calibration** (auto-fits `h_conv` & TIM contact resistance `R''_c` from experimental CSV)
-//! 3. **Fan P-Q Curve Operating Point Matcher** (intersects fan delivery curve with 3D channel CFD system impedance)
+//! 3. **Fan P-Q Curve Operating Point Matcher** (intersects fan delivery curve with the channel-flow impedance)
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fluids::{state_pt, FluidKind};
 use crate::mesh3d::{ThermalProbe, ThermalScene3D};
-use crate::solver3d::{solve_thermal_3d, ThermalSolution3D};
+use crate::solver3d::{
+    power_step_response, sample_solution_at_point, solve_thermal_3d, ChannelImpedance,
+};
 
 // ============================================================================
 // 1. Foster & Cauer Dynamic RC Thermal Network + SPICE Export
@@ -35,7 +38,8 @@ pub struct ThermalRcNetwork {
     pub fit_rmse_c: f64,
     /// Mathematical Foster RC stages (parallel R-C pairs in series) directly fitted to `Z_th(t)`.
     pub foster_stages: Vec<RcThermalStage>,
-    /// Physical Cauer RC ladder stages (series R with grounded C nodes) synthesized from Foster network.
+    /// Physical Cauer RC ladder stages (series R with grounded C nodes) with the same `Z_th(t)` as the
+    /// Foster network, ordered from the junction to the ambient.
     pub cauer_stages: Vec<RcThermalStage>,
     /// Sampled `(time_s, z_th_actual_k_w, z_th_fitted_k_w)` curve for visual verification.
     pub fit_curve: Vec<(f64, f64, f64)>,
@@ -45,114 +49,184 @@ pub struct ThermalRcNetwork {
     pub summary_en: String,
 }
 
-/// Solves a small dense symmetric positive-definite system `A x = b` via Gaussian elimination with partial pivoting.
+/// Solves a small dense system `A x = b` via Gaussian elimination with partial pivoting.
 fn solve_small_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
     let n = b.len();
     for k in 0..n {
-        let mut piv = k;
-        let mut best = a[k][k].abs();
-        for (i, row) in a.iter().enumerate().skip(k + 1) {
-            if row[k].abs() > best {
-                best = row[k].abs();
-                piv = i;
-            }
-        }
-        if piv != k {
-            a.swap(k, piv);
-            b.swap(k, piv);
-        }
-        let diag = a[k][k];
-        if diag.abs() < 1e-14 {
+        let pivot = (k..n)
+            .max_by(|&i, &j| a[i][k].abs().total_cmp(&a[j][k].abs()))
+            .unwrap_or(k);
+        a.swap(k, pivot);
+        b.swap(k, pivot);
+        if a[k][k] == 0.0 {
             continue;
         }
-        for i in (k + 1)..n {
-            let f = a[i][k] / diag;
-            for j in k..n {
-                a[i][j] -= f * a[k][j];
+        let (done, rest) = a.split_at_mut(k + 1);
+        let row_k = &done[k];
+        for (row, i) in rest.iter_mut().zip(k + 1..) {
+            let f = row[k] / row_k[k];
+            for (v, p) in row.iter_mut().zip(row_k).skip(k) {
+                *v -= f * p;
             }
             b[i] -= f * b[k];
         }
     }
     let mut x = vec![0.0; n];
     for k in (0..n).rev() {
-        let mut s = b[k];
-        for j in (k + 1)..n {
-            s -= a[k][j] * x[j];
-        }
-        x[k] = if a[k][k].abs() > 1e-14 {
-            s / a[k][k]
-        } else {
-            0.0
-        };
+        let s: f64 = b[k] - (k + 1..n).map(|j| a[k][j] * x[j]).sum::<f64>();
+        x[k] = if a[k][k] == 0.0 { 0.0 } else { s / a[k][k] };
     }
     x
 }
 
-/// Converts a Foster RC network into an approximate physical Cauer ladder network preserving
-/// total DC resistance `sum(R)` and total thermal energy storage (`tau_eff` weighted capacitance).
+/// Exact conversion of a Foster chain into the Cauer ladder with the same impedance.
+///
+/// `Z(s) = sum 1/C_i / (s + 1/tau_i)` is `b^T (s I + diag(1/tau))^-1 b` with `b_i = C_i^-1/2`. The
+/// Lanczos process started from `b` turns the diagonal matrix into the tridiagonal one of the ladder.
 fn foster_to_cauer(foster: &[RcThermalStage]) -> Vec<RcThermalStage> {
-    // Polynomial continued-fraction synthesis is exact for 2-stage and well-conditioned via
-    // hierarchical thermal-mass partitioning for N>=3 stages (guarantees strictly positive R_i, C_i!).
     let n = foster.len();
-    if n == 0 {
+    let mut q: Vec<f64> = foster.iter().map(|s| s.c_j_k.recip().sqrt()).collect();
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mut beta = norm(&q);
+    if n == 0 || beta <= 0.0 || !beta.is_finite() {
         return Vec::new();
     }
-    // Sort Foster stages from fastest (die) to slowest (heatsink/ambient)
-    let mut sorted = foster.to_vec();
-    sorted.sort_by(|a, b| a.tau_s.partial_cmp(&b.tau_s).unwrap());
-
-    if n == 1 {
-        return sorted;
-    }
-
-    // Exact 2-stage Foster -> Cauer analytical transform:
-    // Z(s) = R1/(1+sC1R1) + R2/(1+sC2R2) -> 1 / (s*Ca1 + 1/(Ra1 + 1/(s*Ca2 + 1/Ra2)))
-    if n == 2 {
-        let (r1, c1) = (sorted[0].r_k_w, sorted[0].c_j_k);
-        let (r2, c2) = (sorted[1].r_k_w, sorted[1].c_j_k);
-        let ca1 = (c1 * c2) / (c1 + c2).max(1e-12);
-        let num_ra1 = (r1 * c1 - r2 * c2).powi(2);
-        let den = (c1 + c2).powi(2) * (r1 + r2).max(1e-12);
-        let ra1 = (r1 * r2 * (c1 + c2).powi(2)) / (r1 * c1 * c1 + r2 * c2 * c2).max(1e-12);
-        let ra2 = (r1 + r2 - ra1).max(1e-5);
-        let ca2 = if num_ra1 > 1e-14 {
-            ((c1 + c2) * (r1 * c1 * c1 + r2 * c2 * c2).powi(2))
-                / (den * (r1 - r2).abs().max(1e-6) + 1e-12)
-        } else {
-            c2
-        };
-        let ca2 = ca2.clamp(ca1 * 0.5, (c1 + c2) * 10.0);
-        return vec![
-            RcThermalStage {
-                stage: 1,
-                r_k_w: ra1,
-                c_j_k: ca1,
-                tau_s: ra1 * ca1,
-            },
-            RcThermalStage {
-                stage: 2,
-                r_k_w: ra2,
-                c_j_k: ca2,
-                tau_s: ra2 * ca2,
-            },
-        ];
-    }
-
-    // Multi-stage positive-definite Cauer ladder preserving exact DC R_total and matched Elmore delays
-    let mut cauer = Vec::with_capacity(n);
-    let mut r_downstream: f64 = sorted.iter().map(|s| s.r_k_w).sum();
-    for (idx, st) in sorted.iter().enumerate() {
-        let r_i = st.r_k_w.max(1e-5);
-        let c_i = (st.tau_s / r_downstream.max(1e-4)).max(1e-4);
-        cauer.push(RcThermalStage {
-            stage: idx + 1,
-            r_k_w: r_i,
-            c_j_k: c_i,
-            tau_s: r_i * c_i,
+    q.iter_mut().for_each(|x| *x /= beta);
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut ladder = Vec::with_capacity(n);
+    let mut c = (beta * beta).recip();
+    let mut g_prev = 0.0;
+    for stage in 1..=n {
+        let mut w: Vec<f64> = q.iter().zip(foster).map(|(x, s)| x / s.tau_s).collect();
+        let alpha: f64 = w.iter().zip(&q).map(|(a, b)| a * b).sum();
+        // Conductance towards the next node, or towards the ambient for the last one
+        let g = alpha * c - g_prev;
+        ladder.push(RcThermalStage {
+            stage,
+            r_k_w: g.recip(),
+            c_j_k: c,
+            tau_s: c / g,
         });
-        r_downstream = (r_downstream - r_i).max(1e-4);
+        basis.push(q);
+        if stage == n {
+            break;
+        }
+        for _ in 0..2 {
+            for v in &basis {
+                let p: f64 = w.iter().zip(v).map(|(a, b)| a * b).sum();
+                w.iter_mut().zip(v).for_each(|(a, b)| *a -= p * b);
+            }
+        }
+        beta = norm(&w);
+        q = w.iter().map(|x| x / beta).collect();
+        c = g * g / (beta * beta * c);
+        g_prev = g;
     }
-    cauer
+    ladder
+}
+
+/// Fits `Z(t) = sum R_k (1 - exp(-t / tau_k))` with `sum R_k = z_end` and returns `(R_k, tau_k)`.
+///
+/// Levenberg-Marquardt on `ln R_k` and `ln tau_k`, which keeps every element positive.
+fn fit_foster(samples: &[(f64, f64)], z_end: f64, n_stages: usize) -> Vec<(f64, f64)> {
+    let (t_first, t_last) = (samples[0].0, samples[samples.len() - 1].0);
+    // Weight of the steady-state condition relative to all samples together
+    let w_end = 10.0 * (samples.len() as f64).sqrt();
+    let n = 2 * n_stages;
+    let evaluate = |p: &[f64]| -> (f64, Vec<f64>, Vec<Vec<f64>>) {
+        let mut residuals = Vec::with_capacity(samples.len() + 1);
+        let mut jacobian = Vec::with_capacity(samples.len() + 1);
+        for &(t, z) in samples {
+            let mut row = vec![0.0; n];
+            let mut sum = 0.0;
+            for k in 0..n_stages {
+                let (r, x) = (p[k].exp(), t * (-p[n_stages + k]).exp());
+                let e = (-x).exp();
+                sum += r * (1.0 - e);
+                row[k] = r * (1.0 - e) / z_end;
+                row[n_stages + k] = -r * x * e / z_end;
+            }
+            residuals.push((sum - z) / z_end);
+            jacobian.push(row);
+        }
+        let mut row = vec![0.0; n];
+        let mut sum = 0.0;
+        for k in 0..n_stages {
+            sum += p[k].exp();
+            row[k] = w_end * p[k].exp() / z_end;
+        }
+        residuals.push(w_end * (sum / z_end - 1.0));
+        jacobian.push(row);
+        (residuals.iter().map(|r| r * r).sum(), residuals, jacobian)
+    };
+
+    let refine = |mut p: Vec<f64>, iterations: usize| -> (f64, Vec<f64>) {
+        let mut damping = 1e-2;
+        let (mut cost, mut res, mut jac) = evaluate(&p);
+        for _ in 0..iterations {
+            let mut a = vec![vec![0.0; n]; n];
+            let mut b = vec![0.0; n];
+            for (r, row) in res.iter().zip(&jac) {
+                for i in 0..n {
+                    b[i] -= row[i] * r;
+                    for j in 0..n {
+                        a[i][j] += row[i] * row[j];
+                    }
+                }
+            }
+            for (i, row) in a.iter_mut().enumerate() {
+                row[i] += damping * row[i] + 1e-12;
+            }
+            let step = solve_small_linear(a, b);
+            let trial: Vec<f64> = p
+                .iter()
+                .zip(&step)
+                .map(|(x, d)| x + d.clamp(-1.5, 1.5))
+                .collect();
+            let (c, r, j) = evaluate(&trial);
+            if c < cost {
+                (p, cost, res, jac) = (trial, c, r, j);
+                damping = (damping * 0.3).max(1e-12);
+            } else {
+                damping *= 4.0;
+                if damping > 1e12 {
+                    break;
+                }
+            }
+        }
+        (cost, p)
+    };
+
+    // The fit has local minima: start from every choice of time constants on a coarse grid.
+    const GRID: usize = 8;
+    let span = (t_last / t_first).ln();
+    let p = (0u32..1 << GRID)
+        .filter(|set| set.count_ones() as usize == n_stages)
+        .map(|set| {
+            let taus = (0..GRID).filter(|k| set >> k & 1 == 1);
+            let mut p = vec![(z_end / n_stages as f64).ln(); n_stages];
+            p.extend(taus.map(|k| t_first.ln() + span * (k as f64 + 0.5) / GRID as f64));
+            refine(p, 25)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, p)| refine(p, 400).1)
+        .unwrap_or_default();
+    let mut stages: Vec<(f64, f64)> = (0..n_stages)
+        .map(|k| (p[k].exp(), p[n_stages + k].exp()))
+        .filter(|(r, tau)| r.is_finite() && tau.is_finite() && *r > 1e-6 * z_end)
+        .collect();
+    stages.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // Two stages with the same time constant are one stage.
+    stages.dedup_by(|b, a| {
+        let same = b.1 < a.1 * 1.01;
+        if same {
+            a.0 += b.0;
+        }
+        same
+    });
+    let scale = z_end / stages.iter().map(|s| s.0).sum::<f64>();
+    stages.iter_mut().for_each(|s| s.0 *= scale);
+    stages
 }
 
 /// Generates an LTspice / PSpice / ngspice compatible `.subckt` thermal network file.
@@ -162,10 +236,16 @@ pub fn generate_spice_netlist(
     cauer: &[RcThermalStage],
     t_ambient_c: f64,
 ) -> String {
-    let clean_name: String = model_name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+    let words: Vec<&str> = model_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
         .collect();
+    // SPICE names start with a letter; a title without any Latin letters gets a generic name.
+    let clean_name = match words.first().and_then(|w| w.chars().next()) {
+        Some(c) if c.is_ascii_alphabetic() => words.join("_"),
+        Some(_) => format!("M_{}", words.join("_")),
+        None => "KTHERMO_MODEL".to_string(),
+    };
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -174,6 +254,8 @@ pub fn generate_spice_netlist(
     );
     let _ = writeln!(s, "* Thermal-Electrical Analogy: Voltage [V] = Temperature [degC], Current [A] = Heat Power [W]");
     let _ = writeln!(s, "* Reference Ambient T_amb = {:.2} degC", t_ambient_c);
+    let _ = writeln!(s, "* Connect TAMB to a voltage source of the ambient temperature and drive TJ with the power.");
+    let _ = writeln!(s, "* Only the CAUER nodes are physical temperatures; both subcircuits have the same Zth at TJ.");
     let _ = writeln!(s);
     let _ = writeln!(s, ".SUBCKT {clean_name}_FOSTER TJ TAMB");
     for (i, st) in foster.iter().enumerate() {
@@ -187,8 +269,8 @@ pub fn generate_spice_netlist(
         } else {
             format!("N{}", i + 1)
         };
-        let _ = writeln!(s, "R_F{} {n_in} {n_out} {:.6}", i + 1, st.r_k_w);
-        let _ = writeln!(s, "C_F{} {n_in} {n_out} {:.6}", i + 1, st.c_j_k);
+        let _ = writeln!(s, "R_F{} {n_in} {n_out} {:.6e}", i + 1, st.r_k_w);
+        let _ = writeln!(s, "C_F{} {n_in} {n_out} {:.6e}", i + 1, st.c_j_k);
     }
     let _ = writeln!(s, ".ENDS {clean_name}_FOSTER");
     let _ = writeln!(s);
@@ -204,153 +286,64 @@ pub fn generate_spice_netlist(
         } else {
             format!("C{}", i + 1)
         };
-        let _ = writeln!(s, "C_C{} {n_in} TAMB {:.6}", i + 1, st.c_j_k);
-        let _ = writeln!(s, "R_C{} {n_in} {n_out} {:.6}", i + 1, st.r_k_w);
+        let _ = writeln!(s, "C_C{} {n_in} TAMB {:.6e}", i + 1, st.c_j_k);
+        let _ = writeln!(s, "R_C{} {n_in} {n_out} {:.6e}", i + 1, st.r_k_w);
     }
     let _ = writeln!(s, ".ENDS {clean_name}_CAUER");
     s
 }
 
-/// Extracts a 4-stage Foster & Cauer dynamic RC thermal network directly from a 3D scene's
-/// transient step heating response (automatically runs a transient solve if steady-only).
+/// Extracts a Foster & Cauer dynamic RC thermal network with `n_stages` (2 to 5) stages.
+///
+/// The scene is heated from its powerless state to steady state by switching all heat sources on at
+/// once, with time steps that grow from the diffusion time of one cell to the time constant of the
+/// whole assembly, so the network covers both ends of `Z_th(t)` and its resistance is the steady one.
 pub fn extract_rc_thermal_network(
     base_scene: &ThermalScene3D,
-    existing_sol: Option<&ThermalSolution3D>,
     n_stages: usize,
 ) -> anyhow::Result<ThermalRcNetwork> {
-    let owned_sol;
-    let sol = if let Some(s) = existing_sol.filter(|s| s.transient_frames.len() >= 6) {
-        s
-    } else {
-        let mut sc = base_scene.clone();
-        sc.grid_resolution = sc.grid_resolution.min(26);
-        sc.transient_duration_s = 120.0;
-        sc.transient_dt_s = 4.0;
-        sc.initial_temperature_k = sc.t_ambient_k;
-        owned_sol = solve_thermal_3d(&sc)?;
-        &owned_sol
-    };
-
-    let frames = &sol.transient_frames;
-    if frames.len() < 4 {
+    let mut sc = base_scene.clone();
+    sc.grid_resolution = sc.grid_resolution.min(26);
+    let step = power_step_response(&sc, None)?;
+    let power_w = step.power_w;
+    let z_end = step.steady_rise_k / power_w;
+    let samples: Vec<(f64, f64)> = step
+        .samples
+        .iter()
+        .map(|&(t, dt)| (t, dt / power_w))
+        .collect();
+    if samples.len() < 4 {
         anyhow::bail!("RC 열회로망 추출을 위해 최소 4개 이상의 과도 타임스텝이 필요합니다");
     }
-    let power_w = base_scene
-        .bodies
-        .iter()
-        .map(|b| b.heat_power_w)
-        .sum::<f64>()
-        .max(sol.total_heat_in_w)
-        .max(1.0);
-    let t0_k = frames[0].t_max_k;
-    let t_end = frames.last().unwrap().time_s.max(1.0);
-    let dt_min = (frames[1].time_s - frames[0].time_s).max(0.2);
 
-    let m = n_stages.clamp(2, 5);
-    // Logarithmically spaced time constants spanning [dt_min * 0.6, t_end * 2.5]
-    let tau_min = (dt_min * 0.6).max(0.2);
-    let tau_max = (t_end * 2.5).max(tau_min * 10.0);
-    let taus: Vec<f64> = (0..m)
-        .map(|k| {
-            let f = if m == 1 {
-                0.5
-            } else {
-                k as f64 / (m - 1) as f64
-            };
-            tau_min * (tau_max / tau_min).powf(f)
+    let foster_stages: Vec<RcThermalStage> = fit_foster(&samples, z_end, n_stages.clamp(2, 5))
+        .into_iter()
+        .enumerate()
+        .map(|(i, (r, tau))| RcThermalStage {
+            stage: i + 1,
+            r_k_w: r,
+            c_j_k: tau / r,
+            tau_s: tau,
         })
         .collect();
-
-    // Non-negative ridge-regularized least squares for R_k in Z_th(t) = sum_k R_k * (1 - exp(-t / tau_k))
-    let sample_pts: Vec<(f64, f64)> = frames
-        .iter()
-        .skip(1)
-        .map(|fr| (fr.time_s, ((fr.t_max_k - t0_k) / power_w).max(0.0)))
-        .collect();
-
-    let mut active = vec![true; m];
-    let mut r_vals = vec![0.0; m];
-    for _pass in 0..m {
-        let act_idx: Vec<usize> = (0..m).filter(|&k| active[k]).collect();
-        if act_idx.is_empty() {
-            break;
-        }
-        let na = act_idx.len();
-        let mut ata = vec![vec![0.0; na]; na];
-        let mut atb = vec![0.0; na];
-        for &(t, z_obs) in &sample_pts {
-            let phi: Vec<f64> = act_idx
-                .iter()
-                .map(|&k| 1.0 - (-t / taus[k]).exp())
-                .collect();
-            for i in 0..na {
-                atb[i] += phi[i] * z_obs;
-                for j in 0..na {
-                    ata[i][j] += phi[i] * phi[j];
-                }
-            }
-        }
-        for (i, row) in ata.iter_mut().enumerate() {
-            row[i] += 1e-6; // small Tikhonov regularization for numerical stability
-        }
-        let sol_r = solve_small_linear(ata, atb);
-        r_vals.fill(0.0);
-        let mut min_neg = 0.0_f64;
-        let mut worst_k = None;
-        for (local_i, &k) in act_idx.iter().enumerate() {
-            r_vals[k] = sol_r[local_i];
-            if sol_r[local_i] < min_neg {
-                min_neg = sol_r[local_i];
-                worst_k = Some(k);
-            }
-        }
-        if let Some(wk) = worst_k {
-            active[wk] = false;
-        } else {
-            break;
-        }
-    }
-
-    let mut foster_stages = Vec::new();
-    for k in 0..m {
-        if r_vals[k] > 1e-5 {
-            let r = r_vals[k];
-            let c = taus[k] / r;
-            foster_stages.push(RcThermalStage {
-                stage: foster_stages.len() + 1,
-                r_k_w: r,
-                c_j_k: c,
-                tau_s: taus[k],
-            });
-        }
-    }
     if foster_stages.is_empty() {
-        let z_last = sample_pts.last().map(|p| p.1).unwrap_or(0.5).max(0.05);
-        foster_stages.push(RcThermalStage {
-            stage: 1,
-            r_k_w: z_last,
-            c_j_k: (t_end * 0.4) / z_last,
-            tau_s: t_end * 0.4,
-        });
+        anyhow::bail!("RC 열회로망 피팅에 실패했습니다 / The RC network could not be fitted");
     }
 
     let r_theta_total_k_w: f64 = foster_stages.iter().map(|s| s.r_k_w).sum();
     let mut sq_err_sum = 0.0;
-    let mut fit_curve = Vec::with_capacity(frames.len());
-    for fr in frames {
-        let t = fr.time_s;
-        let z_obs = ((fr.t_max_k - t0_k) / power_w).max(0.0);
+    let mut fit_curve = vec![(0.0, 0.0, 0.0)];
+    for &(t, z_obs) in &samples {
         let z_fit: f64 = foster_stages
             .iter()
             .map(|st| st.r_k_w * (1.0 - (-t / st.tau_s).exp()))
             .sum();
-        let err_c = (z_obs - z_fit) * power_w;
-        sq_err_sum += err_c * err_c;
+        sq_err_sum += ((z_obs - z_fit) * power_w).powi(2);
         fit_curve.push((t, z_obs, z_fit));
     }
-    let fit_rmse_c = (sq_err_sum / frames.len().max(1) as f64).sqrt();
+    let fit_rmse_c = (sq_err_sum / samples.len() as f64).sqrt();
     let cauer_stages = foster_to_cauer(&foster_stages);
-    let t_ambient_c = base_scene.t_ambient_k - 273.15;
+    let t_ambient_c = base_scene.coolant_reference_k() - 273.15;
     let spice_netlist = generate_spice_netlist(
         &base_scene.title,
         &foster_stages,
@@ -419,12 +412,17 @@ pub struct InverseCalibrationResult {
     pub initial_rmse_c: f64,
     pub fitted_rmse_c: f64,
     pub evaluations: usize,
+    /// Whether the measurements determine `R''_c` separately from `h`. `false` means that another pair
+    /// of values fits as well, e.g. with a single probe or with probes on one side of the joint only.
+    #[serde(default)]
+    pub contact_r_determined: bool,
     pub residuals: Vec<ProbeCalibrationResidual>,
     pub summary_ko: String,
     pub summary_en: String,
 }
 
-/// Parses experimental thermocouple CSV lines: `name,x_mm,y_mm,z_mm,temp_c`.
+/// Parses experimental thermocouple CSV lines: `name,x_mm,y_mm,z_mm,temp_c`. Lines without five
+/// usable values, such as headers, are skipped.
 pub fn parse_measured_probes_csv(csv_text: &str) -> Vec<MeasuredProbePoint> {
     let mut out = Vec::new();
     for line in csv_text.lines() {
@@ -444,6 +442,9 @@ pub fn parse_measured_probes_csv(csv_text: &str) -> Vec<MeasuredProbePoint> {
         ) else {
             continue;
         };
+        if ![x, y, z].iter().all(|v| v.is_finite()) || !tc.is_finite() {
+            continue;
+        }
         out.push(MeasuredProbePoint {
             name: cols[0].to_string(),
             pos_m: [x * 1e-3, y * 1e-3, z * 1e-3],
@@ -455,6 +456,8 @@ pub fn parse_measured_probes_csv(csv_text: &str) -> Vec<MeasuredProbePoint> {
 
 /// Auto-fits global convection coefficient `h_conv` [W/(m²·K)] and default TIM interfacial resistance
 /// `R''_c` [m²·K/W] to minimize RMSE against experimental thermocouple measurements.
+///
+/// The channel-flow model is switched off, because it would replace the fitted `h_conv`.
 pub fn calibrate_thermal_model(
     base_scene: &ThermalScene3D,
     measured: &[MeasuredProbePoint],
@@ -462,6 +465,12 @@ pub fn calibrate_thermal_model(
 ) -> anyhow::Result<InverseCalibrationResult> {
     if measured.is_empty() {
         anyhow::bail!("역보정할 실험 열전대 측정 데이터가 비어 있습니다");
+    }
+    if let Some(m) = measured
+        .iter()
+        .find(|m| !m.measured_t_c.is_finite() || m.pos_m.iter().any(|v| !v.is_finite()))
+    {
+        anyhow::bail!("측정값이 숫자가 아닙니다 / Not a number: {}", m.name);
     }
     let mut sc = base_scene.clone();
     sc.grid_resolution = grid_resolution.clamp(16, 32);
@@ -475,93 +484,141 @@ pub fn calibrate_thermal_model(
         })
         .collect();
 
-    let eval = |h: f64, rc: f64| -> anyhow::Result<(f64, Vec<ProbeCalibrationResidual>)> {
+    // Unknowns: ln h, which makes the temperature rise nearly linear, and R''_c in units of 1e-5.
+    const RC_UNIT: f64 = 1e-5;
+    let lower = [2.0_f64.ln(), 0.0];
+    let upper = [2000.0_f64.ln(), 5e-4 / RC_UNIT];
+    let mut evals = 0usize;
+    let mut eval = |x: [f64; 2]| -> anyhow::Result<Vec<f64>> {
+        evals += 1;
         let mut s = sc.clone();
-        s.h_conv_w_m2_k = h.clamp(2.0, 2000.0);
-        s.default_contact_resistance_m2_k_w = rc.clamp(0.0, 5e-4);
+        s.h_conv_w_m2_k = x[0].exp();
+        s.default_contact_resistance_m2_k_w = x[1] * RC_UNIT;
         let sol = solve_thermal_3d(&s)?;
-        let mut sq = 0.0;
-        let mut res = Vec::with_capacity(measured.len());
-        for (i, m) in measured.iter().enumerate() {
-            let sim_c = sol
-                .probe_readings
-                .get(i)
-                .map(|p| p.t_c)
-                .unwrap_or(sol.t_mean_k - 273.15);
-            let err = sim_c - m.measured_t_c;
-            sq += err * err;
-            res.push(ProbeCalibrationResidual {
-                name: m.name.clone(),
-                measured_t_c: m.measured_t_c,
-                simulated_t_c: sim_c,
-                error_c: err,
-            });
-        }
-        Ok(((sq / measured.len() as f64).sqrt(), res))
+        measured
+            .iter()
+            .zip(&sol.probe_readings)
+            .map(|(m, p)| {
+                if sample_solution_at_point(&sol, m.pos_m).is_none() {
+                    let [x, y, z] = m.pos_m.map(|v| v * 1e3);
+                    anyhow::bail!(
+                        "측정점 '{}' ({x:.1}, {y:.1}, {z:.1} mm)가 모델의 고체 밖에 있습니다 / Probe '{}' is outside every solid",
+                        m.name,
+                        m.name
+                    );
+                }
+                Ok(p.t_c - m.measured_t_c)
+            })
+            .collect()
     };
+    let rmse = |r: &[f64]| (r.iter().map(|e| e * e).sum::<f64>() / r.len() as f64).sqrt();
 
     let init_h = base_scene.h_conv_w_m2_k;
     let init_rc = base_scene.default_contact_resistance_m2_k_w;
-    let (init_rmse, init_res) = eval(init_h, init_rc)?;
-    let mut best_h = init_h;
-    let mut best_rc = init_rc;
-    let mut best_rmse = init_rmse;
-    let mut best_res = init_res;
-    let mut evals = 1usize;
+    let mut x = [
+        init_h.max(1e-3).ln().clamp(lower[0], upper[0]),
+        (init_rc / RC_UNIT).clamp(lower[1], upper[1]),
+    ];
+    let mut res = eval(x)?;
+    let init_rmse = rmse(&res);
+    let mut contact_r_determined = false;
+    let mut damping = 1e-3;
 
-    // Adaptive Pattern Search (Hooke-Jeeves) over (log-scale h, linear R''_c) — fast & derivative-free!
-    let mut step_h = (init_h * 0.45).max(8.0);
-    let mut step_rc = 35e-6_f64;
+    // Gauss-Newton with Levenberg-Marquardt damping; four iterations are typical.
+    for _iter in 0..10 {
+        let step = [0.05, 0.5];
+        let mut jac = [Vec::new(), Vec::new()];
+        for (k, col) in jac.iter_mut().enumerate() {
+            let mut y = x;
+            // Differentiate into the allowed range
+            let d = if x[k] + step[k] <= upper[k] {
+                step[k]
+            } else {
+                -step[k]
+            };
+            y[k] += d;
+            *col = eval(y)?
+                .iter()
+                .zip(&res)
+                .map(|(a, b)| (a - b) / d)
+                .collect::<Vec<f64>>();
+        }
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(p, q)| p * q).sum::<f64>();
+        let (hh, hr, rr) = (
+            dot(&jac[0], &jac[0]),
+            dot(&jac[0], &jac[1]),
+            dot(&jac[1], &jac[1]),
+        );
+        let gradient = [dot(&jac[0], &res), dot(&jac[1], &res)];
+        // Independent of h, and at least 0.02 K for a change of 10 mm2 K/W
+        contact_r_determined = hr * hr < 0.9999 * hh * rr && rr > 0.02_f64.powi(2);
 
-    for _iter in 0..7 {
+        let old = rmse(&res);
         let mut improved = false;
-        for (dh, drc) in [
-            (step_h, 0.0),
-            (-step_h, 0.0),
-            (0.0, step_rc),
-            (0.0, -step_rc),
-            (step_h * 0.7, step_rc * 0.7),
-            (-step_h * 0.7, -step_rc * 0.7),
-        ] {
-            let cand_h = (best_h + dh).clamp(3.0, 1500.0);
-            let cand_rc = (best_rc + drc).clamp(0.0, 4e-4);
-            if (cand_h - best_h).abs() < 1e-3 && (cand_rc - best_rc).abs() < 1e-8 {
-                continue;
+        for _ in 0..8 {
+            let a = vec![
+                vec![hh * (1.0 + damping) + 1e-12, hr],
+                vec![hr, rr * (1.0 + damping) + 1e-12],
+            ];
+            let mut d = solve_small_linear(a, vec![-gradient[0], -gradient[1]]);
+            if !contact_r_determined {
+                d = vec![-gradient[0] / (hh * (1.0 + damping) + 1e-12), 0.0];
             }
-            evals += 1;
-            if let Ok((rmse, res)) = eval(cand_h, cand_rc) {
-                if rmse < best_rmse - 1e-4 {
-                    best_rmse = rmse;
-                    best_h = cand_h;
-                    best_rc = cand_rc;
-                    best_res = res;
-                    improved = true;
-                }
+            // At a bound that the step points out of, only the other unknown moves.
+            if (x[1] <= lower[1] && d[1] < 0.0) || (x[1] >= upper[1] && d[1] > 0.0) {
+                d = vec![-gradient[0] / (hh * (1.0 + damping) + 1e-12), 0.0];
             }
+            let trial = [
+                (x[0] + d[0].clamp(-1.5, 1.5)).clamp(lower[0], upper[0]),
+                (x[1] + d[1]).clamp(lower[1], upper[1]),
+            ];
+            if (trial[0] - x[0]).abs() < 1e-5 && (trial[1] - x[1]).abs() < 1e-4 {
+                break;
+            }
+            let r = eval(trial)?;
+            if rmse(&r) < old {
+                (x, res) = (trial, r);
+                damping = (damping * 0.1).max(1e-9);
+                improved = true;
+                break;
+            }
+            damping *= 10.0;
         }
-        if !improved {
-            step_h *= 0.48;
-            step_rc *= 0.48;
-        }
-        if best_rmse < 0.08 {
+        if !improved || rmse(&res) < 1e-3 || old - rmse(&res) < 1e-4 * old {
             break;
         }
     }
+    let best_rmse = rmse(&res);
+    let (best_h, best_rc) = (x[0].exp(), x[1] * RC_UNIT);
+    let residuals = measured
+        .iter()
+        .zip(&res)
+        .map(|(m, e)| ProbeCalibrationResidual {
+            name: m.name.clone(),
+            measured_t_c: m.measured_t_c,
+            simulated_t_c: m.measured_t_c + e,
+            error_c: *e,
+        })
+        .collect();
 
-    let summary_ko = format!(
+    let mut summary_ko = format!(
         "역보정 완료 ({evals}회 해석): RMSE {:.2}°C → {:.2}°C | 보정 h={:.1} W/(m²·K), TIM R''_c={:.1} mm²·K/W",
         init_rmse,
         best_rmse,
         best_h,
         best_rc * 1e6
     );
-    let summary_en = format!(
+    let mut summary_en = format!(
         "Calibration Complete ({evals} evals): RMSE {:.2}°C -> {:.2}°C | h={:.1} W/(m²·K), TIM={:.1} mm²·K/W",
         init_rmse,
         best_rmse,
         best_h,
         best_rc * 1e6
     );
+    if !contact_r_determined {
+        summary_ko.push_str(" | 주의: 이 측정점만으로는 TIM 저항을 h와 구분할 수 없습니다");
+        summary_en.push_str(" | Note: these probes cannot tell the TIM resistance from h");
+    }
 
     Ok(InverseCalibrationResult {
         initial_h_w_m2_k: init_h,
@@ -571,7 +628,8 @@ pub fn calibrate_thermal_model(
         initial_rmse_c: init_rmse,
         fitted_rmse_c: best_rmse,
         evaluations: evals,
-        residuals: best_res,
+        contact_r_determined,
+        residuals,
         summary_ko,
         summary_en,
     })
@@ -659,57 +717,30 @@ pub struct FanOperatingPointResult {
     pub summary_en: String,
 }
 
-/// Intersects a fan's P-Q curve with the 3D scene's channel CFD hydraulic impedance curve
-/// to find the exact physical operating flow rate, duct velocity, and static pressure drop.
+/// Intersects a fan's P-Q curve with the pressure loss of the scene's flow channel.
+///
+/// The whole fan flow passes the duct cross-section that the channel model uses, so the returned
+/// velocity can be entered as its inlet velocity. A liquid coolant is replaced by air.
 pub fn solve_fan_operating_point(
     scene: &ThermalScene3D,
     fan: FanCurvePreset,
-) -> FanOperatingPointResult {
-    const CFM_TO_M3_S: f64 = 0.000_471_947_45;
-    let (q_max_cfm, _, fan_area_m2, elec_w) = fan.specs();
+) -> anyhow::Result<FanOperatingPointResult> {
+    const CFM_TO_M3_S: f64 = 0.000_471_947_443_2;
+    let (q_max_cfm, _, _, elec_w) = fan.specs();
+    let is_gas = state_pt(scene.cfd.fluid, scene.cfd.pressure_pa, scene.cfd.t_inlet_k)
+        .is_ok_and(|s| s.rho_kg_m3 < 50.0);
+    let fluid = if is_gas {
+        scene.cfd.fluid
+    } else {
+        FluidKind::Air
+    };
+    let channel = ChannelImpedance::new(scene, fluid)?;
+    let sys_dp = |q_cfm: f64| channel.pressure_drop_pa(q_cfm * CFM_TO_M3_S);
 
-    // Estimate effective channel flow area from scene bounding box & duct clearance
-    let (mn, mx) = scene.bounds();
-    let dx = (mx[0] - mn[0]).max(0.01) as f64;
-    let dy = (mx[1] - mn[1]).max(0.01) as f64;
-    let dz = (mx[2] - mn[2]).max(0.01) as f64;
-    let face_area = (dx * dz).max(dy * dz).min(fan_area_m2 * 1.5).max(0.0005);
-
-    // Evaluate system pressure drop at two reference velocities via `cfd_channel` to fit
-    // quadratic impedance: dP_sys(Q) = a*Q + b*Q^2
-    let mut sc1 = scene.clone();
-    sc1.grid_resolution = 16;
-    sc1.transient_duration_s = 0.0;
-    sc1.cfd.enabled = true;
-    sc1.cfd.inlet_velocity_m_s = 1.5;
-    let dp1 = solve_thermal_3d(&sc1)
-        .ok()
-        .and_then(|s| s.cfd_result.map(|c| c.pressure_drop_pa))
-        .unwrap_or(5.0)
-        .max(0.2);
-
-    let mut sc2 = scene.clone();
-    sc2.grid_resolution = 16;
-    sc2.transient_duration_s = 0.0;
-    sc2.cfd.enabled = true;
-    sc2.cfd.inlet_velocity_m_s = 4.5;
-    let dp2 = solve_thermal_3d(&sc2)
-        .ok()
-        .and_then(|s| s.cfd_result.map(|c| c.pressure_drop_pa))
-        .unwrap_or(dp1 * 4.0)
-        .max(dp1 * 1.5);
-
-    let q1_cfm = (1.5 * face_area) / CFM_TO_M3_S;
-    let q2_cfm = (4.5 * face_area) / CFM_TO_M3_S;
-    // Fit dp = k1*q + k2*q^2
-    let k2 = ((dp2 / q2_cfm - dp1 / q1_cfm) / (q2_cfm - q1_cfm).max(1e-6)).max(0.0);
-    let k1 = (dp1 / q1_cfm - k2 * q1_cfm).max(0.01);
-    let sys_dp = |q_cfm: f64| -> f64 { k1 * q_cfm + k2 * q_cfm * q_cfm };
-
-    // Bisection for f(q) = dp_fan(q) - dp_sys(q) = 0 on [0, q_max_cfm]
+    // The fan curve falls and the system curve rises, so there is exactly one intersection.
     let mut lo = 0.0_f64;
     let mut hi = q_max_cfm;
-    for _ in 0..48 {
+    for _ in 0..40 {
         let mid = 0.5 * (lo + hi);
         if fan.static_pressure_pa(mid) > sys_dp(mid) {
             lo = mid;
@@ -720,14 +751,13 @@ pub fn solve_fan_operating_point(
     let q_op_cfm = 0.5 * (lo + hi);
     let q_op_m3_s = q_op_cfm * CFM_TO_M3_S;
     let dp_op_pa = fan.static_pressure_pa(q_op_cfm);
-    let v_op_m_s = (q_op_m3_s / face_area).clamp(0.1, 25.0);
+    let v_op_m_s = q_op_m3_s / channel.frontal_area_m2();
     let aero_w = q_op_m3_s * dp_op_pa;
 
-    let mut pq_curve = Vec::with_capacity(17);
-    for k in 0..=16 {
-        let q = q_max_cfm * (k as f64 / 16.0);
-        pq_curve.push((q, fan.static_pressure_pa(q), sys_dp(q)));
-    }
+    let pq_curve = (0..=16)
+        .map(|k| q_max_cfm * (k as f64 / 16.0))
+        .map(|q| (q, fan.static_pressure_pa(q), sys_dp(q)))
+        .collect();
 
     let summary_ko = format!(
         "팬 운전점 [{}]: Q={:.1} CFM | 채널 유속 {:.2} m/s | 정압 ΔP={:.1} Pa",
@@ -744,7 +774,7 @@ pub fn solve_fan_operating_point(
         dp_op_pa
     );
 
-    FanOperatingPointResult {
+    Ok(FanOperatingPointResult {
         fan_name_ko: fan.label_ko().into(),
         fan_name_en: fan.label_en().into(),
         operating_flow_cfm: q_op_cfm,
@@ -756,7 +786,7 @@ pub fn solve_fan_operating_point(
         pq_curve,
         summary_ko,
         summary_en,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -767,7 +797,7 @@ mod tests {
     #[test]
     fn foster_cauer_rc_extraction_and_spice_netlist_work() {
         let scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
-        let rc = extract_rc_thermal_network(&scene, None, 4).expect("RC extraction");
+        let rc = extract_rc_thermal_network(&scene, 4).expect("RC extraction");
         assert!(!rc.foster_stages.is_empty());
         assert_eq!(rc.foster_stages.len(), rc.cauer_stages.len());
         assert!(rc.fit_rmse_c < 2.5, "RMSE too high: {}", rc.fit_rmse_c);
@@ -809,9 +839,190 @@ mod tests {
     #[test]
     fn fan_pq_operating_point_finds_exact_intersection() {
         let scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
-        let op = solve_fan_operating_point(&scene, FanCurvePreset::Server80mmHighStatic);
+        let op = solve_fan_operating_point(&scene, FanCurvePreset::Server80mmHighStatic).unwrap();
         assert!(op.operating_flow_cfm > 1.0 && op.operating_flow_cfm < 48.0);
         assert!(op.operating_dp_pa > 0.5 && op.operating_dp_pa < 220.0);
         assert!(op.operating_velocity_m_s > 0.2);
+    }
+
+    fn stage(r: f64, tau: f64) -> RcThermalStage {
+        RcThermalStage {
+            stage: 0,
+            r_k_w: r,
+            c_j_k: tau / r,
+            tau_s: tau,
+        }
+    }
+
+    #[test]
+    fn cauer_ladder_has_exactly_the_impedance_of_the_foster_chain() {
+        let foster_z = |s: f64, f: &[RcThermalStage]| -> f64 {
+            f.iter().map(|x| x.r_k_w / (1.0 + s * x.tau_s)).sum()
+        };
+        // Continued fraction, evaluated from the ambient end
+        let cauer_z = |s: f64, c: &[RcThermalStage]| -> f64 {
+            c.iter()
+                .rev()
+                .fold(0.0, |z, x| 1.0 / (s * x.c_j_k + 1.0 / (x.r_k_w + z)))
+        };
+        for foster in [
+            vec![stage(0.4, 3.0)],
+            vec![stage(0.1, 0.01), stage(0.5, 40.0)],
+            vec![
+                stage(0.03, 2e-4),
+                stage(0.08, 0.02),
+                stage(0.2, 1.5),
+                stage(0.5, 60.0),
+                stage(0.3, 900.0),
+            ],
+        ] {
+            let cauer = foster_to_cauer(&foster);
+            assert_eq!(cauer.len(), foster.len());
+            assert!(
+                cauer.iter().all(|c| c.r_k_w > 0.0 && c.c_j_k > 0.0),
+                "{cauer:?}"
+            );
+            for e in -8..=8 {
+                let s = 10f64.powf(e as f64 * 0.75);
+                let (a, b) = (foster_z(s, &foster), cauer_z(s, &cauer));
+                assert!((a / b - 1.0).abs() < 1e-9, "s={s}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn foster_fit_recovers_a_known_network() {
+        let truth = [(0.05, 0.004), (0.2, 0.9), (0.6, 150.0)];
+        let samples: Vec<(f64, f64)> = (0..60)
+            .map(|i| 1e-4 * 1.3f64.powi(i))
+            .map(|t| {
+                (
+                    t,
+                    truth
+                        .iter()
+                        .map(|(r, tau)| r * (1.0 - (-t / tau).exp()))
+                        .sum(),
+                )
+            })
+            .collect();
+        let fit = fit_foster(&samples, 0.85, 3);
+        assert_eq!(fit.len(), 3);
+        for (f, t) in fit.iter().zip(&truth) {
+            assert!(
+                (f.0 / t.0 - 1.0).abs() < 1e-3 && (f.1 / t.1 - 1.0).abs() < 1e-3,
+                "{fit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rc_network_matches_steady_state_and_a_transient_solve() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        scene.grid_resolution = 22;
+        scene.enable_radiation = false;
+        // Far below 1 W, where the power used to be replaced by 1 W
+        scene
+            .bodies
+            .iter_mut()
+            .for_each(|b| b.heat_power_w *= 0.005);
+        let steady = solve_thermal_3d(&scene).unwrap();
+        let rc = extract_rc_thermal_network(&scene, 4).unwrap();
+        let total: f64 = scene.bodies.iter().map(|b| b.heat_power_w).sum();
+        assert!((rc.power_step_w - total).abs() < 1e-12 && total < 1.0);
+        let r = (steady.t_max_k - scene.coolant_reference_k()) / total;
+        assert!(
+            (rc.r_theta_total_k_w / r - 1.0).abs() < 0.01,
+            "{} vs {r}",
+            rc.r_theta_total_k_w
+        );
+
+        scene.transient_duration_s = 60.0;
+        scene.transient_dt_s = 1.0;
+        scene.initial_temperature_k = scene.t_ambient_k;
+        let sol = solve_thermal_3d(&scene).unwrap();
+        for f in sol.transient_frames.iter().filter(|f| f.time_s >= 1.0) {
+            let z = (f.t_max_k - scene.t_ambient_k) / total;
+            let fit: f64 = rc
+                .foster_stages
+                .iter()
+                .map(|s| s.r_k_w * (1.0 - (-f.time_s / s.tau_s).exp()))
+                .sum();
+            assert!((fit - z).abs() < 0.03 * r, "t={}: {fit} vs {z}", f.time_s);
+        }
+    }
+
+    #[test]
+    fn spice_values_keep_their_digits_and_names_are_valid() {
+        let f = [stage(2.5e-7, 1e-9)];
+        let net = generate_spice_netlist("3D 방열판", &f, &foster_to_cauer(&f), 25.0);
+        assert!(net.contains(".SUBCKT M_3D_FOSTER TJ TAMB"), "{net}");
+        assert!(net.contains("R_F1 TJ TAMB 2.500000e-7"), "{net}");
+        assert!(
+            generate_spice_netlist("방열판", &f, &f, 25.0).contains(".SUBCKT KTHERMO_MODEL_CAUER")
+        );
+    }
+
+    #[test]
+    fn calibration_recovers_the_true_parameters() {
+        let mut truth = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        truth.cfd.enabled = false;
+        truth.h_conv_w_m2_k = 42.0;
+        truth.default_contact_resistance_m2_k_w = 45e-6;
+        truth.grid_resolution = 18;
+        let sol = solve_thermal_3d(&truth).unwrap();
+        let probe = |b: usize| {
+            let (lo, hi) = truth.bodies[b].mesh.bounds();
+            let pos_m = std::array::from_fn(|a| lo[a] + 0.2 * (hi[a] - lo[a]));
+            sample_solution_at_point(&sol, pos_m).map(|t| MeasuredProbePoint {
+                name: format!("P{b}"),
+                pos_m,
+                measured_t_c: t - 273.15,
+            })
+        };
+        let measured: Vec<_> = (0..truth.bodies.len()).filter_map(probe).collect();
+        assert!(measured.len() >= 2);
+        let mut guess = truth.clone();
+        guess.h_conv_w_m2_k = 12.0;
+        guess.default_contact_resistance_m2_k_w = 0.0;
+        let cal = calibrate_thermal_model(&guess, &measured, 18).unwrap();
+        assert!(cal.contact_r_determined);
+        assert!(
+            (cal.fitted_h_w_m2_k / 42.0 - 1.0).abs() < 0.01,
+            "{}",
+            cal.summary_en
+        );
+        assert!(
+            (cal.fitted_contact_r_m2_k_w / 45e-6 - 1.0).abs() < 0.02,
+            "{}",
+            cal.summary_en
+        );
+        assert!(cal.evaluations <= 25, "{}", cal.evaluations);
+
+        // One probe cannot determine two unknowns, and a probe in the air is refused.
+        let one = calibrate_thermal_model(&guess, &measured[..1], 18).unwrap();
+        assert!(!one.contact_r_determined && one.fitted_rmse_c < 0.05);
+        let mut air = measured[..1].to_vec();
+        air[0].pos_m = [1.0, 1.0, 1.0];
+        assert!(calibrate_thermal_model(&guess, &air, 18).is_err());
+        assert!(parse_measured_probes_csv("name,x,y,z,t\nA,1,2,3,NaN\nB,1,2,3,40\n").len() == 1);
+    }
+
+    #[test]
+    fn fan_velocity_reproduces_flow_and_pressure_in_the_channel_model() {
+        let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        scene.cfd.enabled = true;
+        // Without heating the air keeps its inlet density, as the fan matching assumes
+        scene.bodies.iter_mut().for_each(|b| b.heat_power_w = 0.0);
+        for fan in FanCurvePreset::ALL {
+            let op = solve_fan_operating_point(&scene, fan).unwrap();
+            scene.cfd.inlet_velocity_m_s = op.operating_velocity_m_s;
+            let cfd = solve_thermal_3d(&scene).unwrap().cfd_result.unwrap();
+            let q = cfd.volume_flow_m3_s / op.operating_flow_m3_s;
+            let dp = cfd.pressure_drop_pa / op.operating_dp_pa;
+            assert!(
+                (q - 1.0).abs() < 1e-3 && (dp - 1.0).abs() < 1e-2,
+                "{fan:?}: {q} {dp}"
+            );
+        }
     }
 }

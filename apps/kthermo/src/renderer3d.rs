@@ -126,6 +126,8 @@ pub struct OrbitCamera {
     pub pitch: f32,
     pub distance: f32,
     pub fov_y_rad: f32,
+    /// Distance that shows the whole model; zoom limits and clip planes scale with it.
+    pub fit_distance: f32,
 }
 
 impl Default for OrbitCamera {
@@ -136,6 +138,7 @@ impl Default for OrbitCamera {
             pitch: 0.52,
             distance: 0.19,
             fov_y_rad: 42.0_f32.to_radians(),
+            fit_distance: 0.19,
         }
     }
 }
@@ -153,8 +156,23 @@ impl OrbitCamera {
         let mn = Vec3::from_array(min_b);
         let mx = Vec3::from_array(max_b);
         self.target = 0.5 * (mn + mx);
-        let radius = (0.5 * (mx - mn)).length().max(0.01);
-        self.distance = radius * 2.55;
+        let radius = (0.5 * (mx - mn)).length();
+        let radius = if radius.is_finite() {
+            radius.max(1e-5)
+        } else {
+            0.05
+        };
+        // Slightly more than radius / sin(fov / 2): the whole bounding sphere is visible.
+        self.fit_distance = radius * 2.85;
+        self.distance = self.fit_distance;
+    }
+
+    /// Multiplies the distance by `factor`, within limits that suit the size of the model.
+    pub fn zoom(&mut self, factor: f32) {
+        if factor.is_finite() && factor > 0.0 {
+            self.distance =
+                (self.distance * factor).clamp(0.05 * self.fit_distance, 20.0 * self.fit_distance);
+        }
     }
 
     pub fn set_preset(&mut self, preset: CameraViewPreset) {
@@ -190,9 +208,12 @@ impl OrbitCamera {
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let eye = self.eye();
         let view = Mat4::look_at_rh(eye, self.target, Vec3::Z);
-        let near = (self.distance * 0.01).max(0.0005);
-        let far = (self.distance * 25.0).max(5.0);
-        let proj = Mat4::perspective_rh(self.fov_y_rad, aspect.max(0.1), near, far);
+        let near = self.distance * 0.01;
+        let far = (self.distance * 25.0).max(self.fit_distance * 6.0);
+        // The field of view applies to the shorter side, or a portrait phone would crop the model.
+        let aspect = aspect.max(0.1);
+        let half = (0.5 * self.fov_y_rad).tan() / aspect.min(1.0);
+        let proj = Mat4::perspective_rh(2.0 * half.atan(), aspect, near, far);
         proj * view
     }
 
@@ -213,7 +234,7 @@ impl OrbitCamera {
     pub fn project_to_screen(&self, aspect: f32, world_pos: [f32; 3]) -> Option<(f32, f32)> {
         let clip =
             self.view_proj(aspect) * Vec4::new(world_pos[0], world_pos[1], world_pos[2], 1.0);
-        if clip.w <= 1e-5 {
+        if clip.w <= 1e-9 {
             return None;
         }
         let ndc = clip.truncate() / clip.w;
@@ -255,6 +276,33 @@ pub fn pick_surface_point(
     )
 }
 
+/// Möller–Trumbore intersection returning `(t, u, v)`.
+///
+/// Computed in `f64` and with a tolerance relative to the triangle: the determinant scales with
+/// the triangle's area, so a fixed cutoff would make the sub-0.1 mm facets of small parts
+/// (areas of 1e-10 m²) impossible to pick.
+fn ray_triangle(ray_o: Vec3, ray_d: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<(f32, f32, f32)> {
+    let (o, d, v0) = (ray_o.as_dvec3(), ray_d.as_dvec3(), v0.as_dvec3());
+    let e1 = v1.as_dvec3() - v0;
+    let e2 = v2.as_dvec3() - v0;
+    let pvec = d.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() <= 1e-9 * e1.length() * e2.length() {
+        return None;
+    }
+    let tvec = o - v0;
+    let u = tvec.dot(pvec) / det;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = d.dot(qvec) / det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    Some(((e2.dot(qvec) / det) as f32, u as f32, v as f32))
+}
+
 /// Clip-plane-aware and display-mesh-aware Möller–Trumbore 3D surface ray-picking.
 #[allow(clippy::too_many_arguments)]
 pub fn pick_surface_point_ex(
@@ -285,6 +333,7 @@ pub fn pick_surface_point_ex(
         }
     };
 
+    let min_t = 1e-6 * camera.distance;
     let mut best_t = f32::INFINITY;
     let mut best_hit: Option<PickedSurfacePoint> = None;
 
@@ -299,26 +348,10 @@ pub fn pick_surface_point_ex(
         let v0 = Vec3::from_array(p0);
         let v1 = Vec3::from_array(p1);
         let v2 = Vec3::from_array(p2);
-        let e1 = v1 - v0;
-        let e2 = v2 - v0;
-        let pvec = ray_d.cross(e2);
-        let det = e1.dot(pvec);
-        if det.abs() < 1e-10 {
+        let Some((t, u, v)) = ray_triangle(ray_o, ray_d, v0, v1, v2) else {
             continue;
-        }
-        let inv_det = 1.0 / det;
-        let tvec = ray_o - v0;
-        let u = tvec.dot(pvec) * inv_det;
-        if !(0.0..=1.0).contains(&u) {
-            continue;
-        }
-        let qvec = tvec.cross(e1);
-        let v = ray_d.dot(qvec) * inv_det;
-        if v < 0.0 || u + v > 1.0 {
-            continue;
-        }
-        let t = e2.dot(qvec) * inv_det;
-        if t > 1e-5 && t < best_t {
+        };
+        if t > min_t && t < best_t {
             let w0 = 1.0 - u - v;
             let hit_pos = v0 * w0 + v1 * u + v2 * v;
             if clip_test(hit_pos) {
@@ -385,6 +418,7 @@ pub fn pick_body_face_ex(
         }
     };
 
+    let min_t = 1e-6 * camera.distance;
     let mut best_t = f32::INFINITY;
     let mut best: Option<PickedBodyFace> = None;
 
@@ -404,32 +438,16 @@ pub fn pick_body_face_ex(
             let v0 = Vec3::from_array(p0);
             let v1 = Vec3::from_array(p1);
             let v2 = Vec3::from_array(p2);
-            let e1 = v1 - v0;
-            let e2 = v2 - v0;
-            let pvec = ray_d.cross(e2);
-            let det = e1.dot(pvec);
-            if det.abs() < 1e-10 {
+            let Some((t, _, _)) = ray_triangle(ray_o, ray_d, v0, v1, v2) else {
                 continue;
-            }
-            let inv_det = 1.0 / det;
-            let tvec = ray_o - v0;
-            let u = tvec.dot(pvec) * inv_det;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let qvec = tvec.cross(e1);
-            let v = ray_d.dot(qvec) * inv_det;
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-            let t = e2.dot(qvec) * inv_det;
-            if t > 1e-5 && t < best_t {
+            };
+            if t > min_t && t < best_t {
                 let hit_pos = ray_o + ray_d * t;
                 if clip_test(hit_pos) {
                     continue;
                 }
                 best_t = t;
-                let n = e1.cross(e2).normalize_or_zero();
+                let n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
                 let (ax, ay, az) = (n.x.abs(), n.y.abs(), n.z.abs());
                 let face_side = if ax >= ay && ax >= az {
                     if n.x >= 0.0 {
@@ -532,7 +550,10 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         let scaled = in.scalar_norm * bands;
         let dist = abs(fract(scaled + 0.5) - 0.5);
         let fw = max(fwidth(scaled), 0.002);
-        let line_alpha = 1.0 - smoothstep(0.0, fw * 1.35, dist);
+        // No line at the ends of the scale: whole surfaces lie there when values are clamped to
+        // the range, and would be painted over.
+        let inside = step(0.5, scaled) * step(scaled, bands - 0.5);
+        let line_alpha = inside * (1.0 - smoothstep(0.0, fw * 1.35, dist));
         lit = mix(lit, lit * 0.16 + vec3<f32>(0.02), line_alpha * 0.72);
     }
 
@@ -746,12 +767,14 @@ pub struct ThermalRenderer3D {
     flow_ghost_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
     particle_ghost_pipeline: wgpu::RenderPipeline,
-    bind_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     vertex_buf: Option<wgpu::Buffer>,
     index_buf: Option<wgpu::Buffer>,
     index_count: u32,
+    vertex_count: usize,
+    /// The last mesh exceeded the device's buffer limit and is not drawn.
+    pub mesh_too_large: bool,
     wireframe_line_buf: Option<wgpu::Buffer>,
     wireframe_line_count: u32,
     grid_line_buf: Option<wgpu::Buffer>,
@@ -782,6 +805,92 @@ pub struct OffscreenViewport {
     pub egui_tex_id: Option<egui::TextureId>,
     pub width: u32,
     pub height: u32,
+}
+
+/// `scalar_norm` half way between two of the 14 isotherm bands, so that surfaces of a single
+/// colour are not painted over by a contour line.
+const NO_ISOTHERM_NORM: f32 = 7.5 / 14.0;
+
+/// Vertex buffer for `data`; `None` when empty or larger than the device allows.
+fn vertex_buffer<T: bytemuck::NoUninit>(
+    device: &wgpu::Device,
+    label: &str,
+    data: &[T],
+    extra: wgpu::BufferUsages,
+) -> Option<wgpu::Buffer> {
+    let contents: &[u8] = bytemuck::cast_slice(data);
+    let fits = contents.len() as u64 <= device.limits().max_buffer_size;
+    (fits && !contents.is_empty()).then(|| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage: wgpu::BufferUsages::VERTEX | extra,
+        })
+    })
+}
+
+fn index_buffer(device: &wgpu::Device, label: &str, data: &[u32]) -> Option<wgpu::Buffer> {
+    let contents: &[u8] = bytemuck::cast_slice(data);
+    let fits = contents.len() as u64 <= device.limits().max_buffer_size;
+    (fits && !contents.is_empty()).then(|| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage: wgpu::BufferUsages::INDEX,
+        })
+    })
+}
+
+/// Mean temperature of the solid cells that meet at a vertex of the topology mesh, whose
+/// vertices are the corners of the optimiser's cells.
+fn topology_temperature_c(
+    topo: &kthermo_core::topology_opt::TopologyOptResult,
+    pos: [f32; 3],
+) -> f32 {
+    let dims = topo.dims;
+    let origin = [
+        -0.5 * topo.domain_size_m[0],
+        -0.5 * topo.domain_size_m[1],
+        0.0,
+    ];
+    let corner: [i64; 3] = std::array::from_fn(|a| {
+        let cell = topo.domain_size_m[a] / dims[a] as f32;
+        ((pos[a] - origin[a]) / cell).round() as i64
+    });
+    let (mut sum, mut weight) = (0.0_f32, 0.0_f32);
+    for k in 0..8i64 {
+        let c = [
+            corner[0] - (k & 1),
+            corner[1] - ((k >> 1) & 1),
+            corner[2] - ((k >> 2) & 1),
+        ];
+        if (0..3).any(|a| c[a] < 0 || c[a] >= dims[a] as i64) {
+            continue;
+        }
+        let i = c[0] as usize + c[1] as usize * dims[0] + c[2] as usize * dims[0] * dims[1];
+        if let (Some(&t), Some(&rho)) = (topo.temps_c.get(i), topo.densities.get(i)) {
+            let w = if rho >= 0.45 { 1.0 } else { 1e-3 };
+            sum += w * t;
+            weight += w;
+        }
+    }
+    if weight > 0.0 {
+        sum / weight
+    } else {
+        topo.t_max_c as f32
+    }
+}
+
+/// Texture size for a viewport of `width`×`height` pixels: the same aspect ratio, because the
+/// camera projection and mouse picking both assume it, but never above the device limit.
+fn viewport_size(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let (w, h) = (width.max(64), height.max(64));
+    let longest = w.max(h);
+    if longest <= max_dim {
+        return (w, h);
+    }
+    let fit = |v: u32| ((v as u64 * max_dim as u64) / longest as u64).max(1) as u32;
+    (fit(w), fit(h))
 }
 
 impl OffscreenViewport {
@@ -854,8 +963,7 @@ impl OffscreenViewport {
         width: u32,
         height: u32,
     ) {
-        let round = |v: u32| v.max(64).div_ceil(32) * 32;
-        let (rw, rh) = (round(width), round(height));
+        let (rw, rh) = viewport_size(width, height, device.limits().max_texture_dimension_2d);
         if rw == self.width && rh == self.height {
             return;
         }
@@ -1338,7 +1446,6 @@ impl ThermalRenderer3D {
             mapped_at_creation: false,
         });
 
-        let _ = &bind_layout;
         Self {
             mesh_pipeline,
             xray_mesh_pipeline,
@@ -1347,12 +1454,13 @@ impl ThermalRenderer3D {
             flow_ghost_pipeline,
             particle_pipeline,
             particle_ghost_pipeline,
-            bind_layout,
             uniform_buf,
             bind_group,
             vertex_buf: None,
             index_buf: None,
             index_count: 0,
+            vertex_count: 0,
+            mesh_too_large: false,
             wireframe_line_buf: None,
             wireframe_line_count: 0,
             grid_line_buf: None,
@@ -1419,10 +1527,63 @@ impl ThermalRenderer3D {
         transient_frame: Option<usize>,
         manual_range: Option<(f32, f32)>,
     ) {
-        let _ = &self.bind_layout;
         let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
         self.scene_bounds = (sol.grid_min, sol.grid_max);
+        let verts = self.colored_vertices(
+            sol,
+            mesh,
+            colormap,
+            field_mode,
+            transient_frame,
+            manual_range,
+        );
+        self.set_surface(device, mesh, &verts);
+        self.set_floor_grid(device);
+        let style = self.flow_style;
+        self.rebuild_flow_geometry(device, sol, style);
+    }
 
+    /// Updates only the surface colours of the mesh uploaded last (transient playback, colour map
+    /// and range changes). Returns `false` when the geometry differs and needs a full upload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recolor_solution(
+        &mut self,
+        queue: &wgpu::Queue,
+        sol: &ThermalSolution3D,
+        override_mesh: Option<&kthermo_core::mesh3d::TriMesh>,
+        colormap: ColormapKind,
+        field_mode: FieldMode3D,
+        transient_frame: Option<usize>,
+        manual_range: Option<(f32, f32)>,
+    ) -> bool {
+        let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
+        if self.vertex_buf.is_none() || self.vertex_count != mesh.positions.len() {
+            return false;
+        }
+        let verts = self.colored_vertices(
+            sol,
+            mesh,
+            colormap,
+            field_mode,
+            transient_frame,
+            manual_range,
+        );
+        if let Some(ref buf) = self.vertex_buf {
+            queue.write_buffer(buf, 0, bytemuck::cast_slice(&verts));
+        }
+        true
+    }
+
+    /// Colours `mesh` by the chosen field and sets the legend range.
+    fn colored_vertices(
+        &mut self,
+        sol: &ThermalSolution3D,
+        mesh: &kthermo_core::mesh3d::TriMesh,
+        colormap: ColormapKind,
+        field_mode: FieldMode3D,
+        transient_frame: Option<usize>,
+        manual_range: Option<(f32, f32)>,
+    ) -> Vec<ThermalVertex> {
         let scalars: Vec<f32> = match field_mode {
             FieldMode3D::Temperature => {
                 if let Some(fi) = transient_frame.and_then(|idx| sol.transient_frames.get(idx)) {
@@ -1475,7 +1636,11 @@ impl ThermalRenderer3D {
         let mut verts = Vec::with_capacity(mesh.positions.len());
         for (i, &pos) in mesh.positions.iter().enumerate() {
             let nrm = mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
-            let val = scalars.get(i).copied().unwrap_or(lo);
+            let val = scalars
+                .get(i)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(lo);
             let norm = ((val - lo) / span).clamp(0.0, 1.0);
             let col = colormap.sample(norm);
             verts.push(ThermalVertex {
@@ -1486,27 +1651,32 @@ impl ThermalRenderer3D {
             });
         }
 
+        verts
+    }
+
+    /// Uploads the surface mesh and its wireframe, replacing whatever was shown before.
+    fn set_surface(
+        &mut self,
+        device: &wgpu::Device,
+        mesh: &kthermo_core::mesh3d::TriMesh,
+        verts: &[ThermalVertex],
+    ) {
         let flat_indices: Vec<u32> = mesh.indices.iter().flatten().copied().collect();
-        self.index_count = flat_indices.len() as u32;
-        if !verts.is_empty() && !flat_indices.is_empty() {
-            self.vertex_buf = Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo mesh vbuf"),
-                    contents: bytemuck::cast_slice(&verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-            );
-            self.index_buf = Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo mesh ibuf"),
-                    contents: bytemuck::cast_slice(&flat_indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
-            );
+        self.vertex_count = verts.len();
+        self.vertex_buf = vertex_buffer(
+            device,
+            "kthermo mesh vbuf",
+            verts,
+            wgpu::BufferUsages::COPY_DST,
+        );
+        self.index_buf = index_buffer(device, "kthermo mesh ibuf", &flat_indices);
+        self.mesh_too_large = (self.vertex_buf.is_none() && !verts.is_empty())
+            || (self.index_buf.is_none() && !flat_indices.is_empty());
+        self.index_count = if self.vertex_buf.is_some() && self.index_buf.is_some() {
+            flat_indices.len() as u32
         } else {
-            self.vertex_buf = None;
-            self.index_buf = None;
-        }
+            0
+        };
 
         // Deduplicated wireframe edge overlay buffer (capped for huge meshes to stay crisp & 60 FPS)
         let mut wf_lines = Vec::new();
@@ -1535,21 +1705,18 @@ impl ThermalRenderer3D {
             }
         }
         self.wireframe_line_count = wf_lines.len() as u32;
-        self.wireframe_line_buf = if !wf_lines.is_empty() {
-            Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo wireframe lines"),
-                    contents: bytemuck::cast_slice(&wf_lines),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-            )
-        } else {
-            None
-        };
+        self.wireframe_line_buf = vertex_buffer(
+            device,
+            "kthermo wireframe lines",
+            &wf_lines,
+            wgpu::BufferUsages::empty(),
+        );
+    }
 
-        // Reference floor grid + XYZ axis triad
-        let mn = Vec3::from_array(sol.grid_min);
-        let mx = Vec3::from_array(sol.grid_max);
+    /// Reference floor grid + XYZ axis triad around `scene_bounds`.
+    fn set_floor_grid(&mut self, device: &wgpu::Device) {
+        let mn = Vec3::from_array(self.scene_bounds.0);
+        let mx = Vec3::from_array(self.scene_bounds.1);
         let center = 0.5 * (mn + mx);
         let ext = (mx - mn).max_element().max(0.04) * 0.85;
         let z_floor = mn.z - ext * 0.03;
@@ -1595,17 +1762,65 @@ impl ThermalRenderer3D {
             });
         }
         self.grid_line_count = grid_lines.len() as u32;
-        self.grid_line_buf = Some(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kthermo grid lines"),
-                contents: bytemuck::cast_slice(&grid_lines),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
+        self.grid_line_buf = vertex_buffer(
+            device,
+            "kthermo grid lines",
+            &grid_lines,
+            wgpu::BufferUsages::empty(),
         );
+    }
 
-        self.flow_ext = ext;
-        let style = self.flow_style;
-        self.rebuild_flow_geometry(device, sol, style);
+    /// Shows the geometry of a scene that has no solution yet in a neutral colour.
+    pub fn upload_unsolved_scene(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &kthermo_core::mesh3d::ThermalScene3D,
+        hidden_bodies: &[bool],
+    ) {
+        let mut mesh = kthermo_core::mesh3d::TriMesh::default();
+        for (i, body) in scene.bodies.iter().enumerate() {
+            if hidden_bodies.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let base = mesh.positions.len() as u32;
+            mesh.positions.extend_from_slice(&body.mesh.positions);
+            mesh.normals.extend_from_slice(&body.mesh.normals);
+            mesh.normals.resize(mesh.positions.len(), [0.0, 0.0, 1.0]);
+            mesh.indices.extend(
+                body.mesh
+                    .indices
+                    .iter()
+                    .map(|t| [t[0] + base, t[1] + base, t[2] + base]),
+            );
+        }
+        self.scene_bounds = scene.bounds();
+        let verts: Vec<ThermalVertex> = mesh
+            .positions
+            .iter()
+            .zip(&mesh.normals)
+            .map(|(&pos, &normal)| ThermalVertex {
+                pos,
+                normal,
+                color: [0.55, 0.58, 0.62],
+                scalar_norm: NO_ISOTHERM_NORM,
+            })
+            .collect();
+        self.set_surface(device, &mesh, &verts);
+        self.set_floor_grid(device);
+        self.clear_flow();
+        self.upload_isosurface(device, None, [0.0; 3]);
+    }
+
+    /// Removes streamtubes and particles that belong to another field.
+    fn clear_flow(&mut self) {
+        self.cached_flux_curves.clear();
+        self.cached_cfd_curves.clear();
+        self.flux_tube_icount = 0;
+        self.flux_tube_vbuf = None;
+        self.flux_tube_ibuf = None;
+        self.cfd_tube_icount = 0;
+        self.cfd_tube_vbuf = None;
+        self.cfd_tube_ibuf = None;
     }
 
     /// Rebuilds 3D heat-flux & CFD streamtube GPU buffers + cached advection curves instantaneously
@@ -1642,7 +1857,8 @@ impl ThermalRenderer3D {
             let t_span = (sol.t_max_k - sol.t_min_k).abs().max(1.0) as f32;
             // Heat-flux seeds are already Poisson-ordered, so taking the top `want` preserves uniform 3D spacing!
             let want = ((sol.flux_streamlines.len() as f32 * keep_frac).round() as usize)
-                .clamp(4, sol.flux_streamlines.len());
+                .max(4)
+                .min(sol.flux_streamlines.len());
 
             for (sl_idx, sl) in sol.flux_streamlines.iter().take(want).enumerate() {
                 let mut q_mean = 0.0_f32;
@@ -1900,7 +2116,7 @@ impl ThermalRenderer3D {
                 pos,
                 normal: m.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
                 color,
-                scalar_norm: 0.5,
+                scalar_norm: NO_ISOTHERM_NORM,
             })
             .collect();
         let flat: Vec<u32> = m.indices.iter().flatten().copied().collect();
@@ -1927,8 +2143,10 @@ impl ThermalRenderer3D {
         device: &wgpu::Device,
         sol: &ThermalSolution3D,
         diff: &kthermo_core::post3d::AbDiffSummary,
+        override_mesh: Option<&kthermo_core::mesh3d::TriMesh>,
     ) {
-        let mesh = &sol.combined_mesh;
+        let mesh = override_mesh.unwrap_or(&sol.combined_mesh);
+        self.scene_bounds = (sol.grid_min, sol.grid_max);
         let max_abs = diff
             .min_vertex_dt_c
             .abs()
@@ -1951,24 +2169,10 @@ impl ThermalRenderer3D {
                 }
             })
             .collect();
-        let flat: Vec<u32> = mesh.indices.iter().flatten().copied().collect();
-        self.index_count = flat.len() as u32;
-        if !verts.is_empty() && !flat.is_empty() {
-            self.vertex_buf = Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo ab diff vbuf"),
-                    contents: bytemuck::cast_slice(&verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-            );
-            self.index_buf = Some(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kthermo ab diff ibuf"),
-                    contents: bytemuck::cast_slice(&flat),
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
-            );
-        }
+        self.set_surface(device, mesh, &verts);
+        self.set_floor_grid(device);
+        let style = self.flow_style;
+        self.rebuild_flow_geometry(device, sol, style);
     }
 
     /// Uploads True 3D Navier-Stokes + Boussinesq Natural Convection streamlines directly into the
@@ -2064,6 +2268,9 @@ impl ThermalRenderer3D {
                     usage: wgpu::BufferUsages::INDEX,
                 },
             ));
+        } else {
+            self.cfd_tube_vbuf = None;
+            self.cfd_tube_ibuf = None;
         }
     }
 
@@ -2075,28 +2282,33 @@ impl ThermalRenderer3D {
         colormap: ColormapKind,
     ) {
         let m = &topo.extracted_mesh;
+        self.clear_flow();
+        self.upload_isosurface(device, None, [0.0; 3]);
         if m.positions.is_empty() || m.indices.is_empty() {
+            self.set_surface(device, m, &[]);
             return;
         }
-        let (mn, mx) = m.bounds();
-        self.scene_bounds = (mn, mx);
-        let z_span = (mx[2] - mn[2]).max(1e-4);
-        let t_lo = topo.temps_c.iter().copied().fold(f32::INFINITY, f32::min);
-        let t_hi = topo
-            .temps_c
+        self.scene_bounds = m.bounds();
+        let temps: Vec<f32> = m
+            .positions
+            .iter()
+            .map(|&p| topology_temperature_c(topo, p))
+            .collect();
+        let t_lo = temps.iter().copied().fold(f32::INFINITY, f32::min);
+        let t_hi = temps
             .iter()
             .copied()
             .fold(f32::NEG_INFINITY, f32::max)
-            .max(t_lo + 1.0);
+            .max(t_lo + 0.1);
         self.scalar_range = (t_lo, t_hi);
 
         let verts: Vec<ThermalVertex> = m
             .positions
             .iter()
+            .zip(&temps)
             .enumerate()
-            .map(|(i, &pos)| {
-                // Bottom heat source = hot (1.0) -> Top cold sink perimeter = cool (0.0)
-                let norm = (1.0 - (pos[2] - mn[2]) / z_span).clamp(0.0, 1.0);
+            .map(|(i, (&pos, &t))| {
+                let norm = ((t - t_lo) / (t_hi - t_lo)).clamp(0.0, 1.0);
                 ThermalVertex {
                     pos,
                     normal: m.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
@@ -2105,22 +2317,8 @@ impl ThermalRenderer3D {
                 }
             })
             .collect();
-        let flat: Vec<u32> = m.indices.iter().flatten().copied().collect();
-        self.index_count = flat.len() as u32;
-        self.vertex_buf = Some(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kthermo topo vbuf"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
-        );
-        self.index_buf = Some(
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kthermo topo ibuf"),
-                contents: bytemuck::cast_slice(&flat),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
-        );
+        self.set_surface(device, m, &verts);
+        self.set_floor_grid(device);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2912,6 +3110,258 @@ fn append_streamtube(
             let b = ring_start + kn as u32;
             indices.extend_from_slice(&[tip_idx, a, b]);
             indices.extend_from_slice(&[cap_center_idx, b, a]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kthermo_core::hx::HeatsinkParams;
+    use kthermo_core::mesh3d::{ThermalScene3D, TriMesh};
+    use kthermo_core::solver3d::solve_thermal_3d;
+
+    fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()
+    }
+
+    fn small_solution() -> (ThermalScene3D, ThermalSolution3D) {
+        let mut sc = ThermalScene3D::from_heatsink(&HeatsinkParams::default());
+        sc.grid_resolution = 20;
+        sc.transient_duration_s = 20.0;
+        sc.transient_dt_s = 5.0;
+        let sol = solve_thermal_3d(&sc).unwrap();
+        (sc, sol)
+    }
+
+    fn shot(
+        r: &ThermalRenderer3D,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cam: &OrbitCamera,
+    ) -> image::RgbaImage {
+        shot_with(r, device, queue, cam, true)
+    }
+
+    fn shot_with(
+        r: &ThermalRenderer3D,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cam: &OrbitCamera,
+        isotherms: bool,
+    ) -> image::RgbaImage {
+        let vp = OffscreenViewport::new(device, None, 320, 200);
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.render_ex(
+            queue,
+            &mut enc,
+            &vp,
+            cam,
+            SliceAxis::None,
+            1.0,
+            isotherms,
+            false,
+            false,
+            false,
+            false,
+        );
+        queue.submit(Some(enc.finish()));
+        let png = vp.capture_png_bytes(device, queue).unwrap();
+        image::load_from_memory(&png).unwrap().to_rgba8()
+    }
+
+    #[test]
+    fn facets_of_tiny_parts_can_be_picked() {
+        // A 0.2 mm cube of 0.01 mm facets, far below the old absolute determinant cutoff.
+        let n = 20;
+        let step = 1.0e-5_f32;
+        let mut mesh = TriMesh::default();
+        for j in 0..=n {
+            for i in 0..=n {
+                mesh.positions
+                    .push([(i as f32 - 10.0) * step, (j as f32 - 10.0) * step, 0.0]);
+                mesh.normals.push([0.0, 0.0, 1.0]);
+            }
+        }
+        for j in 0..n {
+            for i in 0..n {
+                let a = j * (n + 1) + i;
+                mesh.indices.push([a, a + 1, a + n + 2]);
+                mesh.indices.push([a, a + n + 2, a + n + 1]);
+            }
+        }
+        let mut scene = ThermalScene3D::from_heatsink(&HeatsinkParams::default());
+        scene.bodies.truncate(1);
+        scene.bodies[0].mesh = mesh;
+        let mut cam = OrbitCamera::default();
+        cam.fit_bounds([-1e-4, -1e-4, -1e-5], [1e-4, 1e-4, 1e-5]);
+        cam.set_preset(CameraViewPreset::Top);
+        let hit = pick_body_face(&cam, 1.0, 0.47, 0.52, &scene).expect("face under the cursor");
+        assert_eq!(hit.body_idx, 0);
+        assert!(hit.pos_m[0].abs() < 1e-4 && hit.pos_m[1].abs() < 1e-4);
+    }
+
+    #[test]
+    fn large_and_tiny_models_can_be_framed_and_zoomed() {
+        for size in [1e-4_f32, 0.05, 30.0] {
+            let mut cam = OrbitCamera::default();
+            cam.fit_bounds([0.0; 3], [size; 3]);
+            for aspect in [0.5, 1.0, 1.8] {
+                for i in 0..8 {
+                    let corner = std::array::from_fn(|a| if i >> a & 1 == 1 { size } else { 0.0 });
+                    let (x, y) = cam.project_to_screen(aspect, corner).unwrap();
+                    assert!(
+                        (0.005..0.995).contains(&x) && (0.005..0.995).contains(&y),
+                        "{size} m corner {corner:?} at {x}, {y} (aspect {aspect})"
+                    );
+                }
+            }
+            // The model fills a good part of the view instead of being a dot.
+            let (x0, _) = cam.project_to_screen(1.0, [0.0; 3]).unwrap();
+            let (x1, _) = cam.project_to_screen(1.0, [size, 0.0, 0.0]).unwrap();
+            assert!((x1 - x0).abs() > 0.15, "{size} m model spans {x0}..{x1}");
+            let fitted = cam.distance;
+            cam.zoom(1.02);
+            assert!((cam.distance / fitted - 1.02).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn viewport_keeps_its_aspect_ratio_within_the_device_limit() {
+        assert_eq!(viewport_size(901, 703, 8192), (901, 703));
+        let (w, h) = viewport_size(10_000, 2_500, 4096);
+        assert_eq!((w, h), (4096, 1024));
+    }
+
+    #[test]
+    fn single_colour_surfaces_are_not_on_an_isotherm() {
+        let scaled = NO_ISOTHERM_NORM * 14.0;
+        let dist = ((scaled + 0.5).fract() - 0.5).abs();
+        assert!(dist > 0.45, "contour line at distance {dist}");
+    }
+
+    #[test]
+    fn topology_colours_follow_the_computed_temperatures() {
+        let cfg = kthermo_core::topology_opt::TopologyOptConfig {
+            dims: [8, 8, 4],
+            ..Default::default()
+        };
+        let topo = kthermo_core::topology_opt::run_thermal_topology_opt(&cfg).unwrap();
+        let (lo, hi) = topo
+            .temps_c
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &t| {
+                (a.min(t), b.max(t))
+            });
+        let hottest = (0..topo.temps_c.len())
+            .max_by(|&a, &b| topo.temps_c[a].total_cmp(&topo.temps_c[b]))
+            .unwrap();
+        let ts: Vec<(f32, [f32; 3])> = topo
+            .extracted_mesh
+            .positions
+            .iter()
+            .map(|&p| (topology_temperature_c(&topo, p), p))
+            .collect();
+        assert!(ts.iter().all(|(t, _)| *t >= lo - 1e-3 && *t <= hi + 1e-3));
+        let (_, at) = ts.iter().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        // The hottest vertex touches the neighbourhood of the hottest cell.
+        let [nx, ny, _] = topo.dims;
+        let cell = [hottest % nx, (hottest / nx) % ny, hottest / (nx * ny)];
+        for a in 0..3 {
+            let d = topo.domain_size_m[a] / topo.dims[a] as f32;
+            let org = if a == 2 {
+                0.0
+            } else {
+                -0.5 * topo.domain_size_m[a]
+            };
+            let center = org + (cell[a] as f32 + 0.5) * d;
+            assert!((at[a] - center).abs() <= 2.6 * d, "axis {a}");
+        }
+    }
+
+    #[test]
+    fn a_solution_with_few_streamlines_uploads() {
+        let Some((device, _queue)) = test_device() else {
+            eprintln!("skipped: no wgpu adapter");
+            return;
+        };
+        let (_, mut sol) = small_solution();
+        sol.flux_streamlines.truncate(2);
+        let mut r = ThermalRenderer3D::new(&device);
+        r.upload_solution(
+            &device,
+            &sol,
+            ColormapKind::Ironbow,
+            FieldMode3D::Temperature,
+            None,
+        );
+    }
+
+    #[test]
+    fn recolouring_a_frame_draws_the_same_picture_as_a_full_upload() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("skipped: no wgpu adapter");
+            return;
+        };
+        let (sc, sol) = small_solution();
+        assert!(sol.transient_frames.len() >= 3);
+        let mut cam = OrbitCamera::default();
+        cam.fit_bounds(sol.grid_min, sol.grid_max);
+        let mode = FieldMode3D::Temperature;
+        let map = ColormapKind::Ironbow;
+        let mut full = ThermalRenderer3D::new(&device);
+        full.upload_solution(&device, &sol, map, mode, Some(1));
+        let mut quick = ThermalRenderer3D::new(&device);
+        quick.upload_solution(&device, &sol, map, mode, None);
+        let steady = shot(&quick, &device, &queue, &cam);
+        assert!(quick.recolor_solution(&queue, &sol, None, map, mode, Some(1), None));
+        let a = shot(&full, &device, &queue, &cam);
+        assert_eq!(a, shot(&quick, &device, &queue, &cam));
+        assert_ne!(a, steady);
+
+        // A scene without a solution shows its geometry, not the previous result.
+        quick.upload_unsolved_scene(&device, &sc, &[]);
+        let grey = shot(&quick, &device, &queue, &cam);
+        assert_ne!(grey, a);
+        let mid = grey.get_pixel(160, 110);
+        let spread = mid.0[..3].iter().max().unwrap() - mid.0[..3].iter().min().unwrap();
+        assert!(spread < 40, "neutral colour expected, got {mid:?}");
+    }
+
+    #[test]
+    fn values_beyond_a_locked_range_keep_their_colour() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("skipped: no wgpu adapter");
+            return;
+        };
+        let (_, sol) = small_solution();
+        let mut cam = OrbitCamera::default();
+        cam.fit_bounds(sol.grid_min, sol.grid_max);
+        let mut r = ThermalRenderer3D::new(&device);
+        for range in [(-20.0, 0.0), (900.0, 1000.0)] {
+            r.upload_solution_with_mesh_ex(
+                &device,
+                &sol,
+                None,
+                ColormapKind::Ironbow,
+                FieldMode3D::Temperature,
+                None,
+                Some(range),
+            );
+            assert!(
+                shot_with(&r, &device, &queue, &cam, true)
+                    == shot_with(&r, &device, &queue, &cam, false),
+                "contour lines on a surface that is entirely outside {range:?}"
+            );
         }
     }
 }

@@ -10,16 +10,13 @@
 use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2};
 
 use kthermo_core::materials::{MaterialCategory, SolidMaterial, SolidMaterialId};
-use kthermo_core::mesh3d::{ThermalPreset3D, ThermalScene3D, VolumeShape};
-use kthermo_core::project::load_autosave;
-#[cfg(not(target_os = "android"))]
-use kthermo_core::project::{load_project, record_recent_project};
+use kthermo_core::mesh3d::{ThermalPreset3D, ThermalScene3D, TriMesh, VolumeShape};
 use kthermo_core::report::{build_plain_language_diagnosis, PlainVerdictLevel};
 use kthermo_core::solver3d::ThermalSolution3D;
 
 use crate::i18n::{CoolingEnvironmentPreset, Lang, WorkspaceTab};
 use crate::smart_controls::{PresetChip, SmartParam, UnitDomain};
-use crate::ui::AppState;
+use crate::ui::{AppState, SceneSnapshot};
 use crate::ui_commercial::CommercialSubTab;
 
 /// Interactive `[?]` plain-language glossary topics.
@@ -534,15 +531,40 @@ pub fn draw_plain_language_diagnosis_card(
 #[derive(Clone, Debug)]
 pub struct DesignSnapshot {
     pub label: String,
-    pub scene: ThermalScene3D,
+    /// Slot letter index (0 = A), stable while other snapshots are removed.
+    pub slot: usize,
+    pub state: SceneSnapshot,
     pub t_max_c: f64,
     pub mass_g: f64,
+    /// False if a part is an open mesh, so that the mass is only an estimate.
+    pub mass_is_exact: bool,
     pub rel_cost_score: f64,
     pub r_theta_k_w: Option<f64>,
 }
 
+/// Volume enclosed by a mesh and whether the mesh is closed. For an open mesh the volume (taken
+/// around its centre) is only an estimate.
+fn mesh_volume_m3(mesh: &TriMesh) -> (f64, bool) {
+    let (mn, mx) = mesh.bounds();
+    let c: [f64; 3] = std::array::from_fn(|a| 0.5 * (mn[a] as f64 + mx[a] as f64));
+    let at = |i: u32| -> glam::DVec3 {
+        let v = mesh.positions[i as usize];
+        glam::DVec3::from_array(std::array::from_fn(|a| v[a] as f64 - c[a]))
+    };
+    let (mut six_v, mut area, mut area_vec) = (0.0, 0.0, glam::DVec3::ZERO);
+    for &[i, j, k] in &mesh.indices {
+        let (a, b, c) = (at(i), at(j), at(k));
+        let n = (b - a).cross(c - a);
+        six_v += a.dot(n);
+        area += n.length();
+        area_vec += n;
+    }
+    // The outward area vectors of a closed surface cancel.
+    let closed = area > 0.0 && area_vec.length() < 1e-3 * area;
+    (six_v.abs() / 6.0, closed)
+}
+
 /// Estimates assembly total mass `[g]` and relative material cost score across all bodies.
-/// Uses exact geometry volume for `Box` and `CylinderZ`, and `0.55 × bbox` for `CustomMesh`.
 pub fn compute_scene_mass_and_cost(scene: &ThermalScene3D) -> (f64, f64) {
     let mut mass_kg = 0.0_f64;
     let mut cost_score = 0.0_f64;
@@ -566,13 +588,7 @@ pub fn compute_scene_mass_and_cost(scene: &ThermalScene3D) -> (f64, f64) {
                 let ro = r_outer.max(ri as f32) as f64;
                 std::f64::consts::PI * (ro * ro - ri * ri) * h
             }
-            VolumeShape::CustomMesh => {
-                let (mn, mx) = body.mesh.bounds();
-                let dx = (mx[0] - mn[0]).abs() as f64;
-                let dy = (mx[1] - mn[1]).abs() as f64;
-                let dz = (mx[2] - mn[2]).abs() as f64;
-                0.55 * dx * dy * dz
-            }
+            VolumeShape::CustomMesh => mesh_volume_m3(&body.mesh).0,
         };
         let mat = body
             .custom_material
@@ -587,11 +603,7 @@ pub fn compute_scene_mass_and_cost(scene: &ThermalScene3D) -> (f64, f64) {
 
 /// Captures the current scene & solved temperature as a comparison snapshot (max 4).
 pub fn capture_design_snapshot(state: &mut AppState) {
-    let Some(ref sol) = state.solution_3d else {
-        state.status_toast = state
-            .lang
-            .pick("먼저 3D 해석을 실행해 주세요.", "Run a 3D solve first.")
-            .into();
+    let Some(sol) = state.current_solution() else {
         return;
     };
     let slot_names_ko = ["안 A", "안 B", "안 C", "안 D"];
@@ -599,7 +611,9 @@ pub fn capture_design_snapshot(state: &mut AppState) {
     if state.design_snapshots.len() >= 4 {
         state.design_snapshots.remove(0);
     }
-    let idx = state.design_snapshots.len();
+    let idx = (0..4)
+        .find(|i| state.design_snapshots.iter().all(|s| s.slot != *i))
+        .unwrap_or(0);
     let base_lbl = if state.lang == Lang::Ko {
         slot_names_ko[idx]
     } else {
@@ -619,9 +633,15 @@ pub fn capture_design_snapshot(state: &mut AppState) {
     let (mass_g, rel_cost_score) = compute_scene_mass_and_cost(&state.scene_3d);
     let snap = DesignSnapshot {
         label: format!("{base_lbl} · {mat_hint}"),
-        scene: state.scene_3d.clone(),
+        slot: idx,
+        state: state.scene_snapshot(),
         t_max_c: sol.t_max_k - 273.15,
         mass_g,
+        mass_is_exact: state
+            .scene_3d
+            .bodies
+            .iter()
+            .all(|b| !matches!(b.shape, VolumeShape::CustomMesh) || mesh_volume_m3(&b.mesh).1),
         rel_cost_score,
         r_theta_k_w: sol.r_theta_ja_k_w,
     };
@@ -748,8 +768,9 @@ pub fn draw_design_compare_card(ui: &mut Ui, state: &mut AppState, lang: Lang) {
                         ui.painter().rect_filled(fill_r, 3.0, bar_color);
                         ui.label(
                             RichText::new(format!(
-                                "{:.1}°C  ·  {:.0} g  ·  {} {:.1}",
+                                "{:.1}°C  ·  {}{:.0} g  ·  {} {:.1}",
                                 snap.t_max_c,
+                                if snap.mass_is_exact { "" } else { "≈" },
                                 snap.mass_g,
                                 lang.pick("소재비용지수", "CostIdx"),
                                 snap.rel_cost_score
@@ -765,10 +786,7 @@ pub fn draw_design_compare_card(ui: &mut Ui, state: &mut AppState, lang: Lang) {
     if let Some(idx) = apply_idx {
         if let Some(snap) = state.design_snapshots.get(idx).cloned() {
             state.push_undo_snapshot();
-            state.scene_3d = snap.scene;
-            state.sync_hidden_bodies_len();
-            state.mesh_dirty_gpu = true;
-            state.start_3d_solver_async();
+            state.restore_snapshot(snap.state);
             state.status_toast = if lang == Lang::Ko {
                 format!("비교안 '{}' 적용 후 재해석 중...", snap.label)
             } else {
@@ -792,6 +810,8 @@ pub struct CadImportWizardState {
     pub heat_power_w: f64,
     pub cooling_preset: CoolingEnvironmentPreset,
     pub target_temp_c: f64,
+    /// Part the importer assumed to be the heat source.
+    pub assumed_body_idx: usize,
 }
 
 impl CadImportWizardState {
@@ -804,16 +824,46 @@ impl CadImportWizardState {
         let (heat_material, heat_power_w) = scene
             .bodies
             .get(heat_body_idx)
-            .map(|b| (b.material, b.heat_power_w.max(20.0)))
+            .map(|b| {
+                let q = b.heat_power_w;
+                (b.material, if q > 0.0 { q } else { 20.0 })
+            })
             .unwrap_or((SolidMaterialId::SiliconDie, 50.0));
         Self {
             step: 0,
             heat_body_idx,
+            assumed_body_idx: heat_body_idx,
             heat_material,
             heat_power_w,
             cooling_preset: CoolingEnvironmentPreset::from_h(scene.h_conv_w_m2_k),
             target_temp_c: scene.criteria.target_max_temp_c.unwrap_or(80.0),
         }
+    }
+}
+
+impl CadImportWizardState {
+    /// Writes the answers into the scene.
+    fn apply_to(&self, scene: &mut ThermalScene3D) {
+        // With a single source the wizard moves it; the importer's guess must not keep heating.
+        let single = scene.bodies.iter().filter(|b| b.heat_power_w > 0.0).count() == 1;
+        if single && self.assumed_body_idx != self.heat_body_idx {
+            if let Some(old) = scene.bodies.get_mut(self.assumed_body_idx) {
+                old.heat_power_w = 0.0;
+            }
+        }
+        if let Some(body) = scene.bodies.get_mut(self.heat_body_idx) {
+            if body.material != self.heat_material {
+                body.material = self.heat_material;
+                // A leftover custom definition would win over the chosen material.
+                body.custom_material = None;
+            }
+            body.heat_power_w = self.heat_power_w;
+        }
+        // Keep an exact h that already belongs to the chosen class.
+        if CoolingEnvironmentPreset::from_h(scene.h_conv_w_m2_k) != self.cooling_preset {
+            scene.h_conv_w_m2_k = self.cooling_preset.effective_h();
+        }
+        scene.criteria.target_max_temp_c = Some(self.target_temp_c);
     }
 }
 
@@ -1004,13 +1054,8 @@ pub fn draw_cad_import_wizard_modal(ctx: &egui::Context, state: &mut AppState) {
 
     if finish_now {
         state.push_undo_snapshot();
-        if let Some(body) = state.scene_3d.bodies.get_mut(wiz.heat_body_idx) {
-            body.material = wiz.heat_material;
-            body.heat_power_w = wiz.heat_power_w;
-        }
+        wiz.apply_to(&mut state.scene_3d);
         state.cooling_preset = wiz.cooling_preset;
-        state.scene_3d.h_conv_w_m2_k = wiz.cooling_preset.effective_h();
-        state.scene_3d.criteria.target_max_temp_c = Some(wiz.target_temp_c);
         state.target_temp_goal_c = wiz.target_temp_c;
         state.mesh_dirty_gpu = true;
         state.start_3d_solver_async();
@@ -1060,7 +1105,7 @@ pub fn draw_home_launcher_modal(ctx: &egui::Context, state: &mut AppState) {
                 ui.add_space(8.0);
 
                 // Autosave recovery banner
-                if state.has_autosave {
+                if state.has_autosave && state.undo_stack.is_empty() {
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(18, 36, 30))
                         .stroke(Stroke::new(1.0, Color32::from_rgb(52, 211, 153)))
@@ -1076,14 +1121,12 @@ pub fn draw_home_launcher_modal(ctx: &egui::Context, state: &mut AppState) {
                                     .strong()
                                     .color(Color32::from_rgb(110, 231, 183)),
                                 );
-                                if ui.button(lang.pick("↺ 이어서 작업하기", "↺ Resume Session")).clicked() {
-                                    if let Some(proj) = load_autosave() {
-                                        state.load_from_project(proj);
-                                        state.status_toast = lang
-                                            .pick("자동저장 작업을 복원했습니다.", "Restored autosaved session.")
-                                            .into();
-                                        close_now = true;
-                                    }
+                                if ui
+                                    .button(lang.pick("↺ 이어서 작업하기", "↺ Resume Session"))
+                                    .clicked()
+                                    && state.restore_autosave()
+                                {
+                                    close_now = true;
                                 }
                             });
                         });
@@ -1206,7 +1249,7 @@ pub fn draw_home_launcher_modal(ctx: &egui::Context, state: &mut AppState) {
                         0 => {
                             #[cfg(not(target_os = "android"))]
                             if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("3D CAD / Kreate", &["stp", "step", "igs", "iges", "stl", "obj", "kreate"])
+                                .add_filter("3D CAD / Kreate", crate::ui::CAD_EXTENSIONS)
                                 .pick_file()
                             {
                                 state.load_mesh_file(&path);
@@ -1215,9 +1258,15 @@ pub fn draw_home_launcher_modal(ctx: &egui::Context, state: &mut AppState) {
                             }
                             #[cfg(target_os = "android")]
                             {
-                                state.status_toast = lang
-                                    .pick("모바일에서는 파일 탭/드래그로 CAD를 불러오세요.", "Use file import on Android.")
-                                    .into();
+                                if !crate::android_bridge::request_open_mesh_file() {
+                                    state.status_toast = lang
+                                        .pick(
+                                            "Android 파일 피커를 열 수 없습니다.",
+                                            "Cannot open the Android file picker.",
+                                        )
+                                        .into();
+                                }
+                                state.tab = WorkspaceTab::Thermal3D;
                                 close_now = true;
                             }
                         }
@@ -1254,7 +1303,7 @@ pub fn draw_home_launcher_modal(ctx: &egui::Context, state: &mut AppState) {
                             .strong()
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
-                    let mut reopen_path: Option<(String, String)> = None;
+                    let mut reopen_path: Option<String> = None;
                     for entry in state.recent_projects.iter().take(4) {
                         ui.horizontal(|ui| {
                             if ui
@@ -1262,25 +1311,13 @@ pub fn draw_home_launcher_modal(ctx: &egui::Context, state: &mut AppState) {
                                 .on_hover_text(&entry.path)
                                 .clicked()
                             {
-                                reopen_path = Some((entry.path.clone(), entry.name.clone()));
+                                reopen_path = Some(entry.path.clone());
                             }
                         });
                     }
                     #[cfg(not(target_os = "android"))]
-                    if let Some((path_s, name)) = reopen_path {
-                        let p = std::path::Path::new(&path_s);
-                        match load_project(p) {
-                            Ok(proj) => {
-                                state.load_from_project(proj);
-                                record_recent_project(p, &name);
-                                state.recent_projects = kthermo_core::project::load_recent_projects();
-                                state.status_toast = format!("프로젝트 열기 완료: {name}");
-                                close_now = true;
-                            }
-                            Err(e) => {
-                                state.status_toast = format!("프로젝트 열기 오류: {e}");
-                            }
-                        }
+                    if let Some(path) = reopen_path {
+                        close_now |= state.open_project_file(std::path::Path::new(&path));
                     }
                     #[cfg(target_os = "android")]
                     let _ = reopen_path;
@@ -1309,25 +1346,57 @@ pub struct AssistantMessage {
     pub text: String,
 }
 
-fn extract_first_number(s: &str) -> Option<f64> {
-    let mut num = String::new();
-    let mut started = false;
-    let mut saw_dot = false;
-    for ch in s.chars() {
-        if ch.is_ascii_digit() {
-            num.push(ch);
-            started = true;
-        } else if ch == '.' && started && !saw_dot {
-            num.push(ch);
-            saw_dot = true;
-        } else if started {
-            break;
+/// Numbers in a command. A minus sign counts only in front of a separate number ("-10도"), not in
+/// a range ("65-70"), and commas may group thousands ("1,200").
+fn extract_numbers(s: &str) -> Vec<f64> {
+    let ch: Vec<char> = s.chars().collect();
+    let digit = |i: usize| ch.get(i).is_some_and(char::is_ascii_digit);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < ch.len() {
+        if !digit(i) {
+            i += 1;
+            continue;
         }
+        let negative = i > 0
+            && matches!(ch[i - 1], '-' | '−')
+            && (i < 2 || !(ch[i - 2].is_alphanumeric() || ch[i - 2] == '.'));
+        let mut num = String::from(if negative { "-" } else { "" });
+        let mut dot = false;
+        while i < ch.len() {
+            if digit(i) {
+                num.push(ch[i]);
+            } else if ch[i] == '.' && !dot && digit(i + 1) {
+                num.push('.');
+                dot = true;
+            } else if !(ch[i] == ',' && !dot && (1..4).all(|k| digit(i + k)) && !digit(i + 4)) {
+                break;
+            }
+            i += 1;
+        }
+        out.extend(num.parse::<f64>().ok());
     }
-    num.parse::<f64>().ok()
+    out
 }
 
-/// Deterministic offline Ko/En command parser translating everyday requests into real solver actions.
+/// Solves the changed scene for an assistant reply: peak temperature or the reason it failed.
+fn solve_for_reply(state: &mut AppState) -> Result<f64, String> {
+    match (state.run_3d_solver(), &state.solution_3d) {
+        (true, Some(sol)) => Ok(sol.t_max_k - 273.15),
+        _ => Err(state.status_toast.clone()),
+    }
+}
+
+/// `"{what} → peak 71.2°C"`, or the failure instead of a made-up temperature.
+fn reply_with_peak(state: &mut AppState, what: String) -> String {
+    let lang = state.lang;
+    match solve_for_reply(state) {
+        Ok(t) => format!("{what} → {} {t:.1}°C", lang.pick("최고 온도", "peak")),
+        Err(e) => format!("{what} — {e}"),
+    }
+}
+
+/// Deterministic offline/// Deterministic offline Ko/En command parser translating everyday requests into real solver actions.
 pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1339,6 +1408,38 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
     let low = trimmed.to_ascii_lowercase();
     let is_ko = state.lang == Lang::Ko;
 
+    let numbers = extract_numbers(&low);
+
+    // 0. Ambient (`외기 40도`), before the target rule: "외기 온도 40도로 낮춰" is not a goal.
+    let is_ambient = ["외기", "실내", "주변", "ambient"]
+        .iter()
+        .any(|w| low.contains(w));
+    if is_ambient && !numbers.is_empty() {
+        if numbers.len() > 1 {
+            return state
+                .lang
+                .pick(
+                    "외기 온도와 다른 조건은 한 번에 하나씩 입력해 주세요 (예: '외기 40도').",
+                    "Please set the ambient on its own (e.g. 'ambient 40').",
+                )
+                .into();
+        }
+        let below_zero = low.contains("영하") || low.contains("minus");
+        let amb = if below_zero {
+            -numbers[0].abs()
+        } else {
+            numbers[0]
+        }
+        .clamp(-40.0, 200.0);
+        state.push_undo_snapshot();
+        state.scene_3d.t_ambient_k = amb + 273.15;
+        let what = match state.lang {
+            Lang::Ko => format!("외기 온도를 {amb:.1}°C로 변경"),
+            Lang::En => format!("Set ambient temperature to {amb:.1}°C"),
+        };
+        return reply_with_peak(state, what);
+    }
+
     // 1. Target temperature / auto-tune (`65도로 맞춰줘`, `tune to 70C`)
     if (low.contains("맞춰")
         || low.contains("이하")
@@ -1348,20 +1449,16 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
         || low.contains("target"))
         && (low.contains("도") || low.contains("°c") || low.contains(" c") || low.ends_with('c'))
     {
-        if let Some(val) = extract_first_number(&low) {
+        if let Some(&val) = numbers.first() {
             let clamped = val.clamp(35.0, 1200.0);
             state.target_temp_goal_c = clamped;
             state.scene_3d.criteria.target_max_temp_c = Some(clamped);
             state.run_goal_driven_autotune();
             return if is_ko {
-                format!(
-                    "목표 {clamped:.0}°C로 자동 냉각 탐색을 실행했습니다 ({}개 후보 추천).",
-                    state.autotune_candidates.len()
-                )
+                format!("목표 {clamped:.0}°C 자동 냉각 탐색을 시작했습니다. 후보가 곧 [3. 결과·해결] 탭에 표시됩니다.")
             } else {
                 format!(
-                    "Ran goal-driven auto-tune for {clamped:.0}°C ({} candidates ready).",
-                    state.autotune_candidates.len()
+                    "Searching designs for {clamped:.0}°C — candidates appear in the Results tab."
                 )
             };
         }
@@ -1402,22 +1499,24 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
                     || n.contains("rib")
                 {
                     b.material = new_mat;
+                    b.custom_material = None;
                     count += 1;
                 }
             }
             if count == 0 {
                 if let Some(first) = state.scene_3d.bodies.last_mut() {
                     first.material = new_mat;
+                    first.custom_material = None;
                     count = 1;
                 }
             }
-            state.heatsink_params.material = new_mat;
-            state.mesh_dirty_gpu = true;
-            state.run_3d_solver();
-            let after_c = state.solution_3d.as_ref().map(|s| s.t_max_k - 273.15);
+            if state.is_parametric_heatsink() {
+                state.heatsink_params.material = new_mat;
+            }
+            let after_c = solve_for_reply(state);
             let mat_name = new_mat.display_name(is_ko);
             return match (before_c, after_c) {
-                (Some(b), Some(a)) => {
+                (Some(b), Ok(a)) => {
                     if is_ko {
                         format!(
                             "방열/구조 부품 {count}개를 '{mat_name}'(으)로 변경: 최고 온도 {b:.1}°C → {a:.1}°C (ΔT = {:+.1}°C)",
@@ -1430,7 +1529,11 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
                         )
                     }
                 }
-                _ => format!("{mat_name} 적용 완료 ({count}개 부품)"),
+                (None, Ok(a)) if is_ko => {
+                    format!("부품 {count}개를 '{mat_name}'(으)로 변경 → 최고 온도 {a:.1}°C")
+                }
+                (None, Ok(a)) => format!("Swapped {count} body(ies) to {mat_name} → peak {a:.1}°C"),
+                (_, Err(e)) => e,
             };
         }
     }
@@ -1452,25 +1555,19 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
         };
         state.cooling_preset = preset;
         state.scene_3d.h_conv_w_m2_k = preset.effective_h();
-        state.run_3d_solver();
-        let tmax = state
-            .solution_3d
-            .as_ref()
-            .map(|s| s.t_max_k - 273.15)
-            .unwrap_or(0.0);
-        return if is_ko {
-            format!(
-                "{} 조건(h={:.1}) 적용 완료 → 최고 온도 {tmax:.1}°C",
+        let what = match state.lang {
+            Lang::Ko => format!(
+                "{} 조건(h={:.1}) 적용",
                 preset.label(state.lang),
                 preset.effective_h()
-            )
-        } else {
-            format!(
-                "Applied {} (h={:.1}) → peak {tmax:.1}°C",
+            ),
+            Lang::En => format!(
+                "Applied {} (h={:.1})",
                 preset.label(state.lang),
                 preset.effective_h()
-            )
+            ),
         };
+        return reply_with_peak(state, what);
     }
 
     // 4. Liquid / blower cooling
@@ -1478,17 +1575,11 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
         state.push_undo_snapshot();
         state.cooling_preset = CoolingEnvironmentPreset::LiquidWaterJacket;
         state.scene_3d.h_conv_w_m2_k = CoolingEnvironmentPreset::LiquidWaterJacket.effective_h();
-        state.run_3d_solver();
-        let tmax = state
-            .solution_3d
-            .as_ref()
-            .map(|s| s.t_max_k - 273.15)
-            .unwrap_or(0.0);
-        return if is_ko {
-            format!("수냉 워터블록 조건 적용 완료 → 최고 온도 {tmax:.1}°C")
-        } else {
-            format!("Switched to liquid cooling → peak {tmax:.1}°C")
-        };
+        let what = state
+            .lang
+            .pick("수냉 워터블록 조건 적용", "Switched to liquid cooling")
+            .into();
+        return reply_with_peak(state, what);
     }
     if low.contains("블로워")
         || low.contains("강력")
@@ -1498,17 +1589,11 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
         state.push_undo_snapshot();
         state.cooling_preset = CoolingEnvironmentPreset::HighSpeedServerFan;
         state.scene_3d.h_conv_w_m2_k = CoolingEnvironmentPreset::HighSpeedServerFan.effective_h();
-        state.run_3d_solver();
-        let tmax = state
-            .solution_3d
-            .as_ref()
-            .map(|s| s.t_max_k - 273.15)
-            .unwrap_or(0.0);
-        return if is_ko {
-            format!("고속 블로워 조건 적용 완료 → 최고 온도 {tmax:.1}°C")
-        } else {
-            format!("Switched to high-speed blower → peak {tmax:.1}°C")
-        };
+        let what = state
+            .lang
+            .pick("고속 블로워 조건 적용", "Switched to high-speed blower")
+            .into();
+        return reply_with_peak(state, what);
     }
 
     // 5. Hotspot diagnosis ("왜 뜨거워?", "why hot")
@@ -1537,7 +1622,7 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
         }
     }
 
-    // 6. Power / ambient update (`100W`, `외기 40도`)
+    // 6. Power update (`100W`)
     if low.contains('w')
         && (low.contains("발열")
             || low.contains("전력")
@@ -1545,53 +1630,32 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
             || low.contains("power")
             || low.ends_with('w'))
     {
-        if let Some(q) = extract_first_number(&low) {
-            state.push_undo_snapshot();
+        if let Some(&q) = numbers.first() {
             let q = q.clamp(1.0, 2000.0);
-            if let Some(die) = state
-                .scene_3d
-                .bodies
-                .iter_mut()
-                .find(|b| b.heat_power_w > 0.0)
-            {
-                die.heat_power_w = q;
+            let old: f64 = state.scene_3d.bodies.iter().map(|b| b.heat_power_w).sum();
+            if old <= 0.0 {
+                return state
+                    .lang
+                    .pick(
+                        "발열 부품이 없습니다. [2. 열·냉각] 탭에서 발열 부품을 먼저 지정해 주세요.",
+                        "No part has a heat load yet. Set one in the Heat/Cool tab first.",
+                    )
+                    .into();
             }
-            state.heatsink_params.heat_load_w = q;
-            state.run_3d_solver();
-            let tmax = state
-                .solution_3d
-                .as_ref()
-                .map(|s| s.t_max_k - 273.15)
-                .unwrap_or(0.0);
-            return if is_ko {
-                format!("주요 발열원 전력을 {q:.1}W로 변경 → 최고 온도 {tmax:.1}°C")
-            } else {
-                format!("Set primary heat load to {q:.1} W → peak {tmax:.1}°C")
+            state.push_undo_snapshot();
+            // Several sources (battery cells, multi-chip boards) keep their proportions.
+            for b in &mut state.scene_3d.bodies {
+                b.heat_power_w *= q / old;
+            }
+            if state.is_parametric_heatsink() {
+                state.heatsink_params.heat_load_w = q;
+            }
+            let what = match state.lang {
+                Lang::Ko => format!("총 발열량을 {q:.1}W로 변경"),
+                Lang::En => format!("Set the total heat load to {q:.1} W"),
             };
+            return reply_with_peak(state, what);
         }
-    }
-    if (low.contains("외기")
-        || low.contains("실내")
-        || low.contains("주변")
-        || low.contains("ambient"))
-        && extract_first_number(&low).is_some()
-    {
-        let amb = extract_first_number(&low)
-            .unwrap_or(25.0)
-            .clamp(-40.0, 200.0);
-        state.push_undo_snapshot();
-        state.scene_3d.t_ambient_k = amb + 273.15;
-        state.run_3d_solver();
-        let tmax = state
-            .solution_3d
-            .as_ref()
-            .map(|s| s.t_max_k - 273.15)
-            .unwrap_or(0.0);
-        return if is_ko {
-            format!("외기 온도를 {amb:.1}°C로 변경 → 최고 온도 {tmax:.1}°C")
-        } else {
-            format!("Set ambient temperature to {amb:.1}°C → peak {tmax:.1}°C")
-        };
     }
 
     // 7. Preset / view switching
@@ -1631,7 +1695,7 @@ pub fn execute_assistant_command(state: &mut AppState, raw: &str) -> String {
         state.xray_mode = !state.xray_mode;
         return if is_ko {
             format!(
-                "X-Ray 투시 모드를 {}했습니다.",
+                "X-Ray 투시 모드를 {}습니다.",
                 if state.xray_mode { "켰" } else { "껐" }
             )
         } else {
@@ -1786,5 +1850,110 @@ mod tests {
 
         let r_fb = execute_assistant_command(&mut state, "알 수 없는 말");
         assert!(r_fb.contains("예시 명령"));
+    }
+
+    #[test]
+    fn mass_of_an_imported_part_comes_from_its_mesh() {
+        let mut sc = ThermalScene3D::from_preset(ThermalPreset3D::InsulatedSteamPipe);
+        let (exact, _) = compute_scene_mass_and_cost(&sc);
+        for b in &mut sc.bodies {
+            b.shape = VolumeShape::CustomMesh;
+        }
+        let (from_mesh, _) = compute_scene_mass_and_cost(&sc);
+        // Facetted cylinders are slightly smaller than round ones.
+        assert!(
+            (from_mesh / exact - 1.0).abs() < 0.05,
+            "{from_mesh} g vs {exact} g"
+        );
+        let mut open = sc.bodies[0].mesh.clone();
+        assert!(mesh_volume_m3(&open).1);
+        open.indices.truncate(open.indices.len() / 2);
+        assert!(!mesh_volume_m3(&open).1);
+    }
+
+    #[test]
+    fn numbers_in_commands_keep_sign_and_grouping() {
+        assert_eq!(extract_numbers("외기 -10도"), [-10.0]);
+        assert_eq!(extract_numbers("65-70도"), [65.0, 70.0]);
+        assert_eq!(extract_numbers("발열 1,200w"), [1200.0]);
+        assert_eq!(extract_numbers("3,5 and 2.5."), [3.0, 5.0, 2.5]);
+        assert!(extract_numbers("구리").is_empty());
+    }
+
+    #[test]
+    fn ambient_commands_change_the_ambient_not_the_goal() {
+        let mut st = AppState::default();
+        let goal = st.target_temp_goal_c;
+        execute_assistant_command(&mut st, "외기 온도 10도로 낮춰");
+        assert!((st.scene_3d.t_ambient_k - 283.15).abs() < 1e-9);
+        assert_eq!(st.target_temp_goal_c, goal);
+        execute_assistant_command(&mut st, "외기 영하 10도");
+        assert!((st.scene_3d.t_ambient_k - 263.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn power_command_sets_the_total_and_keeps_proportions() {
+        let mut st = AppState::default();
+        st.scene_3d = ThermalScene3D::from_preset(ThermalPreset3D::BatteryPackCooling);
+        let loads = |st: &AppState| -> Vec<f64> {
+            st.scene_3d.bodies.iter().map(|b| b.heat_power_w).collect()
+        };
+        let before = loads(&st);
+        assert!(before.iter().filter(|q| **q > 0.0).count() > 1);
+        let k = 100.0 / before.iter().sum::<f64>();
+        execute_assistant_command(&mut st, "발열 100W");
+        for (new, old) in loads(&st).iter().zip(&before) {
+            assert!((new - k * old).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_failed_solve_is_reported_instead_of_zero_degrees() {
+        let mut st = AppState::default();
+        st.scene_3d.bodies.clear();
+        let reply = execute_assistant_command(&mut st, "조용한 팬");
+        assert!(!reply.contains("0.0°C"), "{reply}");
+    }
+
+    #[test]
+    fn snapshots_have_unique_slots_and_restore_the_whole_model() {
+        let mut st = AppState::default();
+        capture_design_snapshot(&mut st);
+        capture_design_snapshot(&mut st);
+        st.design_snapshots.remove(0);
+        capture_design_snapshot(&mut st);
+        let mut slots: Vec<usize> = st.design_snapshots.iter().map(|s| s.slot).collect();
+        slots.sort();
+        assert_eq!(slots, [0, 1]);
+
+        // Nothing is stored while the result on screen belongs to other inputs.
+        st.scene_3d.t_ambient_k += 5.0;
+        capture_design_snapshot(&mut st);
+        assert_eq!(st.design_snapshots.len(), 2);
+
+        let snap = st.design_snapshots[0].state.clone();
+        st.replace_scene(
+            ThermalScene3D::from_preset(ThermalPreset3D::BatteryPackCooling),
+            Some(ThermalPreset3D::BatteryPackCooling),
+        );
+        st.restore_snapshot(snap);
+        assert!(st.is_parametric_heatsink());
+    }
+
+    #[test]
+    fn cad_wizard_keeps_small_loads_and_moves_the_assumed_source() {
+        let mut sc = ThermalScene3D::from_preset(ThermalPreset3D::CpuFinnedHeatsink);
+        sc.bodies[0].heat_power_w = 5.0;
+        sc.bodies[2].custom_material = Some(SolidMaterial::preset(SolidMaterialId::AbsPlastic));
+        sc.h_conv_w_m2_k = 41.0;
+        let mut wiz = CadImportWizardState::from_scene(&sc);
+        assert_eq!(wiz.heat_power_w, 5.0);
+        wiz.heat_body_idx = 2;
+        wiz.heat_material = SolidMaterialId::CopperC10200;
+        wiz.apply_to(&mut sc);
+        assert_eq!(sc.bodies[0].heat_power_w, 0.0);
+        assert_eq!(sc.bodies[2].heat_power_w, 5.0);
+        assert!(sc.bodies[2].effective_material().k_300_w_m_k > 300.0);
+        assert_eq!(sc.h_conv_w_m2_k, 41.0);
     }
 }

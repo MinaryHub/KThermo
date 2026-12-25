@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fluids::{state_pt, FluidKind};
+use crate::fluids::{saturation_temperature, state_pt, FluidKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CfdFlowAxis {
@@ -171,6 +171,9 @@ pub struct CfdSliceGeometry {
     pub wetted_perim_m: Vec<f64>,
     pub void_fraction: Vec<f64>,
     pub d_hydraulic_m: Vec<f64>,
+    /// Area-weighted aspect ratio `short / long` (`0..=1`) of the open passages in each slice
+    /// (`1` = square duct, `-> 0` = parallel plates / deep fin channel).
+    pub aspect_ratio: Vec<f64>,
 }
 
 impl CfdSliceGeometry {
@@ -182,95 +185,160 @@ impl CfdSliceGeometry {
         cfg: &ChannelCfdConfig,
     ) -> Self {
         let [nx, ny, nz] = dims;
-        let dx = cell_size[0] as f64;
-        let dy = cell_size[1] as f64;
-        let dz = cell_size[2] as f64;
-        let clearance = cfg.duct_clearance_m.max(0.001);
-
+        let [dx, dy, dz] = cell_size.map(f64::from);
         let is_y = cfg.axis.is_y_axis();
+        // Transverse axis `t` (X for a Y-directed flow and vice versa)
+        let (n_slices, ds, nt, dt) = if is_y {
+            (ny, dy, nx, dx)
+        } else {
+            (nx, dx, ny, dy)
+        };
+        Self::from_cross_sections(
+            n_slices,
+            ds,
+            &vec![dt; nt],
+            &vec![dz; nz],
+            cfg,
+            |s, it, iz| {
+                let (ix, iy) = if is_y { (it, s) } else { (s, it) };
+                cell_body[ix + iy * nx + iz * nx * ny].is_none()
+            },
+        )
+    }
+
+    /// Geometry of `n_slices` slices of thickness `ds` from their cross-sections. `widths_t` and
+    /// `widths_z` are the cell sizes across the flow, which may differ from cell to cell, and
+    /// `is_open(slice, it, iz)` tells whether fluid passes a cell (slices in grid order).
+    pub fn from_cross_sections(
+        n_slices: usize,
+        ds: f64,
+        widths_t: &[f64],
+        widths_z: &[f64],
+        cfg: &ChannelCfdConfig,
+        is_open: impl Fn(usize, usize, usize) -> bool,
+    ) -> Self {
+        // `0` is a legitimate input: fins touching the shroud (fully ducted, no top bypass).
+        let clearance = cfg.duct_clearance_m.max(0.0);
         let rev = cfg.axis.is_reversed();
-        let n_slices = if is_y { ny } else { nx };
-        let ds = if is_y { dy } else { dx };
-        let span_perp = if is_y { nx as f64 * dx } else { ny as f64 * dy };
-        let cell_face = if is_y { dx * dz } else { dy * dz };
-        let dom_height = nz as f64 * dz;
-        let frontal_area_m2 = (span_perp * (dom_height + clearance)).max(1e-6);
+        let (nt, nz) = (widths_t.len(), widths_z.len());
+        let span_perp: f64 = widths_t.iter().sum();
+        let dom_height: f64 = widths_z.iter().sum();
+        let frontal_area_m2 = (span_perp * (dom_height + clearance)).max(1e-12);
         let extra_area = span_perp * clearance;
-        // Shroud ceiling + two side walls of the clearance gap contribute to wetted perimeter
-        let shroud_perim = span_perp + 2.0 * (dom_height + clearance);
 
         let mut open_area_m2 = vec![0.0; n_slices];
         let mut wetted_perim_m = vec![0.0; n_slices];
         let mut void_fraction = vec![0.0; n_slices];
         let mut d_hydraulic_m = vec![0.0; n_slices];
+        let mut aspect_ratio = vec![0.0; n_slices];
 
+        let mut open = vec![false; nt * nz];
+        let mut run_h = vec![0.0_f64; nt * nz];
         for s_stream in 0..n_slices {
             let s_grid = if rev {
                 n_slices - 1 - s_stream
             } else {
                 s_stream
             };
-            let mut open_cells = 0usize;
-            let mut solid_fluid_edges = 0.0;
-
-            if is_y {
-                for iz in 0..nz {
-                    for ix in 0..nx {
-                        let g = ix + s_grid * nx + iz * nx * ny;
-                        if cell_body[g].is_none() {
-                            open_cells += 1;
-                        } else {
-                            // Count solid-to-fluid perimeter edges in the XZ cross-section
-                            if ix == 0 || cell_body[(ix - 1) + s_grid * nx + iz * nx * ny].is_none()
-                            {
-                                solid_fluid_edges += dz;
-                            }
-                            if ix + 1 == nx
-                                || cell_body[(ix + 1) + s_grid * nx + iz * nx * ny].is_none()
-                            {
-                                solid_fluid_edges += dz;
-                            }
-                            if iz + 1 == nz
-                                || cell_body[ix + s_grid * nx + (iz + 1) * nx * ny].is_none()
-                            {
-                                solid_fluid_edges += dx;
-                            }
-                        }
-                    }
-                }
-            } else {
-                for iz in 0..nz {
-                    for iy in 0..ny {
-                        let g = s_grid + iy * nx + iz * nx * ny;
-                        if cell_body[g].is_none() {
-                            open_cells += 1;
-                        } else {
-                            if iy == 0 || cell_body[s_grid + (iy - 1) * nx + iz * nx * ny].is_none()
-                            {
-                                solid_fluid_edges += dz;
-                            }
-                            if iy + 1 == ny
-                                || cell_body[s_grid + (iy + 1) * nx + iz * nx * ny].is_none()
-                            {
-                                solid_fluid_edges += dz;
-                            }
-                            if iz + 1 == nz
-                                || cell_body[s_grid + iy * nx + (iz + 1) * nx * ny].is_none()
-                            {
-                                solid_fluid_edges += dy;
-                            }
-                        }
-                    }
+            for iz in 0..nz {
+                for it in 0..nt {
+                    open[it + iz * nt] = is_open(s_grid, it, iz);
                 }
             }
 
-            let a_open = (open_cells as f64 * cell_face + extra_area).max(0.08 * frontal_area_m2);
-            let pw = (solid_fluid_edges + shroud_perim).max(1e-4);
-            let dh = (4.0 * a_open / pw).clamp(0.001, 0.5);
+            // Wetted perimeter = the whole outline of the open cross-section: every edge between an
+            // open cell and a solid cell or a duct wall (floor and side walls), plus the clearance
+            // strip under the shroud (ceiling, its two sides, and the solid tops below it).
+            let mut cell_area = 0.0;
+            let mut perim = 0.0;
+            for (iz, &dz) in widths_z.iter().enumerate() {
+                for (it, &dt) in widths_t.iter().enumerate() {
+                    if !open[it + iz * nt] {
+                        continue;
+                    }
+                    cell_area += dt * dz;
+                    if it == 0 || !open[it - 1 + iz * nt] {
+                        perim += dz;
+                    }
+                    if it + 1 == nt || !open[it + 1 + iz * nt] {
+                        perim += dz;
+                    }
+                    if iz == 0 || !open[it + (iz - 1) * nt] {
+                        perim += dt;
+                    }
+                    if iz + 1 < nz && !open[it + (iz + 1) * nt] {
+                        perim += dt;
+                    }
+                }
+            }
+            for (it, &dt) in widths_t.iter().enumerate() {
+                let top_open = nz > 0 && open[it + (nz - 1) * nt];
+                if clearance > 0.0 {
+                    perim += dt; // shroud ceiling
+                    if !top_open {
+                        perim += dt; // solid top facing the bypass gap
+                    }
+                } else if top_open {
+                    perim += dt; // shroud directly on top of the open channel
+                }
+            }
+            perim += 2.0 * clearance;
+
+            // Area-weighted passage aspect ratio from the local open run lengths (width x height).
+            for iz in 0..nz {
+                let mut it = 0;
+                while it < nt {
+                    let start = it;
+                    while it < nt && open[it + iz * nt] {
+                        it += 1;
+                    }
+                    let width: f64 = widths_t[start..it].iter().sum();
+                    run_h[start + iz * nt..it + iz * nt].fill(width);
+                    it += 1;
+                }
+            }
+            let mut alpha_sum = 0.0;
+            for (it, &dt) in widths_t.iter().enumerate() {
+                let mut iz = 0;
+                let mut top_run = 0.0;
+                while iz < nz {
+                    let start = iz;
+                    while iz < nz && open[it + iz * nt] {
+                        iz += 1;
+                    }
+                    let mut height: f64 = widths_z[start..iz].iter().sum();
+                    if iz == nz {
+                        top_run = height;
+                        height += clearance;
+                    }
+                    for k in start..iz {
+                        let w = run_h[it + k * nt];
+                        alpha_sum += dt * widths_z[k] * w.min(height) / w.max(height).max(1e-12);
+                    }
+                    iz += 1;
+                }
+                let gap_h = clearance + top_run;
+                alpha_sum +=
+                    clearance * dt * span_perp.min(gap_h) / span_perp.max(gap_h).max(1e-12);
+            }
+
+            let a_geo = cell_area + extra_area;
+            // A fully blocked slice still needs a finite area: keep an 8 % leakage path.
+            let a_open = a_geo.max(0.08 * frontal_area_m2);
+            let pw = if perim > 0.0 {
+                perim
+            } else {
+                2.0 * (span_perp + dom_height + clearance)
+            };
             open_area_m2[s_stream] = a_open;
             wetted_perim_m[s_stream] = pw;
             void_fraction[s_stream] = (a_open / frontal_area_m2).clamp(0.08, 1.0);
-            d_hydraulic_m[s_stream] = dh;
+            d_hydraulic_m[s_stream] = (4.0 * a_open / pw.max(1e-9)).max(1e-6);
+            aspect_ratio[s_stream] = if a_geo > 0.0 {
+                (alpha_sum / a_geo).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
 
         Self {
@@ -281,6 +349,7 @@ impl CfdSliceGeometry {
             wetted_perim_m,
             void_fraction,
             d_hydraulic_m,
+            aspect_ratio,
         }
     }
 
@@ -293,6 +362,51 @@ impl CfdSliceGeometry {
             raw.min(self.n_slices.saturating_sub(1))
         }
     }
+}
+
+/// Fully developed laminar Fanning `f Re` of a rectangular duct with aspect ratio `alpha = short/long`
+/// (Shah & London 1978, eq. 341): `24` for parallel plates, `14.23` for a square duct.
+fn shah_london_f_re(alpha: f64) -> f64 {
+    let a = alpha.clamp(0.0, 1.0);
+    24.0 * (1.0 - a * (1.3553 - a * (1.9467 - a * (1.7012 - a * (0.9564 - 0.2537 * a)))))
+}
+
+/// Fully developed laminar `Nu_T` (all walls at one temperature) of a rectangular duct
+/// (Shah & London 1978, eq. 346): `7.541` for parallel plates, `2.976` for a square duct.
+fn shah_london_nu_t(alpha: f64) -> f64 {
+    let a = alpha.clamp(0.0, 1.0);
+    7.541 * (1.0 - a * (2.610 - a * (4.970 - a * (5.119 - a * (2.702 - 0.548 * a)))))
+}
+
+/// Length-averaged Fanning `f_app Re` between the inlet and `x_plus = x / (D_h Re)` for a developing
+/// laminar flow (Shah 1978, `K(inf)` and `C'` tabulated for rectangular ducts by Shah & London).
+pub(crate) fn shah_apparent_f_re(x_plus: f64, alpha: f64) -> f64 {
+    const TAB: [(f64, f64, f64); 4] = [
+        (0.0, 0.674, 2.9e-5),
+        (0.2, 0.931, 7.6e-5),
+        (0.5, 1.28, 2.1e-4),
+        (1.0, 1.43, 2.9e-4),
+    ];
+    let a = alpha.clamp(0.0, 1.0);
+    let k = TAB[1..].iter().position(|t| a <= t.0).unwrap_or(2);
+    let (lo, hi) = (TAB[k], TAB[k + 1]);
+    let w = (a - lo.0) / (hi.0 - lo.0);
+    let k_inf = lo.1 + w * (hi.1 - lo.1);
+    let c = lo.2 + w * (hi.2 - lo.2);
+    let x = x_plus.max(1e-12);
+    let entry = 3.44 / x.sqrt();
+    entry + (k_inf / (4.0 * x) + shah_london_f_re(a) - entry) / (1.0 + c / (x * x))
+}
+
+/// Length-averaged laminar Nusselt number between the inlet and `x_star = x / (D_h Re Pr)`.
+/// Parallel plates follow Stephan's simultaneously developing solution; the thermal boundary layer near
+/// the inlet does not feel the duct shape, so other aspect ratios only swap the fully developed level.
+pub(crate) fn laminar_mean_nusselt(x_star: f64, pr: f64, alpha: f64) -> f64 {
+    const NU_PLATES: f64 = 7.541;
+    let x = x_star.max(1e-12);
+    let entrance = 0.024 * x.powf(-1.14) / (1.0 + 0.0358 * pr.powf(0.17) * x.powf(-0.64));
+    let nu_fd = shah_london_nu_t(alpha);
+    (nu_fd * nu_fd + entrance * (entrance + 2.0 * NU_PLATES)).sqrt()
 }
 
 /// Evaluates friction factor, pressure drop, developing `h(x)`, and streamwise `T_fluid(x)`
@@ -324,13 +438,23 @@ pub fn evaluate_channel_cfd(
     let dt_est = (q_total_est / (m_dot * cp_in)).clamp(-80.0, 250.0);
     let t_mean = (t_in + 0.5 * dt_est).clamp(150.0, 1500.0);
 
-    let st = state_pt(cfg.fluid, p_op, t_mean).unwrap_or(st_in);
+    // A coolant that enters as a liquid stays a liquid here: boiling is not modelled, so evaluating
+    // steam properties past saturation would only blow the channel velocity up ~1000x.
+    let t_sat = saturation_temperature(cfg.fluid, p_op).ok();
+    let boils = t_sat.is_some_and(|ts| t_in < ts && t_in + 2.0 * (t_mean - t_in) > ts);
+    let t_prop = match t_sat {
+        Some(ts) if t_in < ts => t_mean.min(ts - 0.5).max(t_in),
+        _ => t_mean,
+    };
+    let st = state_pt(cfg.fluid, p_op, t_prop).unwrap_or(st_in);
     let rho = st.rho_kg_m3.max(0.05);
     let mu = st.mu_pa_s.max(1e-7);
     let k_f = st.k_w_m_k.max(1e-4);
     let cp = st.cp_j_kg_k.max(200.0);
     let pr = st.prandtl.clamp(0.1, 200.0);
-    let m_dot = (rho * v_dot).max(1e-6);
+    // Mass is conserved along the duct: `m_dot` is fixed by the inlet state, the heated gas then
+    // speeds up by `rho_in / rho`.
+    let v_dot_ch = m_dot / rho;
 
     let mut slices = Vec::with_capacity(geom.n_slices);
     let mut t_cur = t_in;
@@ -346,14 +470,19 @@ pub fn evaluate_channel_cfd(
         let a_open = geom.open_area_m2[s];
         let dh = geom.d_hydraulic_m[s];
         let sigma = geom.void_fraction[s];
-        let u_ch = (v_dot / a_open).clamp(0.05, 120.0);
+        let alpha = geom.aspect_ratio.get(s).copied().unwrap_or(0.0);
+        let u_ch = v_dot_ch / a_open;
         let re = (rho * u_ch * dh / mu).max(1.0);
+        let (x1, x2) = (s as f64 * geom.ds, (s as f64 + 1.0) * geom.ds);
+        // The entrance correlations are averages from the inlet to `x`; the share of one slice is the
+        // difference of `x * average(x)` over it, which makes the channel total independent of slicing.
+        let slice_mean = |avg_to: &dyn Fn(f64) -> f64| -> f64 {
+            let head = if x1 > 0.0 { x1 * avg_to(x1) } else { 0.0 };
+            (x2 * avg_to(x2) - head) / (x2 - x1).max(1e-12)
+        };
 
-        // Shah-London developing laminar rectangular duct vs Gnielinski turbulent
-        let x_plus = (x_m / (dh * re)).max(1e-5);
-        // High-aspect-ratio parallel-plate/fin channels approach f*Re ≈ 76..86
-        let f_re_fd = 64.0 + 24.0 * (1.0 - sigma).clamp(0.0, 1.0);
-        let f_lam = (((3.44 / x_plus.sqrt()).powi(2) + f_re_fd * f_re_fd).sqrt() / re).min(10.0);
+        // Shah-London developing laminar rectangular duct vs Petukhov turbulent (Darcy friction factor)
+        let f_lam = 4.0 * slice_mean(&|x| shah_apparent_f_re(x / (dh * re), alpha)) / re;
         let f_turb = (0.790 * re.max(2300.0).ln() - 1.64).powi(-2);
 
         let f_darcy = if re <= 2100.0 {
@@ -366,8 +495,7 @@ pub fn evaluate_channel_cfd(
         };
 
         // Developing Nusselt number
-        let x_star = (x_m / (dh * re * pr)).max(1e-5);
-        let nu_lam = (7.54_f64.powi(3) + (1.841 / x_star.cbrt()).powi(3)).cbrt();
+        let nu_lam = slice_mean(&|x| laminar_mean_nusselt(x / (dh * re * pr), pr, alpha));
         let nu_turb_fd = {
             let f8 = f_turb / 8.0;
             (f8 * (re.max(2300.0) - 1000.0) * pr)
@@ -384,13 +512,13 @@ pub fn evaluate_channel_cfd(
             nu_lam * (1.0 - w) + nu_turb * w
         };
 
-        let h_loc = (nu * k_f / dh).clamp(2.0, 25_000.0);
+        let h_loc = (nu * k_f / dh).clamp(2.0, 1.0e6);
         let slice_dp = f_darcy * (geom.ds / dh) * 0.5 * rho * u_ch * u_ch;
         dp_fric += slice_dp;
 
         // Mid-slice fluid bulk temperature after half of slice heat transfer
         let q_s = q_slice_w.get(s).copied().unwrap_or(0.0);
-        let dt_slice = (q_s / (m_dot * cp)).clamp(-25.0, 80.0);
+        let dt_slice = q_s / (m_dot * cp);
         let t_mid = (t_cur + 0.5 * dt_slice).clamp(120.0, 2500.0);
         t_cur = (t_cur + dt_slice).clamp(120.0, 2500.0);
 
@@ -433,7 +561,7 @@ pub fn evaluate_channel_cfd(
         sl.cumulative_dp_pa += minor_dp * frac;
     }
 
-    let (regime_ko, regime_en) = if mean_re < 2100.0 {
+    let (mut regime_ko, mut regime_en) = if mean_re < 2100.0 {
         (
             format!("층류 발달유동 (Laminar, Re={mean_re:.0})"),
             format!("Developing Laminar (Re={mean_re:.0})"),
@@ -449,6 +577,10 @@ pub fn evaluate_channel_cfd(
             format!("Turbulent Forced Flow (Re={mean_re:.0})"),
         )
     };
+    if boils {
+        regime_ko.push_str(" ⚠ 냉매 포화온도 초과 (비등 미모델링)");
+        regime_en.push_str(" ⚠ coolant exceeds saturation (boiling not modelled)");
+    }
 
     let mut flow_arrows = Vec::new();
     if build_arrows {
@@ -994,5 +1126,359 @@ mod tests {
             assert!(sl.points.first().unwrap().arc_norm <= 0.01);
             assert!(sl.points.last().unwrap().arc_norm >= 0.99);
         }
+    }
+
+    // ----- Independent references: Shah & London (1978) laminar ducts, Gnielinski, 1st law -----
+
+    /// Builds an empty (solid-free) rectangular duct along `+Y` whose full height is
+    /// `cells * dz + clearance`.
+    fn duct_case(
+        width_m: f64,
+        height_m: f64,
+        length_m: f64,
+        n_slices: usize,
+        cfg: &ChannelCfdConfig,
+    ) -> (CfdSliceGeometry, Vec<Option<usize>>, [usize; 3], [f32; 3]) {
+        let dims = [8, n_slices, 8];
+        let cell = [
+            (width_m / 8.0) as f32,
+            (length_m / n_slices as f64) as f32,
+            ((height_m - cfg.duct_clearance_m) / 8.0) as f32,
+        ];
+        let body = vec![None; dims[0] * dims[1] * dims[2]];
+        let geom = CfdSliceGeometry::from_voxel_grid(&body, dims, cell, cfg);
+        (geom, body, dims, cell)
+    }
+
+    fn run_duct(
+        width_m: f64,
+        height_m: f64,
+        length_m: f64,
+        n_slices: usize,
+        cfg: &ChannelCfdConfig,
+        q_total_w: f64,
+    ) -> ChannelCfdResult {
+        let (geom, body, dims, cell) = duct_case(width_m, height_m, length_m, n_slices, cfg);
+        let q = vec![q_total_w / n_slices as f64; n_slices];
+        evaluate_channel_cfd(&geom, cfg, &q, &body, dims, [0.0; 3], cell, false)
+    }
+
+    fn air_cfg(u: f64) -> ChannelCfdConfig {
+        ChannelCfdConfig {
+            enabled: true,
+            fluid: FluidKind::Air,
+            axis: CfdFlowAxis::PosY,
+            inlet_velocity_m_s: u,
+            t_inlet_k: 298.15,
+            pressure_pa: 101_325.0,
+            duct_clearance_m: 0.002,
+        }
+    }
+
+    /// `rho, mu` recovered from the reported result only, so the friction check does not
+    /// depend on the property library.
+    fn rho_mu(r: &ChannelCfdResult) -> (f64, f64) {
+        let s = &r.slices[0];
+        let rho = r.mass_flow_kg_s / (s.velocity_m_s * s.open_area_m2);
+        (
+            rho,
+            rho * s.velocity_m_s * s.d_hydraulic_m / s.reynolds.max(1e-12),
+        )
+    }
+
+    #[test]
+    fn empty_duct_hydraulic_diameter_equals_four_area_over_wetted_perimeter() {
+        // 40 x 20 mm duct: D_h = 2ab/(a+b) = 26.667 mm
+        let cfg = air_cfg(1.0);
+        let (geom, ..) = duct_case(0.040, 0.020, 0.10, 10, &cfg);
+        let exact = 2.0 * 0.040 * 0.020 / (0.040 + 0.020);
+        assert!(
+            (geom.d_hydraulic_m[4] / exact - 1.0).abs() < 1e-3,
+            "D_h = {} m, exact {exact} m",
+            geom.d_hydraulic_m[4]
+        );
+    }
+
+    #[test]
+    fn shrouded_fin_channel_hydraulic_diameter_is_that_of_one_channel() {
+        // 5 fins (1 cell thick) touching the shroud -> 4 inner channels 3 cells wide, plus 2 edge
+        // channels, all bounded by the floor, the shroud and the fins.
+        let dims = [25, 4, 10];
+        let cell = [0.001_f32, 0.01, 0.001];
+        let mut body = vec![None; dims[0] * dims[1] * dims[2]];
+        let is_fin = |ix: usize| ix % 5 == 2;
+        for iz in 0..dims[2] {
+            for iy in 0..dims[1] {
+                for ix in (0..dims[0]).filter(|&ix| is_fin(ix)) {
+                    body[ix + iy * dims[0] + iz * dims[0] * dims[1]] = Some(0);
+                }
+            }
+        }
+        let cfg = ChannelCfdConfig {
+            duct_clearance_m: 0.0,
+            ..air_cfg(1.0)
+        };
+        let geom = CfdSliceGeometry::from_voxel_grid(&body, dims, cell, &cfg);
+        // open area = 20 columns x 10 mm; perimeter = 4 channels (4 mm wide) + 2 edges (2 mm wide)
+        let area = 20e-3 * 10e-3;
+        let perim = 4.0 * 2.0 * (4e-3 + 10e-3) + 2.0 * 2.0 * (2e-3 + 10e-3);
+        let exact = 4.0 * area / perim;
+        assert!((geom.open_area_m2[1] / area - 1.0).abs() < 1e-3);
+        assert!(
+            (geom.d_hydraulic_m[1] / exact - 1.0).abs() < 1e-3,
+            "D_h = {} m, exact {exact} m",
+            geom.d_hydraulic_m[1]
+        );
+    }
+
+    #[test]
+    fn microchannel_hydraulic_diameter_is_not_clamped_to_one_millimetre() {
+        // 0.4 mm x 0.4 mm water microchannel, D_h = 0.4 mm
+        let cfg = ChannelCfdConfig {
+            fluid: FluidKind::Water,
+            duct_clearance_m: 0.0,
+            ..air_cfg(0.5)
+        };
+        let (geom, ..) = duct_case(0.4e-3, 0.4e-3, 0.02, 10, &cfg);
+        assert!(
+            (geom.d_hydraulic_m[3] / 0.4e-3 - 1.0).abs() < 1e-3,
+            "D_h = {} m",
+            geom.d_hydraulic_m[3]
+        );
+    }
+
+    #[test]
+    fn fully_developed_laminar_friction_matches_shah_london_tables() {
+        // Shah & London (1978) Table 42: Fanning f*Re for rectangular ducts, L_T boundary.
+        // The Hagenbach entrance loss K(inf) (0.67..1.43) is < 0.4 % for this L/(D Re).
+        for (alpha, f_re_fanning) in [
+            (1.0, 14.227),
+            (0.5, 15.548),
+            (0.25, 18.233),
+            (0.125, 20.585),
+        ] {
+            let h = 0.010;
+            let w = h / alpha;
+            let r = run_duct(w, h, 60.0, 60, &air_cfg(0.10), 0.0);
+            let (rho, mu) = rho_mu(&r);
+            let s = &r.slices[0];
+            let re = rho * s.velocity_m_s * s.d_hydraulic_m / mu;
+            let exact = 4.0 * f_re_fanning / re
+                * (60.0 / s.d_hydraulic_m)
+                * 0.5
+                * rho
+                * s.velocity_m_s
+                * s.velocity_m_s;
+            let err = r.friction_dp_pa / exact - 1.0;
+            assert!(
+                err.abs() < 0.015,
+                "alpha={alpha}: dp={} Pa, Shah-London {exact} Pa ({:+.1} %)",
+                r.friction_dp_pa,
+                err * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn developing_laminar_apparent_friction_matches_shah_parallel_plate_correlation() {
+        // Shah (1978), parallel plates: f_app Re = 3.44/sqrt(x+)
+        //   + (24 + 0.674/(4 x+) - 3.44/sqrt(x+)) / (1 + 2.9e-5 / x+^2)   (Fanning)
+        let (w, h) = (0.40, 0.004);
+        let l = 0.05;
+        let r = run_duct(w, h, l, 50, &air_cfg(2.0), 0.0);
+        let (rho, mu) = rho_mu(&r);
+        let s = &r.slices[0];
+        let (u, d) = (s.velocity_m_s, s.d_hydraulic_m);
+        let re = rho * u * d / mu;
+        let xp = l / (d * re);
+        let a = 3.44 / xp.sqrt();
+        let f_app = (a + (24.0 + 0.674 / (4.0 * xp) - a) / (1.0 + 2.9e-5 / (xp * xp))) / re;
+        let exact = 4.0 * f_app * (l / d) * 0.5 * rho * u * u;
+        let err = r.friction_dp_pa / exact - 1.0;
+        assert!(
+            err.abs() < 0.03,
+            "x+={xp:.4}: dp={} Pa, Shah {exact} Pa ({:+.1} %)",
+            r.friction_dp_pa,
+            err * 100.0
+        );
+    }
+
+    #[test]
+    fn friction_and_heat_transfer_do_not_depend_on_streamwise_slicing() {
+        let coarse = run_duct(0.05, 0.005, 0.10, 8, &air_cfg(1.5), 0.0);
+        let fine = run_duct(0.05, 0.005, 0.10, 128, &air_cfg(1.5), 0.0);
+        let e_dp = coarse.friction_dp_pa / fine.friction_dp_pa - 1.0;
+        let e_h = coarse.mean_h_w_m2_k / fine.mean_h_w_m2_k - 1.0;
+        assert!(
+            e_dp.abs() < 1e-6,
+            "friction differs by {:.2} %",
+            e_dp * 100.0
+        );
+        assert!(e_h.abs() < 1e-6, "mean h differs by {:.2} %", e_h * 100.0);
+    }
+
+    #[test]
+    fn fully_developed_laminar_nusselt_matches_shah_london_tables() {
+        // Shah & London (1978) Table 42: Nu_T, four walls at uniform temperature
+        for (alpha, nu_t) in [(1.0, 2.976), (0.5, 3.391), (0.25, 4.439), (0.125, 5.597)] {
+            let h = 0.010;
+            let r = run_duct(h / alpha, h, 60.0, 60, &air_cfg(0.10), 0.0);
+            let nu = r.slices.last().unwrap().nusselt;
+            assert!(
+                (nu / nu_t - 1.0).abs() < 0.015,
+                "alpha={alpha}: Nu={nu}, Shah-London {nu_t}"
+            );
+        }
+    }
+
+    #[test]
+    fn mean_nusselt_in_thermal_entrance_matches_stephan_parallel_plate_correlation() {
+        // Stephan (1959), simultaneously developing flow between isothermal plates, 0.1<Pr<1000:
+        //   Nu_m = 7.55 + 0.024 x*^-1.14 / (1 + 0.0358 Pr^0.17 x*^-0.64)
+        let (w, h, l) = (0.60, 0.004, 0.05);
+        for u in [0.6, 2.0, 3.5] {
+            let r = run_duct(w, h, l, 50, &air_cfg(u), 0.0);
+            let s = &r.slices[0];
+            let xs = l / (s.d_hydraulic_m * s.reynolds * r.prandtl);
+            let nu_ref = 7.55
+                + 0.024 * xs.powf(-1.14) / (1.0 + 0.0358 * r.prandtl.powf(0.17) * xs.powf(-0.64));
+            let nu = r.slices.iter().map(|s| s.nusselt).sum::<f64>() / r.slices.len() as f64;
+            assert!(
+                (nu / nu_ref - 1.0).abs() < 0.03,
+                "u={u} x*={xs:.4}: Nu_m={nu:.2}, Stephan {nu_ref:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn turbulent_friction_and_nusselt_match_petukhov_gnielinski() {
+        // Re ~ 2.5e4 in a square duct, L/D = 100
+        let r = run_duct(0.04, 0.04, 4.0, 100, &air_cfg(10.0), 0.0);
+        let (rho, mu) = rho_mu(&r);
+        let s = r.slices.last().unwrap();
+        let re = rho * s.velocity_m_s * s.d_hydraulic_m / mu;
+        assert!(re > 1.0e4);
+        let f = (0.790 * re.ln() - 1.64).powi(-2);
+        let dp = f * (4.0 / s.d_hydraulic_m) * 0.5 * rho * s.velocity_m_s.powi(2);
+        let pr = r.prandtl;
+        let nu = (f / 8.0) * (re - 1000.0) * pr
+            / (1.0 + 12.7 * (f / 8.0).sqrt() * (pr.powf(2.0 / 3.0) - 1.0));
+        assert!((r.friction_dp_pa / dp - 1.0).abs() < 0.01);
+        assert!((s.nusselt / nu - 1.0).abs() < 0.03, "{} vs {nu}", s.nusselt);
+    }
+
+    #[test]
+    fn coolant_enthalpy_rise_equals_wall_heat_even_for_large_per_slice_heating() {
+        // First law: m_dot * cp * (T_out - T_in) = Q, with m_dot = rho(T_in) * u_in * A.
+        let cfg = air_cfg(0.5);
+        let (w, h) = (0.04, 0.02);
+        let q = 300.0;
+        let r = run_duct(w, h, 0.10, 5, &cfg, q);
+        let inlet = state_pt(FluidKind::Air, cfg.pressure_pa, cfg.t_inlet_k).unwrap();
+        let m_dot = inlet.rho_kg_m3 * cfg.inlet_velocity_m_s * w * h;
+        assert!(
+            (r.mass_flow_kg_s / m_dot - 1.0).abs() < 1e-4,
+            "mass flow {} kg/s, inlet rho*u*A = {m_dot} kg/s",
+            r.mass_flow_kg_s
+        );
+        // cp of air between 298 K and the outlet stays within 1005..1190 J/kg/K
+        let cp_eff = q / (r.mass_flow_kg_s * r.delta_t_fluid_k);
+        assert!(
+            (1000.0..1200.0).contains(&cp_eff),
+            "Q/(m dT) = {cp_eff} J/kg/K is not a possible cp of air (dT = {} K)",
+            r.delta_t_fluid_k
+        );
+    }
+
+    #[test]
+    fn channel_velocity_satisfies_continuity_in_every_slice() {
+        let dims = [10, 6, 10];
+        let cell = [0.002_f32, 0.004, 0.002];
+        let mut body = vec![None; 600];
+        for iz in 0..10 {
+            for iy in 2..4 {
+                for ix in 0..9 {
+                    body[ix + iy * 10 + iz * 60] = Some(0);
+                }
+            }
+        }
+        let cfg = ChannelCfdConfig {
+            duct_clearance_m: 0.001,
+            ..air_cfg(40.0)
+        };
+        let geom = CfdSliceGeometry::from_voxel_grid(&body, dims, cell, &cfg);
+        let r = evaluate_channel_cfd(&geom, &cfg, &[0.0; 6], &body, dims, [0.0; 3], cell, false);
+        let flux0 = r.slices[0].velocity_m_s * r.slices[0].open_area_m2;
+        for s in &r.slices {
+            assert!(
+                (s.velocity_m_s * s.open_area_m2 / flux0 - 1.0).abs() < 1e-9,
+                "u*A = {} vs {flux0} m3/s",
+                s.velocity_m_s * s.open_area_m2
+            );
+        }
+    }
+
+    #[test]
+    fn developing_nusselt_matches_muzychka_yovanovich_duct_model_for_all_aspect_ratios() {
+        // Muzychka & Yovanovich (J. Heat Transfer 126, 2004), isothermal walls, length average,
+        // written on sqrt(A); published accuracy +-15 %.
+        let my = |x_star: f64, pr: f64, eps: f64| -> f64 {
+            let pi = std::f64::consts::PI;
+            let d_over_l = 2.0 * eps / (1.0 + eps) / eps.sqrt();
+            let z = x_star * d_over_l * d_over_l;
+            let m = 2.27 + 1.65 * pr.cbrt();
+            let f_pr = 0.564 / (1.0 + (1.664 * pr.powf(1.0 / 6.0)).powf(4.5)).powf(2.0 / 9.0);
+            let f_re = 12.0
+                / (eps.sqrt()
+                    * (1.0 + eps)
+                    * (1.0 - 192.0 * eps / pi.powi(5) * (pi / (2.0 * eps)).tanh()));
+            let entry = 2.0 * f_pr / z.sqrt();
+            let leveque = (1.5 * 0.409 * (f_re / z).cbrt()).powi(5);
+            let fd = (3.24 * (f_re / (8.0 * pi.sqrt() * eps.powf(0.1)))).powi(5);
+            (entry.powf(m) + (leveque + fd).powf(m / 5.0)).powf(1.0 / m) * d_over_l
+        };
+        for fluid in [FluidKind::Air, FluidKind::Water] {
+            for alpha in [1.0_f64, 0.5, 0.2, 0.05] {
+                for l_over_d in [5.0, 20.0, 80.0] {
+                    let h = 0.004_f64;
+                    let d = 2.0 * h / (1.0 + alpha);
+                    let nu_visc: f64 = if fluid == FluidKind::Air {
+                        1.6e-5
+                    } else {
+                        0.9e-6
+                    };
+                    let cfg = ChannelCfdConfig {
+                        fluid,
+                        ..air_cfg((800.0 * nu_visc / d).max(0.05))
+                    };
+                    let l = l_over_d * d;
+                    let r = run_duct(h / alpha, h, l, 40, &cfg, 0.0);
+                    let s = &r.slices[0];
+                    let xs = l / (s.d_hydraulic_m * s.reynolds * r.prandtl);
+                    let nu = r.slices.iter().map(|s| s.nusselt).sum::<f64>() / 40.0;
+                    let nu_ref = my(xs, r.prandtl, alpha);
+                    assert!(
+                        (nu / nu_ref - 1.0).abs() < 0.12,
+                        "{fluid:?} alpha={alpha} x*={xs:.4}: Nu_m={nu:.2}, M&Y {nu_ref:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn liquid_heated_past_saturation_keeps_liquid_velocity_and_is_flagged() {
+        let cfg = ChannelCfdConfig {
+            fluid: FluidKind::Water,
+            ..air_cfg(0.05)
+        };
+        // 1 atm water at 25 C would need > 100 K of sensible heating
+        let r = run_duct(0.02, 0.02, 0.10, 10, &cfg, 15_000.0);
+        assert!(
+            r.max_velocity_m_s < 0.06,
+            "liquid water velocity jumped to {} m/s",
+            r.max_velocity_m_s
+        );
+        assert!(r.regime_en.contains("boiling not modelled"));
     }
 }
