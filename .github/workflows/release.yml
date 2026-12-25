@@ -10,12 +10,33 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Only the job that publishes may write; the others run code from many build dependencies.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  version:
+    name: Version check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # Programs that report an older version than their release would offer the same update forever.
+      - name: The tag must match the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VER="$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)"
+          if [ "$TAG" != "v$VER" ]; then
+            echo "::error::Tag $TAG does not match version $VER in Cargo.toml"
+            exit 1
+          fi
+
   desktop:
     name: Desktop (${{ matrix.label }})
+    needs: version
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -61,7 +82,7 @@ jobs:
 
       - name: Build release binaries
         run: |
-          cargo build --release --target ${{ matrix.target }} -p kthermo -p kthermo-mcp -p kthermo-cli
+          cargo build --locked --release --target ${{ matrix.target }} -p kthermo -p kthermo-mcp -p kthermo-cli
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
@@ -94,7 +115,18 @@ jobs:
           </dict></plist>
           EOF
             ln -s /Applications dist/dmg_root/Applications
-            hdiutil create -volname "KThermo ${VER}" -srcfolder dist/dmg_root -ov -format UDZO "dist/kthermo-${{ matrix.label }}.dmg"
+            # On the hosted runners this fails now and then with "Resource busy".
+            for attempt in 1 2 3 4 5; do
+              if hdiutil create -volname "KThermo ${VER}" -srcfolder dist/dmg_root -ov -format UDZO "dist/kthermo-${{ matrix.label }}.dmg"; then
+                break
+              fi
+              if [ "$attempt" -eq 5 ]; then
+                echo "::error::hdiutil create failed $attempt times"
+                exit 1
+              fi
+              echo "hdiutil create failed (attempt $attempt), trying again in $((attempt * 5)) s"
+              sleep $((attempt * 5))
+            done
           fi
 
       - name: Package (Windows)
@@ -163,6 +195,7 @@ jobs:
 
   android:
     name: Android APK (arm64-v8a)
+    needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -187,7 +220,7 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cargo ndk -t arm64-v8a --platform 26 --link-libcxx-shared \
             -o apps/kthermo-android/gradle/app/src/main/jniLibs \
-            build --release -p kthermo-android
+            build --locked --release -p kthermo-android
           strip="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           if [ -x "$strip" ]; then
             "$strip" --strip-unneeded apps/kthermo-android/gradle/app/src/main/jniLibs/arm64-v8a/libkthermo_android.so
@@ -197,7 +230,19 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Assemble & Sign Release APK
+      - name: Assemble Release APK
+        working-directory: apps/kthermo-android/gradle
+        run: |
+          set -euo pipefail
+          export KTHERMO_VERSION_NAME="$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' ../../../Cargo.toml)"
+          IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${KTHERMO_VERSION_NAME%%-*}"
+          export KTHERMO_VERSION_CODE="$(( V_MAJ * 100000 + V_MIN * 1000 + V_PAT * 10 ))"
+          echo "Building Android APK versionName=${KTHERMO_VERSION_NAME} versionCode=${KTHERMO_VERSION_CODE}"
+          gradle --no-daemon assembleRelease
+          echo "KTHERMO_VERSION_NAME=${KTHERMO_VERSION_NAME}" >> "$GITHUB_ENV"
+
+      # Separate from the build, so that Gradle and its plugins never see the signing key.
+      - name: Sign Release APK
         working-directory: apps/kthermo-android/gradle
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -206,11 +251,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          export KTHERMO_VERSION_NAME="$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' ../../../Cargo.toml)"
-          IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${KTHERMO_VERSION_NAME%%-*}"
-          export KTHERMO_VERSION_CODE="$(( V_MAJ * 100000 + V_MIN * 1000 + V_PAT * 10 ))"
-          echo "Building Android APK versionName=${KTHERMO_VERSION_NAME} versionCode=${KTHERMO_VERSION_CODE}"
-          gradle --no-daemon assembleRelease
+          umask 077
           mkdir -p ../../../dist
           if [ -f "app/build/outputs/apk/release/app-release-unsigned.apk" ]; then
             RAW_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
@@ -223,8 +264,9 @@ jobs:
             echo "ERROR: Android build-tools (zipalign/apksigner) not found" >&2
             exit 1
           fi
-          KS_PATH="/tmp/kthermo-release.jks"
-          trap 'rm -f "$KS_PATH" /tmp/kthermo-aligned.apk' EXIT
+          KS_PATH="$RUNNER_TEMP/kthermo-release.jks"
+          ALIGNED_APK="$RUNNER_TEMP/kthermo-aligned.apk"
+          trap 'rm -f "$KS_PATH" "$ALIGNED_APK"' EXIT
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
             KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
@@ -242,17 +284,19 @@ jobs:
               -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 365 \
               -dname "CN=KThermo CI Dev, OU=Engineering, O=KThermo, L=Seoul, C=KR"
           fi
-          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/kthermo-aligned.apk
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+          # Passed by name: a command line can be read by every process on the machine.
+          export KS_PASS KEY_PASS
           "$BUILD_TOOLS/apksigner" sign \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             --ks "$KS_PATH" \
             --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass "pass:${KS_PASS}" \
-            --key-pass "pass:${KEY_PASS}" \
+            --ks-pass env:KS_PASS \
+            --key-pass env:KEY_PASS \
             --out "$OUT_APK" \
-            /tmp/kthermo-aligned.apk
+            "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK"
 
       - uses: actions/upload-artifact@v4
@@ -266,6 +310,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [desktop, android]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -280,4 +326,5 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

@@ -11,6 +11,7 @@ Unicode True
 !endif
 
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 
 !define APP_NAME "KThermo"
 !define APP_PUBLISHER "MinaryHub"
@@ -56,12 +57,43 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "MIT OR Apache-2.0"
 
+; Installs a program that may be running: AI clients keep kthermo-mcp.exe open all the time. Windows
+; does not let a running program be overwritten, but it can be renamed. KThermo removes *.kthermo.bak
+; at its next start.
+!macro InstallProgram NAME
+  ClearErrors
+  Delete "$INSTDIR\${NAME}"
+  ${If} ${Errors}
+    Delete "$INSTDIR\${NAME}.kthermo.bak"
+    Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.kthermo.bak"
+  ${EndIf}
+  File "..\..\dist\kthermo-windows-x86_64\${NAME}"
+!macroend
+
+; Waits until a program is closed. Otherwise the uninstaller would leave it behind and still
+; remove its own entry from the list of installed apps.
+!macro WaitUntilClosed NAME
+  ${Do}
+    ${IfNot} ${FileExists} "$INSTDIR\${NAME}"
+      ${ExitDo}
+    ${EndIf}
+    ClearErrors
+    FileOpen $0 "$INSTDIR\${NAME}" a
+    ${IfNot} ${Errors}
+      FileClose $0
+      ${ExitDo}
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${NAME} 이(가) 실행 중입니다. KThermo와 이를 사용하는 AI 앱을 닫은 뒤 다시 시도하세요.$\r$\n$\r$\n${NAME} is running. Close KThermo and the AI apps that use it, then retry." /SD IDCANCEL IDRETRY +2
+      Abort
+  ${Loop}
+!macroend
+
 Section "Install"
   SetOutPath "$INSTDIR"
 
-  File "..\..\dist\kthermo-windows-x86_64\kthermo.exe"
-  File "..\..\dist\kthermo-windows-x86_64\kthermo-mcp.exe"
-  File "..\..\dist\kthermo-windows-x86_64\kthermo-cli.exe"
+  !insertmacro InstallProgram "kthermo.exe"
+  !insertmacro InstallProgram "kthermo-mcp.exe"
+  !insertmacro InstallProgram "kthermo-cli.exe"
   File "..\..\dist\kthermo-windows-x86_64\kthermo.ico"
   File "..\..\dist\kthermo-windows-x86_64\README.md"
   File "..\..\dist\kthermo-windows-x86_64\THIRD_PARTY.md"
@@ -82,11 +114,16 @@ Section "Install"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\kthermo.ico"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
 Section "Uninstall"
+  !insertmacro WaitUntilClosed "kthermo.exe"
+  !insertmacro WaitUntilClosed "kthermo-mcp.exe"
+  !insertmacro WaitUntilClosed "kthermo-cli.exe"
+
   Delete "$DESKTOP\KThermo.lnk"
   Delete "$SMPROGRAMS\KThermo\KThermo.lnk"
   Delete "$SMPROGRAMS\KThermo\Uninstall KThermo.lnk"
@@ -100,6 +137,10 @@ Section "Uninstall"
   Delete "$INSTDIR\THIRD_PARTY.md"
   Delete "$INSTDIR\LICENSE-MIT"
   Delete "$INSTDIR\LICENSE-APACHE"
+  ; Left over from self-updates
+  Delete "$INSTDIR\*.kthermo.bak"
+  Delete "$INSTDIR\.kthermo*.new.*"
+  Delete "$INSTDIR\.kthermo-update.lock"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 
