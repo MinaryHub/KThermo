@@ -58,22 +58,43 @@ pub struct KThermoProject {
 /// Largest project file accepted on load.
 const MAX_PROJECT_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// The file that `path` stands for once symbolic links are followed; it need not exist.
+///
+/// `canonicalize` would open the file. If another save replaces it at that moment, Windows reports
+/// the location of the deleted file, a system folder that nobody can write to.
+fn follow_links(path: &Path) -> std::path::PathBuf {
+    let mut target = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&target) {
+            Ok(next) => target = target.with_file_name("").join(next),
+            Err(_) => break,
+        }
+    }
+    target
+}
+
+fn with_path(what: &str, path: &Path) -> impl Fn(std::io::Error) -> std::io::Error {
+    let what = format!("cannot {what} {}", path.display());
+    move |e| std::io::Error::new(e.kind(), format!("{what}: {e}"))
+}
+
 /// Renames `from` over `to`.
 ///
 /// Windows refuses this while another process, such as a virus scanner, a sync client or a second
-/// KThermo, has either file open. That lasts for moments, so it is tried again for about a second.
+/// KThermo, has either file open. That lasts for moments, but every new version of a file is
+/// scanned again, so it is tried at short intervals for up to two seconds.
 pub fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut wait_ms = 1;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let result = std::fs::rename(from, to);
         // Access denied, sharing violation, lock violation
         let in_use = cfg!(windows)
             && matches!(&result, Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)));
-        if !in_use || wait_ms > 512 {
-            return result;
+        if !in_use || Instant::now() >= deadline {
+            return result.map_err(with_path("replace", to));
         }
-        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-        wait_ms *= 2;
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -87,12 +108,12 @@ pub fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if std::fs::metadata(&target).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
-        return std::fs::write(&target, contents); // pipe or device: nothing to replace
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return std::fs::write(path, contents); // pipe or device: nothing to replace
     }
+    let target = follow_links(path);
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(with_path("create", parent))?;
     }
     let name = target.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
@@ -107,7 +128,7 @@ pub fn write_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let tmp = target.with_file_name(tmp_name);
 
     let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut file = std::fs::File::create(&tmp).map_err(with_path("create", &tmp))?;
         if let Ok(meta) = std::fs::metadata(&target) {
             // Before the contents are written: the copy must never be more readable
             std::fs::set_permissions(&tmp, meta.permissions())?;
@@ -450,7 +471,7 @@ mod tests {
                 s.spawn(move || {
                     let mut p = sample_project(ThermalPreset3D::CpuFinnedHeatsink);
                     p.name = format!("writer-{t}").repeat(1 + t * 50);
-                    for _ in 0..8 {
+                    for _ in 0..40 {
                         save_project(path, &p).unwrap();
                         load_project(path).unwrap();
                     }
@@ -472,6 +493,29 @@ mod tests {
         save_project(&link, &p).unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(load_project(&real).unwrap().name, "via link");
+
+        // A relative link to a link, and a link whose file does not exist yet
+        let (chain, new) = (dir.join("chain.kthermo"), dir.join("new.kthermo"));
+        std::os::unix::fs::symlink("link.kthermo", &chain).unwrap();
+        p.name = "via chain".into();
+        save_project(&chain, &p).unwrap();
+        assert_eq!(load_project(&real).unwrap().name, "via chain");
+        std::os::unix::fs::symlink("later/file.kthermo", &new).unwrap();
+        save_project(&new, &p).unwrap();
+        assert!(std::fs::symlink_metadata(&new).unwrap().is_symlink());
+        assert!(load_project(&dir.join("later/file.kthermo")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devices_behind_a_link_are_written_to_and_not_replaced() {
+        let dir = test_dir("device");
+        let link = dir.join("null");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        write_file_atomic(&link, b"x").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&link).unwrap(), b"");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
