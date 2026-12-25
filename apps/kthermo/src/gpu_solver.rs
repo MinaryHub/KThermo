@@ -42,6 +42,12 @@ struct GridParams {
 // Temperature rise above the sink. One color only reads the other, so updating in place is race-free.
 @group(0) @binding(1) var<storage, read_write> t: array<f32>;
 
+// Whether the centre of cell `i` lies in the middle half of `n` cells. In integers, because a GPU may
+// round a division either way, which would drop cells lying exactly on the edge of the source.
+fn in_source(i: u32, n: u32) -> bool {
+    return abs(4 * i32(i) + 2 - 2 * i32(n)) <= i32(n);
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ix = gid.x;
@@ -66,9 +72,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if iz > 0u { sum += t[idx - nx * ny]; n += 1.0; }
 
     // Bottom-center volumetric die heat source
-    let fx = (f32(ix) + 0.5) / f32(nx);
-    let fy = (f32(iy) + 0.5) / f32(ny);
-    if iz <= 1u && abs(fx - 0.5) <= 0.25 && abs(fy - 0.5) <= 0.25 {
+    if iz <= 1u && in_source(ix, nx) && in_source(iy, ny) {
         sum += u_cfg.heat_src_k;
     }
 
@@ -120,7 +124,7 @@ pub fn sweeps_to_steady_state(nz: u32) -> u32 {
 
 /// Largest update one more (unrelaxed) sweep would make: `max |mean(neighbours) + source - t|`.
 fn max_residual_k(rise: &[f32], nx: usize, ny: usize, nz: usize) -> f32 {
-    let source = |i: usize, n: usize| ((i as f32 + 0.5) / n as f32 - 0.5).abs() <= 0.25;
+    let source = |i: usize, n: usize| (4 * i + 2).abs_diff(2 * n) <= n;
     let layer = nx * ny;
     let mut worst = 0.0_f32;
     for iz in 0..nz - 1 {
