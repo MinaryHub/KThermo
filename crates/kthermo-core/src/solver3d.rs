@@ -2257,4 +2257,31 @@ mod tests {
         );
         assert_eq!(sol.probe_readings.len(), 4);
     }
+
+    /// Curved bodies are gridded as staircases; the surface must not be hotter than its heat source.
+    #[test]
+    fn surface_temperatures_stay_within_the_temperatures_that_drive_them() {
+        for resolution in [20, 40] {
+            let mut scene = ThermalScene3D::from_preset(ThermalPreset3D::InsulatedSteamPipe);
+            scene.transient_duration_s = 0.0;
+            scene.grid_resolution = resolution;
+            let hottest = scene
+                .bodies
+                .iter()
+                .filter_map(|b| b.fixed_temperature_k)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let sol = solve_thermal_3d(&scene).unwrap();
+            let surface = |t: &[f32]| {
+                t.iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                        (lo.min(v as f64), hi.max(v as f64))
+                    })
+            };
+            let (lo, hi) = surface(&sol.vertex_temps_k);
+            assert!(
+                hi <= hottest + 0.01 && lo >= scene.t_ambient_k - 5.0,
+                "resolution {resolution}: surface {lo:.2}..{hi:.2} K, source {hottest:.2} K"
+            );
+        }
+    }
 }

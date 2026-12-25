@@ -1247,11 +1247,25 @@ pub(crate) struct ThermalField {
     body_of_active: Vec<u32>,
     t: Vec<f64>,
     slopes: Vec<[f32; 6]>,
+    /// Coldest and hottest cell side of each body. Slopes along several axes add up at a corner of
+    /// a staircase surface, which must not produce temperatures that occur nowhere in the body.
+    range: Vec<(f64, f64)>,
 }
 
 impl ThermalField {
     pub fn new(fvm: &ThermalFvm<'_>, t: &[f64], slopes: Vec<[f32; 6]>) -> Self {
+        let mut range = vec![(f64::INFINITY, f64::NEG_INFINITY); fvm.scene.bodies.len()];
+        for (i, slope) in slopes.iter().enumerate() {
+            let w = fvm.widths(i);
+            let r = &mut range[fvm.body_of_active[i] as usize];
+            for (side, &(axis, up)) in SIDES.iter().enumerate() {
+                let half = if up { 0.5 } else { -0.5 } * w[axis];
+                let ts = t[i] + slope[side] as f64 * half;
+                *r = (r.0.min(ts), r.1.max(ts));
+            }
+        }
         Self {
+            range,
             axes: fvm.axes.clone(),
             active_of_cell: fvm.active_of_cell.clone(),
             cell_of_active: fvm.cell_of_active.clone(),
@@ -1311,8 +1325,15 @@ impl ThermalField {
         let entry = |c: [usize; 3], a: u32, w: f64| -> (u32, f32, [f32; 3]) {
             let off = std::array::from_fn(|ax| {
                 let d = self.axes[ax].widths[c[ax]];
-                // Do not extrapolate beyond one cell from the centre.
-                (p[ax] - self.axes[ax].centers[c[ax]]).clamp(-d, d) as f32
+                let o = (p[ax] - self.axes[ax].centers[c[ax]]).clamp(-d, d);
+                // The gridded body ends at a side without a neighbour of its own, although the
+                // real surface may lie a little further out: the side has the surface temperature.
+                let inside = step(c, 2 * ax + usize::from(o > 0.0), dims).is_some_and(|q| {
+                    let b = self.active_of_cell[ravel(q, dims)];
+                    b != NONE && self.body_of_active[b as usize] == self.body_of_active[a as usize]
+                });
+                let limit = if inside { d } else { 0.5 * d };
+                o.clamp(-limit, limit) as f32
             });
             (a, w as f32, off)
         };
@@ -1348,7 +1369,13 @@ impl ThermalField {
     }
 
     pub fn eval(&self, s: &Stencil) -> f64 {
-        s.entries
+        let Some(&(first, ..)) = s.entries.first() else {
+            return f64::NAN;
+        };
+        // All cells of a stencil belong to the same body.
+        let (lo, hi) = self.range[self.body_of_active[first as usize] as usize];
+        let t: f64 = s
+            .entries
             .iter()
             .map(|&(a, w, off)| {
                 let a = a as usize;
@@ -1358,7 +1385,8 @@ impl ThermalField {
                     .sum();
                 w as f64 * (self.t[a] + shift)
             })
-            .sum()
+            .sum();
+        t.clamp(lo, hi)
     }
 
     /// Temperature at `p`; `None` when no solid lies within `reach`.
