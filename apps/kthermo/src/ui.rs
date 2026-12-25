@@ -3185,8 +3185,8 @@ pub fn draw_app_ui(
                             state.lang.pick("🔬 전문가", "🔬 Expert"),
                         )
                         .on_hover_text(state.lang.pick(
-                            "격자 해상도, 비선형 T⁴ 복사, 과도해석(Crank-Nicolson), 부품별 경계조건 및 엑서지 파괴량을 직접 제어합니다",
-                            "Full control over mesh resolution, T^4 radiation, Crank-Nicolson transient steps, and exergy audit",
+                            "격자 해상도, 비선형 T⁴ 복사, 과도해석(SDIRK2), 부품별 경계조건 및 엑서지 파괴량을 직접 제어합니다",
+                            "Full control over mesh resolution, T^4 radiation, SDIRK2 transient steps, and exergy audit",
                         ))
                         .clicked()
                     {
@@ -3463,19 +3463,7 @@ pub fn draw_app_ui(
                     } else {
                         Color32::from_rgb(110, 231, 183)
                     };
-                    ui.label(RichText::new(&state.status_toast).size(12.2).color(col));
-                    #[cfg(not(target_os = "android"))]
-                    if let Some(ref p) = state.last_exported_path.clone() {
-                        if ui
-                            .small_button(state.lang.pick("▣ 열기", "▣ Open"))
-                            .on_hover_text(p.display().to_string())
-                            .clicked()
-                        {
-                            if let Err(e) = open_path_in_os(p) {
-                                state.status_toast = format!("{}: {e}", state.lang.pick("파일 열기 오류", "Cannot open the file"));
-                            }
-                        }
-                    }
+                    // The message gets the room the other items leave; hovering shows all of it.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(state.lang.pick(
@@ -3485,6 +3473,22 @@ pub fn draw_app_ui(
                             .size(10.5)
                             .color(Color32::from_rgb(120, 136, 160)),
                         );
+                        #[cfg(not(target_os = "android"))]
+                        if let Some(ref p) = state.last_exported_path.clone() {
+                            if ui
+                                .small_button(state.lang.pick("▣ 열기", "▣ Open"))
+                                .on_hover_text(p.display().to_string())
+                                .clicked()
+                            {
+                                if let Err(e) = open_path_in_os(p) {
+                                    state.status_toast = format!("{}: {e}", state.lang.pick("파일 열기 오류", "Cannot open the file"));
+                                }
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let text = RichText::new(&state.status_toast).size(12.2).color(col);
+                            ui.add(egui::Label::new(text).truncate());
+                        });
                     });
                 });
             });
@@ -5821,14 +5825,14 @@ fn draw_thermal_3d_tab(
                                 .changed();
                         });
 
-                        // Steady vs Transient Crank-Nicolson
+                        // Steady vs transient
                         let mut is_transient = state.scene_3d.transient_duration_s > 0.0;
                         if ui
                             .checkbox(
                                 &mut is_transient,
                                 lang.pick(
-                                    "과도 열해석 (Crank-Nicolson 시간적분)",
-                                    "Transient Analysis (Crank-Nicolson)",
+                                    "과도 열해석 (SDIRK2 시간적분)",
+                                    "Transient Analysis (SDIRK2)",
                                 ),
                             )
                             .changed()

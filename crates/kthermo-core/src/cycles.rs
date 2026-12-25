@@ -523,7 +523,10 @@ impl Solver {
         if (used - v).abs() > 1e-9 * v.abs().max(1.0) {
             self.limited += 1;
             let (from, to) = (unit.show(v), unit.show(used));
-            self.warn(format!("{ko} {from} → {to}"), format!("{en} {from} → {to}"));
+            self.warn(
+                format!("{ko} {from} → {to} (계산 가능한 값으로 조정)"),
+                format!("{en} {from} → {to} (adjusted to a usable value)"),
+            );
         }
         used
     }
